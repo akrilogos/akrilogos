@@ -4,6 +4,7 @@ use crate::{
     ast::*,
     diagnostics::{Diagnostic, Diagnostics, Span},
     lexer::INTEGER_TYPES,
+    project::Functions,
 };
 
 #[derive(Clone, Debug)]
@@ -115,22 +116,19 @@ pub fn check_with_options(
     options: &CheckOptions,
     diagnostics: &mut Diagnostics,
 ) {
-    let mut functions = BTreeMap::new();
-    for function in &program.functions {
-        if functions.contains_key(function.name.as_str()) || intrinsic(&function.name).is_some() {
-            diagnostics.push(Diagnostic::error(
-                function.span,
-                "N001",
-                format!("duplicate function `{}`", function.name),
-            ));
-        } else {
-            functions.insert(function.name.as_str(), function);
-        }
-    }
-    for function in &program.functions {
+    let functions = Functions::single(program, diagnostics);
+    check_functions(&functions, options, diagnostics);
+}
+
+pub(crate) fn check_functions(
+    functions: &Functions<'_>,
+    options: &CheckOptions,
+    diagnostics: &mut Diagnostics,
+) {
+    for &function in &functions.definitions {
         FunctionCheck {
             function,
-            functions: &functions,
+            functions,
             options,
             diagnostics,
         }
@@ -140,7 +138,7 @@ pub fn check_with_options(
 
 struct FunctionCheck<'a> {
     function: &'a Function,
-    functions: &'a BTreeMap<&'a str, &'a Function>,
+    functions: &'a Functions<'a>,
     options: &'a CheckOptions,
     diagnostics: &'a mut Diagnostics,
 }
@@ -336,7 +334,10 @@ impl FunctionCheck<'_> {
     }
 
     fn block_end(block: &Block) -> Span {
-        Span::new(block.span.end - 1, block.span.end)
+        Span {
+            start: block.span.end - 1,
+            ..block.span
+        }
     }
 
     fn check_exit(&mut self, env: &Env, depth: usize, span: Span) {
@@ -843,10 +844,11 @@ impl FunctionCheck<'_> {
             }
             return Some(Value::new(plain(operation.result())));
         }
-        let Some(&callee) = self.functions.get(name) else {
+        let Some(index) = self.functions.find(self.function.span.file, name) else {
             self.error(span, "N001", format!("unknown function `{name}`"));
             return None;
         };
+        let callee = self.functions.definitions[index];
         if callee
             .effects
             .iter()

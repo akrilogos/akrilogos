@@ -7,10 +7,12 @@ pub mod diagnostics;
 mod formatter;
 pub mod lexer;
 pub mod parser;
+mod project;
 
 pub use checker::{CheckOptions, UsizeWidth};
 pub use codegen::{compile_source, CompileMode};
 pub use formatter::format_source;
+pub use project::Project;
 
 use ast::Program;
 use diagnostics::Diagnostics;
@@ -22,25 +24,18 @@ pub fn check_source(source: &str) -> Diagnostics {
 }
 
 pub fn check_source_with_options(source: &str, options: &CheckOptions) -> Diagnostics {
-    match checked_program(source, options) {
-        Ok(_) => Diagnostics::default(),
-        Err(diagnostics) => diagnostics,
-    }
-}
-
-fn checked_program(source: &str, options: &CheckOptions) -> Result<Program, Diagnostics> {
     let mut diagnostics = Diagnostics::default();
-    let tokens = lexer::lex(source, &mut diagnostics);
-    let program = Parser::new(tokens, &mut diagnostics).parse_program();
+    let program = parse_source(source, 0, &mut diagnostics);
     if diagnostics.is_empty() {
         checker::check_with_options(&program, options, &mut diagnostics);
     }
-    if diagnostics.is_empty() {
-        Ok(program)
-    } else {
-        diagnostics.sort();
-        Err(diagnostics)
-    }
+    diagnostics.sort();
+    diagnostics
+}
+
+fn parse_source(source: &str, file: usize, diagnostics: &mut Diagnostics) -> Program {
+    let tokens = lexer::lex_file(source, file, diagnostics);
+    Parser::new(tokens, diagnostics).parse_program()
 }
 
 #[cfg(test)]

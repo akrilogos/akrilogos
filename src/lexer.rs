@@ -8,6 +8,7 @@ pub enum TokenKind {
     Keyword(&'static str),
     Symbol(char),
     Arrow,
+    PathSeparator,
     Invalid,
     Eof,
 }
@@ -21,6 +22,9 @@ pub struct Token {
 const KEYWORDS: &[&str] = &[
     "pub",
     "fn",
+    "mod",
+    "use",
+    "crate",
     "from",
     "effects",
     "comptime",
@@ -55,11 +59,16 @@ fn ident_continue(byte: u8) -> bool {
 }
 
 pub fn lex(source: &str, diagnostics: &mut Diagnostics) -> Vec<Token> {
-    lex_with_comments(source, diagnostics, &mut Vec::new())
+    lex_file(source, 0, diagnostics)
+}
+
+pub(crate) fn lex_file(source: &str, file: usize, diagnostics: &mut Diagnostics) -> Vec<Token> {
+    lex_with_comments(source, file, diagnostics, &mut Vec::new())
 }
 
 pub(crate) fn lex_with_comments(
     source: &str,
+    file: usize,
     diagnostics: &mut Diagnostics,
     comments: &mut Vec<Span>,
 ) -> Vec<Token> {
@@ -79,12 +88,20 @@ pub(crate) fn lex_with_comments(
                 {
                     pos += 1;
                 }
-                comments.push(Span::new(start, pos));
+                comments.push(Span {
+                    file,
+                    start,
+                    end: pos,
+                });
                 continue;
             }
             b'-' if bytes.get(pos) == Some(&b'>') => {
                 pos += 1;
                 TokenKind::Arrow
+            }
+            b':' if bytes.get(pos) == Some(&b':') => {
+                pos += 1;
+                TokenKind::PathSeparator
             }
             b'(' | b')' | b'{' | b'}' | b'[' | b']' | b':' | b';' | b',' | b'=' | b'&' | b'*' => {
                 TokenKind::Symbol(char::from(byte))
@@ -136,7 +153,11 @@ pub(crate) fn lex_with_comments(
                 TokenKind::Invalid
             }
         };
-        let span = Span::new(start, pos);
+        let span = Span {
+            file,
+            start,
+            end: pos,
+        };
         if kind == TokenKind::Invalid {
             diagnostics.push(Diagnostic::error(span, "S001", "invalid token"));
         }
@@ -144,7 +165,11 @@ pub(crate) fn lex_with_comments(
     }
     tokens.push(Token {
         kind: TokenKind::Eof,
-        span: Span::new(pos, pos),
+        span: Span {
+            file,
+            start: pos,
+            end: pos,
+        },
     });
     tokens
 }

@@ -34,7 +34,10 @@ impl<'a> Parser<'a> {
     }
 
     fn since(&self, start: Span) -> Span {
-        Span::new(start.start, self.tokens[self.pos - 1].span.end)
+        Span {
+            end: self.tokens[self.pos - 1].span.end,
+            ..start
+        }
     }
 
     fn eat(&mut self, kind: TokenKind) -> bool {
@@ -110,29 +113,77 @@ impl<'a> Parser<'a> {
     }
 
     pub fn parse_program(&mut self) -> Program {
-        let mut functions = Vec::new();
+        let mut program = Program {
+            functions: Vec::new(),
+            modules: Vec::new(),
+            imports: Vec::new(),
+        };
         while *self.peek() != TokenKind::Eof {
-            let start = self.pos;
-            if let Some(function) = self.function() {
-                functions.push(function);
-            } else {
-                if self.pos == start {
+            let position = self.pos;
+            let start = self.span();
+            let public = self.eat(TokenKind::Keyword("pub"));
+            let parsed = match self.peek() {
+                TokenKind::Keyword("mod") => self
+                    .module(start, public)
+                    .map(|module| program.modules.push(module)),
+                TokenKind::Keyword("use") if !public => self
+                    .import(start)
+                    .map(|import| program.imports.push(import)),
+                _ => self
+                    .function(start, public)
+                    .map(|function| program.functions.push(function)),
+            };
+            if parsed.is_none() {
+                if self.pos == position {
                     self.bump();
                 }
                 while !matches!(
                     self.peek(),
-                    TokenKind::Eof | TokenKind::Keyword("fn" | "pub")
+                    TokenKind::Eof | TokenKind::Keyword("fn" | "pub" | "mod" | "use")
                 ) {
                     self.bump();
                 }
             }
         }
-        Program { functions }
+        program
     }
 
-    fn function(&mut self) -> Option<Function> {
-        let start = self.span();
-        let public = self.eat(TokenKind::Keyword("pub"));
+    fn module(&mut self, start: Span, public: bool) -> Option<ModuleDecl> {
+        self.bump();
+        let name = self.ident()?;
+        self.symbol(';')?;
+        Some(ModuleDecl {
+            name,
+            public,
+            span: self.since(start),
+        })
+    }
+
+    fn import(&mut self, start: Span) -> Option<Import> {
+        self.bump();
+        let from_root = self.eat(TokenKind::Keyword("crate"));
+        if from_root {
+            self.expect(TokenKind::PathSeparator, "`::`")?;
+        }
+        let mut modules = Vec::new();
+        let mut name = self.ident()?;
+        if !from_root && *self.peek() != TokenKind::PathSeparator {
+            return self.error("expected `::` after the module name");
+        }
+        while self.eat(TokenKind::PathSeparator) {
+            modules.push(name);
+            name = self.ident()?;
+        }
+        self.symbol(';')?;
+        Some(Import {
+            from_root,
+            modules,
+            name,
+            span: self.since(start),
+        })
+    }
+
+    fn function(&mut self, start: Span, public: bool) -> Option<Function> {
         self.expect(TokenKind::Keyword("fn"), "`fn`")?;
         let name = self.ident()?;
         let formals = if self.eat(TokenKind::Symbol('[')) {

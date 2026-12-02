@@ -5,9 +5,9 @@ use std::{
     process::{self, Command},
 };
 
-use akrilogos::{compile_source, CompileMode};
+use akrilogos::CompileMode;
 
-use crate::{read, USAGE};
+use crate::{load_project, USAGE};
 
 pub(super) fn run(args: &[String]) -> Result<u8, String> {
     let mut mode = CompileMode::Executable;
@@ -33,11 +33,15 @@ pub(super) fn run(args: &[String]) -> Result<u8, String> {
         return Err(USAGE.into());
     }
     let source = source.ok_or(USAGE)?;
-    let ir = match compile_source(&read(source)?, mode) {
+    let project = load_project(source)?;
+    let ir = match project.compile(mode) {
         Ok(ir) => ir,
         Err(diagnostics) => {
             for diagnostic in diagnostics.items {
-                eprintln!("{source}:{diagnostic}");
+                eprintln!(
+                    "{}:{diagnostic}",
+                    project.path_for(diagnostic.span).display()
+                );
             }
             return Ok(1);
         }
@@ -45,10 +49,9 @@ pub(super) fn run(args: &[String]) -> Result<u8, String> {
 
     let source_path = Path::new(source);
     let output = output.unwrap_or_else(|| default_output(source_path, mode));
-    let source_absolute = resolve(source_path)?;
     if output
         .canonicalize()
-        .is_ok_and(|path| path == source_absolute)
+        .is_ok_and(|path| project.contains_source(&path))
     {
         return Err("output path refers to the source file".into());
     }
@@ -147,6 +150,7 @@ impl Drop for BuildDir {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use akrilogos::compile_source;
 
     const PROGRAM: &str = r#"
 fn main() -> u32 {
@@ -253,5 +257,130 @@ fn read['r, T: Copy](view: &'r T) -> T {
             let ir = compile_source(source, CompileMode::Module).unwrap();
             assert!(!ir.contains("@main()"));
         }
+    }
+
+    #[test]
+    fn builds_nested_modules_from_one_root() {
+        let dir = BuildDir::new(&env::temp_dir()).unwrap();
+        let root = dir.0.join("main.ak");
+        let math = dir.0.join("math.ak");
+        fs::create_dir(dir.0.join("math")).unwrap();
+        fs::write(&root, "mod math; use math::double::answer; pub fn helper() -> u32 { return 21u32; } fn main() -> u32 { return answer(); }").unwrap();
+        fs::write(&math, "pub mod double; fn main() -> u32 { return 1u32; }").unwrap();
+        fs::write(dir.0.join("math/double.ak"), "use crate::helper; pub fn answer() -> u32 { return add_wrapping_u32(local(), helper()); } fn local() -> u32 { return 21u32; }").unwrap();
+        let file = root.to_str().unwrap().to_owned();
+
+        assert_eq!(crate::run(vec!["check".into(), file.clone()]), Ok(0));
+        assert_eq!(run(&["--emit-llvm".into(), file.clone()]), Ok(0));
+        let ir = fs::read_to_string(root.with_extension("ll")).unwrap();
+        assert_eq!(ir.matches("define i32 @main()").count(), 1);
+        assert!(ir.contains("add i32"));
+
+        let error = run(&[
+            "--emit-llvm".into(),
+            "-o".into(),
+            math.to_str().unwrap().into(),
+            file.clone(),
+        ])
+        .unwrap_err();
+        assert!(error.contains("source file"));
+        assert!(fs::read_to_string(&math)
+            .unwrap()
+            .starts_with("pub mod double;"));
+
+        if Command::new("clang").arg("--version").output().is_ok() {
+            assert_eq!(run(&[file]), Ok(0));
+            let executable = default_output(&root, CompileMode::Executable);
+            assert_eq!(Command::new(executable).status().unwrap().code(), Some(42));
+        }
+
+        fs::write(&root, "mod math; pub fn helper() -> u32 { return 21u32; }").unwrap();
+        let project = load_project(root.to_str().unwrap()).unwrap();
+        assert_eq!(
+            project.compile(CompileMode::Executable).unwrap_err().items[0].code,
+            "C001"
+        );
+        assert!(!project
+            .compile(CompileMode::Module)
+            .unwrap()
+            .contains("@main()"));
+    }
+
+    #[test]
+    fn reports_private_and_missing_modules_at_the_declaration_or_import() {
+        let dir = BuildDir::new(&env::temp_dir()).unwrap();
+        let root = dir.0.join("main.ak");
+        fs::write(
+            dir.0.join("math.ak"),
+            "fn hidden() -> unit { return unit; }",
+        )
+        .unwrap();
+        for (source, primary, message) in [
+            (
+                "mod math; use math::hidden;",
+                "use math::hidden;",
+                "is private",
+            ),
+            ("mod math; mod math;", "mod math;", "duplicate module"),
+            ("mod absent;", "mod absent;", "cannot load module"),
+        ] {
+            fs::write(&root, source).unwrap();
+            let project = load_project(root.to_str().unwrap()).unwrap();
+            let diagnostics = project.check();
+            let [diagnostic] = diagnostics.items.as_slice() else {
+                panic!("{diagnostics:?}")
+            };
+            assert_eq!(diagnostic.code, "N001");
+            assert!(diagnostic.message.contains(message));
+            assert_eq!(project.path_for(diagnostic.span), root);
+            assert_eq!(&source[diagnostic.span.start..diagnostic.span.end], primary);
+        }
+    }
+
+    #[test]
+    fn checks_cross_module_contracts_and_reports_the_calling_file() {
+        let dir = BuildDir::new(&env::temp_dir()).unwrap();
+        let root = dir.0.join("main.ak");
+        let math = dir.0.join("math.ak");
+        let caller = dir.0.join("caller.ak");
+        let math_source = "pub fn perform(value: u32) -> unit effects(io) { return unit; } pub fn forward['r](value: &'r u8) -> &'r u8 from(value) { return copy(value); }";
+        let caller_source = "// 模块\nuse crate::math::perform; use crate::math::forward; fn run() -> unit { return perform(true); } fn invalid['r](left: &'r u8, right: &'r u8) -> &'r u8 from(left) { return forward['r](copy(right)); } fn incomplete() -> unit {}";
+        fs::write(
+            &root,
+            "mod math; mod caller; fn main() -> unit { return unit; }",
+        )
+        .unwrap();
+        fs::write(&math, math_source).unwrap();
+        fs::write(&caller, caller_source).unwrap();
+
+        let report = || {
+            let project = load_project(root.to_str().unwrap()).unwrap();
+            let diagnostics = project.check();
+            project
+                .report(&diagnostics, |path| {
+                    path.strip_prefix(&dir.0)
+                        .map(|path| path.to_str().unwrap().to_owned())
+                })
+                .unwrap()
+        };
+        let before = report();
+        let items = before["diagnostics"].as_array().unwrap();
+        assert_eq!(items.len(), 4);
+        for (code, primary) in [
+            ("E001", "perform(true)"),
+            ("T001", "true"),
+            ("B001", "forward['r](copy(right))"),
+            ("T003", "}"),
+        ] {
+            let item = items.iter().find(|item| item["rule_id"] == code).unwrap();
+            assert_eq!(item["primary"]["path"], "caller.ak");
+            let start = item["primary"]["start"].as_u64().unwrap() as usize;
+            let end = item["primary"]["end"].as_u64().unwrap() as usize;
+            assert_eq!(&caller_source[start..end], primary);
+        }
+        fs::write(math, format!("{math_source}\n")).unwrap();
+        let after = report();
+        assert_eq!(before["diagnostics"], after["diagnostics"]);
+        assert_ne!(before["source_digest"], after["source_digest"]);
     }
 }

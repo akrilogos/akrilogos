@@ -36,17 +36,31 @@ cargo run -- replay case.json
 
 ## 编译与运行
 
-`build` 先运行静态检查，再将单个源文件编译为宿主平台的可执行文件。原生构建需要 PATH 上的 Clang 15 或更新版本，以及系统链接工具。`--release` 启用 LLVM 的 `-O2` 优化。`--emit-llvm` 只生成文本 LLVM IR，可用于检查没有入口的模块，也可以在已有兼容入口时交给 Clang 链接。这种模式无需安装 Clang。省略 `-o` 时，产物默认写到源码同一目录，沿用文件主名和目标产物的扩展名。
+`check` 和 `build` 接受一个根文件，并加载其显式声明的源码模块。`build` 先运行静态检查，再将源码模块一起编译为宿主平台的可执行文件。原生构建需要 PATH 上的 Clang 15 或更新版本，以及系统链接工具。`--release` 启用 LLVM 的 `-O2` 优化。`--emit-llvm` 将整个程序输出为一份文本 LLVM IR，可用于检查没有入口的程序，也可以在已有兼容入口时交给 Clang 链接。这种模式无需安装 Clang。省略 `-o` 时，产物默认写到根文件所在目录，沿用根文件主名和目标产物的扩展名。
 
-可执行文件的入口为 `fn main() -> unit` 或 `fn main() -> u32`。`unit` 对应退出状态 0，`u32` 交由宿主系统按进程退出状态处理。将下例保存为 `main.ak` 后，可用 `cargo run -- build main.ak -o ./program` 编译并运行 `./program`。
+根文件中的入口为 `fn main() -> unit` 或 `fn main() -> u32`。`unit` 对应退出状态 0，`u32` 交由宿主系统按进程退出状态处理。
+
+在同一目录保存以下两个文件，然后运行 `cargo run -- build main.ak -o ./program`。执行 `./program` 的退出状态为 42。
+
+`main.ak`
 
 ```ak
+mod math;
+use math::answer;
 fn main() -> u32 {
+    return answer();
+}
+```
+
+`math.ak`
+
+```ak
+pub fn answer() -> u32 {
     return add_wrapping_u32(20u32, 22u32);
 }
 ```
 
-当前后端支持核心标量、局部变量、控制流、函数调用、词法借用以及泛型和编译期参数实例化。模块链接、资源布局和发布 C ABI 属于后续阶段。
+当前后端支持核心标量、局部变量、控制流、跨文件函数调用、词法借用以及泛型和编译期参数实例化。独立编译单元的链接、资源布局和发布 C ABI 属于后续阶段。 [源码模块规则](docs/syntax.md#源码模块)
 
 ## 与 Rust 对照的运行基准
 

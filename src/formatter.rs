@@ -6,11 +6,11 @@ use crate::{
 
 /// Format a syntactically valid source file without discarding its comments.
 pub fn format_source(source: &str) -> Result<String, Diagnostics> {
-    use TokenKind::{Arrow, Keyword, Symbol};
+    use TokenKind::{Arrow, Keyword, PathSeparator, Symbol};
 
     let mut diagnostics = Diagnostics::default();
     let mut comments = Vec::new();
-    let tokens = lex_with_comments(source, &mut diagnostics, &mut comments);
+    let tokens = lex_with_comments(source, 0, &mut diagnostics, &mut comments);
     Parser::new(tokens.clone(), &mut diagnostics).parse_program();
     if !diagnostics.is_empty() {
         diagnostics.sort();
@@ -54,13 +54,15 @@ pub fn format_source(source: &str) -> Result<String, Diagnostics> {
                 match (last, current) {
                     (Symbol('{'), Symbol('}')) => {}
                     (Symbol('}'), Keyword("else")) => output.push(' '),
-                    (Symbol('}'), Keyword("fn" | "pub")) if depth == 0 => output.push_str("\n\n"),
+                    (Symbol('}'), Keyword("fn" | "pub" | "mod" | "use")) if depth == 0 => {
+                        output.push_str("\n\n")
+                    }
                     (Symbol('{' | '}' | ';'), _) | (_, Symbol('}')) => output.push('\n'),
                     (_, Symbol('{'))
                     | (Arrow | Symbol(',' | ':' | '='), _)
                     | (_, Arrow | Symbol('=')) => output.push(' '),
-                    (_, Symbol('(' | '[' | ')' | ']' | ',' | ';' | ':'))
-                    | (Symbol('(' | '[' | '&' | '*'), _) => {}
+                    (_, PathSeparator | Symbol('(' | '[' | ')' | ']' | ',' | ';' | ':'))
+                    | (PathSeparator | Symbol('(' | '[' | '&' | '*'), _) => {}
                     _ => output.push(' '),
                 }
             }

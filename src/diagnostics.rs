@@ -5,12 +5,17 @@ use sha2::{Digest, Sha256};
 
 #[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
 pub struct Span {
+    pub file: usize,
     pub start: usize,
     pub end: usize,
 }
 impl Span {
     pub const fn new(start: usize, end: usize) -> Self {
-        Self { start, end }
+        Self {
+            file: 0,
+            start,
+            end,
+        }
     }
 }
 
@@ -58,18 +63,45 @@ impl Diagnostics {
     }
 
     pub fn report(&self, path: &str, source: &str) -> Value {
+        self.report_sources(&[(path, source)])
+    }
+
+    pub(crate) fn report_sources(&self, sources: &[(&str, &str)]) -> Value {
         let mut diagnostics = self.clone();
         diagnostics.sort();
+        let mut sorted_sources = sources.to_vec();
+        sorted_sources.sort_by_key(|&(path, _)| path);
+        diagnostics
+            .items
+            .sort_by_key(|diagnostic| sources[diagnostic.span.file].0);
+        let mut digest = Sha256::new();
+        if let [(_, source)] = sources {
+            digest.update(source);
+        } else {
+            digest.update(b"akrilogos-project-v1\0");
+            // The root is part of the input even if the file set is identical.
+            for bytes in std::iter::once(sources[0].0)
+                .chain(
+                    sorted_sources
+                        .into_iter()
+                        .flat_map(|(path, source)| [path, source]),
+                )
+                .map(str::as_bytes)
+            {
+                digest.update((bytes.len() as u64).to_le_bytes());
+                digest.update(bytes);
+            }
+        }
         let items: Vec<_> = diagnostics.items.iter().map(|diagnostic| json!({
             "rule_id": diagnostic.code,
             "severity": "error",
             "message": diagnostic.message,
-            "primary": {"path": path, "start": diagnostic.span.start, "end": diagnostic.span.end},
+            "primary": {"path": sources[diagnostic.span.file].0, "start": diagnostic.span.start, "end": diagnostic.span.end},
             "related": [],
         })).collect();
         json!({
             "schema_version": 1,
-            "source_digest": format!("sha256:{:x}", Sha256::digest(source.as_bytes())),
+            "source_digest": format!("sha256:{:x}", digest.finalize()),
             "diagnostics": items,
         })
     }

@@ -1,4 +1,6 @@
-use akrilogos::{check_source, check_source_with_options, format_source, CheckOptions, UsizeWidth};
+use akrilogos::{
+    check_source, check_source_with_options, format_source, CheckOptions, Project, UsizeWidth,
+};
 use serde_json::{json, Value};
 use std::{
     env, fs,
@@ -24,20 +26,28 @@ fn run(args: Vec<String>) -> Result<u8, String> {
     match args.as_slice() {
         [command, args @ ..] if command == "build" => build::run(args),
         [command, flag, file] if command == "check" && flag == "--json" => {
-            let path = report_path(file)?;
-            let source = read(file)?;
-            let diagnostics = check_source(&source);
-            print_json(&diagnostics.report(&path, &source))?;
+            report_path(file)?;
+            let project = load_project(file)?;
+            let diagnostics = project.check();
+            print_json(&project.report(&diagnostics, |path| report_path(path))?)?;
             Ok(u8::from(!diagnostics.is_empty()))
         }
         [command, file] if command == "check" => {
-            let diagnostics = check_source(&read(file)?);
+            let project = load_project(file)?;
+            let diagnostics = project.check();
             if diagnostics.is_empty() {
                 println!("checked {file}");
                 return Ok(0);
             }
             for diagnostic in diagnostics.items {
-                println!("{diagnostic}");
+                if project.has_modules() {
+                    println!(
+                        "{}:{diagnostic}",
+                        project.path_for(diagnostic.span).display()
+                    );
+                } else {
+                    println!("{diagnostic}");
+                }
             }
             Ok(1)
         }
@@ -71,6 +81,10 @@ fn read(file: &str) -> Result<String, String> {
     fs::read_to_string(file).map_err(|error| format!("{file}: {error}"))
 }
 
+fn load_project(file: &str) -> Result<Project, String> {
+    Project::load(Path::new(file)).map_err(|error| format!("{file}: {error}"))
+}
+
 fn print_json(value: &Value) -> Result<(), String> {
     println!(
         "{}",
@@ -79,9 +93,9 @@ fn print_json(value: &Value) -> Result<(), String> {
     Ok(())
 }
 
-fn report_path(file: &str) -> Result<String, String> {
+fn report_path(file: impl AsRef<Path>) -> Result<String, String> {
     let cwd = env::current_dir().map_err(|error| error.to_string())?;
-    let path = Path::new(file);
+    let path = file.as_ref();
     let relative = if path.is_absolute() {
         path.strip_prefix(cwd)
             .map_err(|_| "path is outside the current workspace")?

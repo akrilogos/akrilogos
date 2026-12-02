@@ -2,9 +2,10 @@ use std::{collections::BTreeMap, fmt::Write};
 
 use crate::{
     ast::*,
-    checked_program,
-    checker::{intrinsic, CheckOptions, Intrinsic},
+    checker::{check_functions, intrinsic, CheckOptions, Intrinsic},
     diagnostics::{Diagnostic, Diagnostics, Span},
+    parse_source,
+    project::Functions,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -17,12 +18,30 @@ pub enum CompileMode {
 
 /// Check a single source file and lower it to LLVM IR for the host pointer width.
 pub fn compile_source(source: &str, mode: CompileMode) -> Result<String, Diagnostics> {
-    let program = checked_program(source, &CheckOptions::default())?;
-    let main = program
-        .functions
+    let mut diagnostics = Diagnostics::default();
+    let program = parse_source(source, 0, &mut diagnostics);
+    if diagnostics.is_empty() {
+        let functions = Functions::single(&program, &mut diagnostics);
+        check_functions(&functions, &CheckOptions::default(), &mut diagnostics);
+        if diagnostics.is_empty() {
+            return compile_functions(&functions, mode);
+        }
+    }
+    diagnostics.sort();
+    Err(diagnostics)
+}
+
+pub(crate) fn compile_functions(
+    functions: &Functions<'_>,
+    mode: CompileMode,
+) -> Result<String, Diagnostics> {
+    let main = functions
+        .definitions
         .iter()
-        .find(|function| function.name == "main");
-    let entry = main.filter(|function| {
+        .copied()
+        .enumerate()
+        .find(|(_, function)| function.span.file == 0 && function.name == "main");
+    let entry = main.filter(|(_, function)| {
         function.formals.is_empty()
             && function.params.is_empty()
             && matches!(&function.result, Type::Plain(name) if name == "unit" || name == "u32")
@@ -30,15 +49,15 @@ pub fn compile_source(source: &str, mode: CompileMode) -> Result<String, Diagnos
     if mode == CompileMode::Executable && entry.is_none() {
         return Err(Diagnostics {
             items: vec![Diagnostic::error(
-                main.map_or(Span::new(0, 0), |function| function.span),
+                main.map_or(Span::new(0, 0), |(_, function)| function.span),
                 "C001",
                 "an executable requires `fn main() -> unit` or `fn main() -> u32`",
             )],
         });
     }
 
-    let mut module = Module::new(&program);
-    for (index, function) in program.functions.iter().enumerate() {
+    let mut module = Module::new(functions);
+    for (index, function) in functions.definitions.iter().enumerate() {
         if type_arguments(function).next().is_none()
             && !function.params.iter().any(|param| param.comptime)
         {
@@ -56,9 +75,9 @@ pub fn compile_source(source: &str, mode: CompileMode) -> Result<String, Diagnos
         index += 1;
     }
 
-    if let Some(entry) = entry {
+    if let Some((function, entry)) = entry {
         let index = module.ids[&Instance {
-            function: module.functions["main"],
+            function,
             types: Vec::new(),
             constants: Vec::new(),
         }];
@@ -81,22 +100,15 @@ struct Instance<'a> {
 }
 
 struct Module<'a> {
-    program: &'a Program,
-    functions: BTreeMap<&'a str, usize>,
+    functions: &'a Functions<'a>,
     ids: BTreeMap<Instance<'a>, usize>,
     instances: Vec<Instance<'a>>,
 }
 
 impl<'a> Module<'a> {
-    fn new(program: &'a Program) -> Self {
+    fn new(functions: &'a Functions<'a>) -> Self {
         Self {
-            program,
-            functions: program
-                .functions
-                .iter()
-                .enumerate()
-                .map(|(index, function)| (function.name.as_str(), index))
-                .collect(),
+            functions,
             ids: BTreeMap::new(),
             instances: Vec::new(),
         }
@@ -193,7 +205,7 @@ struct FunctionIr<'a, 'm> {
 
 impl<'a, 'm> FunctionIr<'a, 'm> {
     fn new(module: &'m mut Module<'a>, instance: &Instance<'a>) -> Self {
-        let function = &module.program.functions[instance.function];
+        let function = module.functions.definitions[instance.function];
         Self {
             module,
             function,
@@ -473,8 +485,12 @@ impl<'a, 'm> FunctionIr<'a, 'm> {
             );
         }
 
-        let index = self.module.functions[name];
-        let callee = &self.module.program.functions[index];
+        let index = self
+            .module
+            .functions
+            .find(self.function.span.file, name)
+            .unwrap();
+        let callee = self.module.functions.definitions[index];
         let types: Vec<_> = actuals
             .iter()
             .filter_map(|actual| match actual {

@@ -4,6 +4,23 @@ use std::fmt;
 #[derive(Clone, Debug)]
 pub struct Program {
     pub functions: Vec<Function>,
+    pub modules: Vec<ModuleDecl>,
+    pub imports: Vec<Import>,
+}
+
+#[derive(Clone, Debug)]
+pub struct ModuleDecl {
+    pub name: String,
+    pub public: bool,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct Import {
+    pub from_root: bool,
+    pub modules: Vec<String>,
+    pub name: String,
+    pub span: Span,
 }
 
 #[derive(Clone, Debug)]
