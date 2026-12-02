@@ -1,0 +1,145 @@
+use crate::diagnostics::Span;
+use std::fmt;
+
+#[derive(Clone, Debug)]
+pub struct Program {
+    pub functions: Vec<Function>,
+}
+
+#[derive(Clone, Debug)]
+pub struct Function {
+    pub public: bool,
+    pub name: String,
+    pub formals: Vec<Formal>,
+    pub params: Vec<Param>,
+    pub result: Type,
+    pub origins: Vec<String>,
+    pub effects: Vec<String>,
+    pub body: Block,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub enum Formal {
+    Lifetime(String),
+    Type { name: String, bound: String },
+}
+
+#[derive(Clone, Debug)]
+pub struct Param {
+    pub name: String,
+    pub ty: Type,
+    pub comptime: bool,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub enum Type {
+    Plain(String),
+    Own(String),
+    Ref {
+        lifetime: String,
+        mutable: bool,
+        target: String,
+    },
+}
+
+impl fmt::Display for Type {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Plain(name) => formatter.write_str(name),
+            Self::Own(name) => write!(formatter, "own {name}"),
+            Self::Ref {
+                lifetime,
+                mutable,
+                target,
+            } => {
+                let qualifier = if *mutable { "mut " } else { "" };
+                write!(formatter, "&'{lifetime} {qualifier}{target}")
+            }
+        }
+    }
+}
+
+#[derive(Clone, Debug)]
+pub struct Block {
+    pub statements: Vec<Stmt>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub enum Stmt {
+    Bind {
+        name: String,
+        mutable: bool,
+        ty: Type,
+        value: Expr,
+        span: Span,
+    },
+    Assign {
+        place: Place,
+        value: Expr,
+    },
+    Return(Expr, Span),
+    Expr(Expr),
+    If {
+        condition: Expr,
+        yes: Block,
+        no: Block,
+    },
+    Loop(Block),
+    Region {
+        lifetime: String,
+        body: Block,
+        span: Span,
+    },
+    Break(Span),
+    Continue(Span),
+}
+
+#[derive(Clone, Debug)]
+pub struct Place {
+    pub name: String,
+    pub deref: bool,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub enum Actual {
+    Lifetime(String),
+    Type(String),
+}
+
+#[derive(Clone, Debug)]
+pub struct Arg {
+    pub comptime: bool,
+    pub value: Expr,
+}
+
+#[derive(Clone, Debug)]
+pub struct Expr {
+    pub kind: ExprKind,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub enum ExprKind {
+    Copy(Place),
+    Move(String),
+    Borrow {
+        mutable: bool,
+        lifetime: String,
+        name: String,
+    },
+    Call {
+        name: String,
+        actuals: Vec<Actual>,
+        args: Vec<Arg>,
+    },
+    Integer {
+        digits: String,
+        ty: String,
+    },
+    Bool(bool),
+    Unit,
+}

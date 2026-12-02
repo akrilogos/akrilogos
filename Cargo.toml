@@ -1,0 +1,18 @@
+[package]
+name = "akrilogos"
+version = "0.1.0"
+edition = "2021"
+description = "Akrilogos language core prototype"
+license = "MIT"
+
+[dependencies]
+serde_json = "1.0"
+sha2 = "0.10"
+
+[lib]
+name = "akrilogos"
+path = "src/lib.rs"
+
+[[bin]]
+name = "akrilogos"
+path = "src/main.rs"

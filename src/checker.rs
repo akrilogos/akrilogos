@@ -1,0 +1,962 @@
+use std::collections::{BTreeMap, BTreeSet};
+
+use crate::{
+    ast::*,
+    diagnostics::{Diagnostic, Diagnostics, Span},
+    lexer::INTEGER_TYPES,
+};
+
+#[derive(Clone, Debug)]
+pub struct CheckOptions {
+    pub usize_bits: UsizeWidth,
+    pub resource_types: BTreeSet<String>,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub enum UsizeWidth {
+    Bits16,
+    Bits32,
+    Bits64,
+}
+
+impl Default for CheckOptions {
+    fn default() -> Self {
+        Self {
+            usize_bits: match usize::BITS {
+                16 => UsizeWidth::Bits16,
+                32 => UsizeWidth::Bits32,
+                _ => UsizeWidth::Bits64,
+            },
+            resource_types: BTreeSet::new(),
+        }
+    }
+}
+
+const EFFECTS: &[&str] = &[
+    "allocate",
+    "block",
+    "foreign",
+    "io",
+    "nondeterministic",
+    "release",
+];
+
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+enum Origin {
+    Param(String),
+    Local,
+}
+
+#[derive(Clone)]
+struct Value {
+    ty: Type,
+    origins: BTreeSet<Origin>,
+    comptime: bool,
+}
+
+impl Value {
+    fn new(ty: Type) -> Self {
+        Self {
+            ty,
+            origins: BTreeSet::new(),
+            comptime: false,
+        }
+    }
+}
+
+#[derive(Clone, PartialEq, Eq)]
+struct Binding {
+    ty: Type,
+    mutable: bool,
+    comptime: bool,
+    depth: usize,
+    moved: bool,
+    origins: BTreeSet<Origin>,
+    loans: BTreeMap<String, bool>,
+}
+
+#[derive(Clone, Default, PartialEq, Eq)]
+struct Env {
+    bindings: BTreeMap<String, Binding>,
+    regions: BTreeMap<String, usize>,
+    depth: usize,
+}
+
+#[derive(Default)]
+struct Flow {
+    next: Option<Env>,
+    breaks: Option<Env>,
+    continues: Option<Env>,
+}
+
+impl Flow {
+    fn next(env: Env) -> Self {
+        Self {
+            next: Some(env),
+            ..Self::default()
+        }
+    }
+}
+
+fn plain(name: &str) -> Type {
+    Type::Plain(name.into())
+}
+
+fn scalar(name: &str) -> bool {
+    name == "bool" || INTEGER_TYPES.contains(&name)
+}
+
+pub fn check(program: &Program, diagnostics: &mut Diagnostics) {
+    check_with_options(program, &CheckOptions::default(), diagnostics);
+}
+
+pub fn check_with_options(
+    program: &Program,
+    options: &CheckOptions,
+    diagnostics: &mut Diagnostics,
+) {
+    let mut functions = BTreeMap::new();
+    for function in &program.functions {
+        if functions.contains_key(function.name.as_str()) || intrinsic(&function.name).is_some() {
+            diagnostics.push(Diagnostic::error(
+                function.span,
+                "N001",
+                format!("duplicate function `{}`", function.name),
+            ));
+        } else {
+            functions.insert(function.name.as_str(), function);
+        }
+    }
+    for function in &program.functions {
+        FunctionCheck {
+            function,
+            functions: &functions,
+            options,
+            diagnostics,
+        }
+        .run();
+    }
+}
+
+struct FunctionCheck<'a> {
+    function: &'a Function,
+    functions: &'a BTreeMap<&'a str, &'a Function>,
+    options: &'a CheckOptions,
+    diagnostics: &'a mut Diagnostics,
+}
+
+impl FunctionCheck<'_> {
+    fn error(&mut self, span: Span, code: &'static str, message: impl Into<String>) {
+        self.diagnostics
+            .push(Diagnostic::error(span, code, message));
+    }
+
+    fn lifetime_param(&self, name: &str) -> bool {
+        self.function
+            .formals
+            .iter()
+            .any(|formal| matches!(formal, Formal::Lifetime(lifetime) if lifetime == name))
+    }
+
+    fn visible_lifetime(&self, env: &Env, name: &str) -> bool {
+        self.lifetime_param(name) || env.regions.contains_key(name)
+    }
+
+    fn copy_type(&self, name: &str) -> bool {
+        name == "unit" || scalar(name) || self.function.formals.iter().any(|formal| {
+            matches!(formal, Formal::Type { name: formal_name, bound } if formal_name == name && bound == "Copy")
+        })
+    }
+
+    fn check_type(&mut self, env: &Env, ty: &Type, span: Span) -> bool {
+        let valid = match ty {
+            Type::Plain(name) => self.copy_type(name),
+            Type::Own(name) => self.options.resource_types.contains(name),
+            Type::Ref {
+                lifetime, target, ..
+            } => {
+                if !self.visible_lifetime(env, lifetime) {
+                    self.error(span, "B001", format!("unknown lifetime `'{lifetime}`"));
+                    return false;
+                }
+                self.copy_type(target) || self.options.resource_types.contains(target)
+            }
+        };
+        if !valid {
+            self.error(span, "N001", format!("unknown type {ty}"));
+        }
+        valid
+    }
+
+    fn run(&mut self) {
+        let function = self.function;
+        let mut env = Env::default();
+        let mut lifetimes = BTreeSet::new();
+        let mut types = BTreeSet::new();
+        let start_errors = self.diagnostics.items.len();
+        for formal in &function.formals {
+            match formal {
+                Formal::Lifetime(name) if !lifetimes.insert(name) => self.error(
+                    function.span,
+                    "N001",
+                    format!("duplicate lifetime `'{name}`"),
+                ),
+                Formal::Type { name, bound } => {
+                    if scalar(name)
+                        || self.options.resource_types.contains(name)
+                        || !types.insert(name)
+                    {
+                        self.error(function.span, "N001", format!("duplicate type `{name}`"));
+                    }
+                    if bound != "Copy" {
+                        self.error(function.span, "T001", "only the `Copy` bound is supported");
+                    }
+                }
+                _ => {}
+            }
+        }
+        for param in &function.params {
+            self.check_type(&env, &param.ty, param.span);
+            if param.comptime && !matches!(&param.ty, Type::Plain(name) if scalar(name)) {
+                self.error(
+                    param.span,
+                    "T002",
+                    "comptime parameters require a scalar type",
+                );
+            }
+            if env.bindings.contains_key(&param.name) {
+                self.error(
+                    param.span,
+                    "N001",
+                    format!("duplicate binding `{}`", param.name),
+                );
+                continue;
+            }
+            let mut value = Value::new(param.ty.clone());
+            if matches!(param.ty, Type::Ref { .. }) {
+                value.origins.insert(Origin::Param(param.name.clone()));
+            }
+            Self::bind(
+                &mut env,
+                &param.name,
+                param.ty.clone(),
+                false,
+                param.comptime,
+                Some(value),
+            );
+        }
+        self.check_type(&env, &function.result, function.span);
+        let origins_valid = match &function.result {
+            Type::Ref {
+                lifetime,
+                mutable: false,
+                ..
+            } => {
+                let mut after = 0;
+                !function.origins.is_empty() && function.origins.iter().all(|origin| {
+                    let Some(index) = function.params[after..].iter().position(|param| {
+                        &param.name == origin && matches!(&param.ty, Type::Ref { lifetime: param_lifetime, mutable: false, .. } if param_lifetime == lifetime)
+                    }) else { return false; };
+                    after += index + 1;
+                    true
+                })
+            }
+            Type::Ref { mutable: true, .. } => false,
+            _ => function.origins.is_empty(),
+        };
+        if !origins_valid {
+            self.error(function.span, "B001", "invalid return reference origins");
+        }
+        if function
+            .effects
+            .iter()
+            .any(|effect| !EFFECTS.contains(&effect.as_str()))
+            || function.effects.windows(2).any(|pair| pair[0] >= pair[1])
+        {
+            self.error(
+                function.span,
+                "E001",
+                "effects must be known, sorted, and unique",
+            );
+        }
+        if self.diagnostics.items.len() != start_errors {
+            return;
+        }
+        let flow = self.block(&function.body, env, 0, None, true);
+        if let Some(env) = flow.next {
+            let end = Self::block_end(&function.body);
+            self.check_exit(&env, 0, end);
+            self.error(end, "T003", "function can exit without an explicit return");
+        }
+    }
+
+    fn bind(
+        env: &mut Env,
+        name: &str,
+        ty: Type,
+        mutable: bool,
+        comptime: bool,
+        value: Option<Value>,
+    ) {
+        env.bindings.insert(
+            name.into(),
+            Binding {
+                ty,
+                mutable,
+                comptime,
+                depth: env.depth,
+                moved: value.is_none(),
+                origins: value.map_or_else(BTreeSet::new, |value| value.origins),
+                loans: BTreeMap::new(),
+            },
+        );
+    }
+
+    fn require(&mut self, value: &Value, expected: &Type, span: Span) -> bool {
+        if &value.ty == expected {
+            return true;
+        }
+        let rule = match (&value.ty, expected) {
+            (
+                Type::Ref {
+                    lifetime: actual, ..
+                },
+                Type::Ref {
+                    lifetime: expected, ..
+                },
+            ) if actual != expected => "B001",
+            _ => "T001",
+        };
+        self.error(
+            span,
+            rule,
+            format!("expected {expected}, found {}", value.ty),
+        );
+        false
+    }
+
+    fn block_end(block: &Block) -> Span {
+        Span::new(block.span.end - 1, block.span.end)
+    }
+
+    fn check_exit(&mut self, env: &Env, depth: usize, span: Span) {
+        for (name, binding) in &env.bindings {
+            if binding.depth >= depth && matches!(binding.ty, Type::Own(_)) && !binding.moved {
+                self.error(
+                    span,
+                    "O003",
+                    format!("resource `{name}` still held at scope exit"),
+                );
+            }
+        }
+    }
+
+    fn leave(env: &mut Env, depth: usize, region: Option<&str>) {
+        env.bindings.retain(|_, binding| binding.depth < depth);
+        if let Some(region) = region {
+            env.regions.remove(region);
+            for binding in env.bindings.values_mut() {
+                binding.loans.remove(region);
+            }
+        }
+        env.depth -= 1;
+    }
+
+    fn merge(&mut self, slot: &mut Option<Env>, other: Option<Env>, span: Span, reachable: bool) {
+        let Some(other) = other else {
+            return;
+        };
+        let Some(current) = slot.as_mut() else {
+            *slot = Some(other);
+            return;
+        };
+        for (name, binding) in &mut current.bindings {
+            let incoming = &other.bindings[name];
+            if reachable && matches!(binding.ty, Type::Own(_)) && binding.moved != incoming.moved {
+                self.error(
+                    span,
+                    "O004",
+                    format!("incoming paths disagree on ownership of `{name}`"),
+                );
+            }
+            binding.moved |= incoming.moved;
+            binding.origins.extend(incoming.origins.iter().cloned());
+            for (region, mutable) in &incoming.loans {
+                *binding.loans.entry(region.clone()).or_default() |= mutable;
+            }
+        }
+    }
+
+    fn block(
+        &mut self,
+        block: &Block,
+        mut env: Env,
+        loop_depth: usize,
+        region: Option<&str>,
+        reachable: bool,
+    ) -> Flow {
+        env.depth += 1;
+        let depth = env.depth;
+        if let Some(region) = region {
+            env.regions.insert(region.into(), depth);
+        }
+        let mut flow = Flow::default();
+        let mut live = true;
+        for statement in &block.statements {
+            let mut result = self.statement(statement, &mut env, loop_depth, reachable && live);
+            let end = Self::block_end(block);
+            if live {
+                for exit in [&mut result.breaks, &mut result.continues]
+                    .into_iter()
+                    .flatten()
+                {
+                    Self::leave(exit, depth, region);
+                }
+                self.merge(&mut flow.breaks, result.breaks, end, reachable);
+                self.merge(&mut flow.continues, result.continues, end, reachable);
+            }
+            if let Some(next) = result.next {
+                env = next;
+            } else {
+                live = false;
+            }
+        }
+        if live {
+            if reachable {
+                self.check_exit(&env, depth, Self::block_end(block));
+            }
+            Self::leave(&mut env, depth, region);
+            flow.next = Some(env);
+        }
+        flow
+    }
+
+    fn statement(
+        &mut self,
+        stmt: &Stmt,
+        env: &mut Env,
+        loop_depth: usize,
+        reachable: bool,
+    ) -> Flow {
+        match stmt {
+            Stmt::Bind {
+                name,
+                mutable,
+                ty,
+                value,
+                span,
+            } => {
+                let valid_type = self.check_type(env, ty, *span);
+                let value_info = self
+                    .expr(env, value, reachable)
+                    .filter(|info| valid_type && self.require(info, ty, value.span));
+                if env.bindings.contains_key(name) {
+                    self.error(*span, "N001", format!("duplicate binding `{name}`"));
+                } else {
+                    self.check_storage(env, ty, env.depth, *span);
+                    Self::bind(env, name, ty.clone(), *mutable, false, value_info);
+                }
+            }
+            Stmt::Assign { place, value } => {
+                let info = self.expr(env, value, reachable);
+                self.assign(env, place, info, value.span, reachable);
+            }
+            Stmt::Return(value, span) => {
+                if let Some(info) = self.expr(env, value, reachable) {
+                    if self.require(&info, &self.function.result, value.span) && matches!(info.ty, Type::Ref { .. }) &&
+                        (info.origins.is_empty() || info.origins.iter().any(|origin| !matches!(origin, Origin::Param(name) if self.function.origins.contains(name)))) {
+                        self.error(value.span, "B001", "returned reference has an undeclared origin");
+                    }
+                }
+                if reachable {
+                    self.check_exit(env, 0, *span);
+                }
+                return Flow::default();
+            }
+            Stmt::Expr(expr) => {
+                if let Some(info) = self.expr(env, expr, reachable) {
+                    self.require(&info, &plain("unit"), expr.span);
+                }
+            }
+            Stmt::If { condition, yes, no } => {
+                if let Some(info) = self.expr(env, condition, reachable) {
+                    self.require(&info, &plain("bool"), condition.span);
+                }
+                let mut left = self.block(yes, env.clone(), loop_depth, None, reachable);
+                let right = self.block(no, env.clone(), loop_depth, None, reachable);
+                for (slot, other) in [
+                    (&mut left.next, right.next),
+                    (&mut left.breaks, right.breaks),
+                    (&mut left.continues, right.continues),
+                ] {
+                    self.merge(slot, other, Self::block_end(no), reachable);
+                }
+                return left;
+            }
+            Stmt::Loop(body) => {
+                let mut entry = env.clone();
+                loop {
+                    let mut flow = self.block(body, entry.clone(), env.depth + 1, None, reachable);
+                    let end = Self::block_end(body);
+                    self.merge(&mut flow.next, flow.continues, end, reachable);
+                    let mut header = Some(entry.clone());
+                    self.merge(&mut header, flow.next, end, reachable);
+                    let header = header.unwrap();
+                    if header == entry || !reachable {
+                        return Flow {
+                            next: flow.breaks,
+                            ..Flow::default()
+                        };
+                    }
+                    entry = header;
+                }
+            }
+            Stmt::Region {
+                lifetime,
+                body,
+                span,
+            } => {
+                if self.visible_lifetime(env, lifetime) {
+                    self.error(*span, "N001", format!("duplicate lifetime `'{lifetime}`"));
+                    return self.block(body, env.clone(), loop_depth, None, reachable);
+                }
+                return self.block(body, env.clone(), loop_depth, Some(lifetime), reachable);
+            }
+            Stmt::Break(span) | Stmt::Continue(span) => {
+                if loop_depth == 0 {
+                    self.error(*span, "T003", "loop jump outside a loop");
+                    return Flow::next(env.clone());
+                }
+                if reachable {
+                    self.check_exit(env, loop_depth, *span);
+                }
+                return if matches!(stmt, Stmt::Break(_)) {
+                    Flow {
+                        breaks: Some(env.clone()),
+                        ..Flow::default()
+                    }
+                } else {
+                    Flow {
+                        continues: Some(env.clone()),
+                        ..Flow::default()
+                    }
+                };
+            }
+        }
+        Flow::next(env.clone())
+    }
+
+    fn check_storage(&mut self, env: &Env, ty: &Type, depth: usize, span: Span) -> bool {
+        if let Type::Ref { lifetime, .. } = ty {
+            if env
+                .regions
+                .get(lifetime)
+                .is_some_and(|region| depth < *region)
+            {
+                self.error(span, "B001", "reference escapes its region");
+                return false;
+            }
+        }
+        true
+    }
+
+    fn binding(&mut self, env: &Env, name: &str, span: Span) -> Option<Binding> {
+        if let Some(binding) = env.bindings.get(name) {
+            return Some(binding.clone());
+        }
+        self.error(span, "N001", format!("unknown binding `{name}`"));
+        None
+    }
+
+    fn access(
+        &mut self,
+        binding: &Binding,
+        name: &str,
+        span: Span,
+        exclusive: bool,
+        reachable: bool,
+    ) -> bool {
+        if !reachable {
+            return true;
+        }
+        if binding.moved {
+            let rule = match binding.ty {
+                Type::Own(_) => "O001",
+                Type::Ref { mutable: true, .. } => "B002",
+                _ => return false,
+            };
+            self.error(span, rule, format!("binding `{name}` has been moved"));
+            return false;
+        }
+        self.loan_access(binding, name, span, exclusive, reachable)
+    }
+
+    fn loan_access(
+        &mut self,
+        binding: &Binding,
+        name: &str,
+        span: Span,
+        exclusive: bool,
+        reachable: bool,
+    ) -> bool {
+        if reachable && binding.loans.values().any(|mutable| *mutable || exclusive) {
+            self.error(
+                span,
+                "B002",
+                format!("active borrow conflicts with access to `{name}`"),
+            );
+            return false;
+        }
+        true
+    }
+
+    fn assign(
+        &mut self,
+        env: &mut Env,
+        place: &Place,
+        value: Option<Value>,
+        value_span: Span,
+        reachable: bool,
+    ) {
+        let Some(binding) = self.binding(env, &place.name, place.span) else {
+            return;
+        };
+        if place.deref {
+            if !self.access(&binding, &place.name, place.span, false, reachable) {
+                return;
+            }
+            if let Type::Ref {
+                mutable: true,
+                target,
+                ..
+            } = &binding.ty
+            {
+                if self.copy_type(target) {
+                    if let Some(value) = &value {
+                        self.require(value, &plain(target), value_span);
+                    }
+                    return;
+                }
+            }
+            self.error(
+                place.span,
+                "T001",
+                "writing through a reference requires an exclusive reference to a copyable value",
+            );
+            return;
+        }
+        if !binding.mutable || matches!(binding.ty, Type::Ref { mutable: true, .. }) {
+            self.error(
+                place.span,
+                "T001",
+                format!("binding `{}` cannot be reassigned", place.name),
+            );
+            return;
+        }
+        if !self.loan_access(&binding, &place.name, place.span, true, reachable) {
+            return;
+        }
+        if reachable && matches!(binding.ty, Type::Own(_)) && !binding.moved {
+            self.error(
+                place.span,
+                "O002",
+                format!("binding `{}` still holds a resource", place.name),
+            );
+            return;
+        }
+        if let Some(value) = value {
+            if self.require(&value, &binding.ty, value_span)
+                && self.check_storage(env, &binding.ty, binding.depth, place.span)
+            {
+                let binding = env.bindings.get_mut(&place.name).unwrap();
+                binding.moved = false;
+                binding.origins = value.origins;
+            }
+        }
+    }
+
+    fn expr(&mut self, env: &mut Env, expr: &Expr, reachable: bool) -> Option<Value> {
+        let span = expr.span;
+        match &expr.kind {
+            ExprKind::Unit => Some(Value::new(plain("unit"))),
+            ExprKind::Bool(_) => Some(Value {
+                comptime: true,
+                ..Value::new(plain("bool"))
+            }),
+            ExprKind::Integer { digits, ty } => {
+                let max = match ty.as_str() {
+                    "u8" => u64::from(u8::MAX),
+                    "u16" => u64::from(u16::MAX),
+                    "u32" => u64::from(u32::MAX),
+                    "usize" => match self.options.usize_bits {
+                        UsizeWidth::Bits16 => u64::from(u16::MAX),
+                        UsizeWidth::Bits32 => u64::from(u32::MAX),
+                        UsizeWidth::Bits64 => u64::MAX,
+                    },
+                    _ => u64::MAX,
+                };
+                if !digits.parse::<u64>().is_ok_and(|number| number <= max) {
+                    self.error(
+                        span,
+                        "T001",
+                        format!("integer literal out of range for `{ty}`"),
+                    );
+                    return None;
+                }
+                Some(Value {
+                    comptime: true,
+                    ..Value::new(plain(ty))
+                })
+            }
+            ExprKind::Copy(place) => {
+                let binding = self.binding(env, &place.name, place.span)?;
+                if !self.access(&binding, &place.name, place.span, false, reachable) {
+                    return None;
+                }
+                if place.deref {
+                    if let Type::Ref { target, .. } = &binding.ty {
+                        if self.copy_type(target) {
+                            return Some(Value::new(plain(target)));
+                        }
+                    }
+                    self.error(
+                        place.span,
+                        "T001",
+                        "dereference requires a reference to a copyable value",
+                    );
+                    return None;
+                }
+                match binding.ty {
+                    Type::Own(_) => {
+                        self.error(span, "O001", "cannot copy an owned resource");
+                        None
+                    }
+                    Type::Ref { mutable: true, .. } => {
+                        self.error(span, "B002", "cannot copy an exclusive reference");
+                        None
+                    }
+                    ty => Some(Value {
+                        ty,
+                        origins: binding.origins,
+                        comptime: binding.comptime,
+                    }),
+                }
+            }
+            ExprKind::Move(name) => {
+                let binding = self.binding(env, name, span)?;
+                if !matches!(binding.ty, Type::Own(_) | Type::Ref { mutable: true, .. }) {
+                    self.error(
+                        span,
+                        "T001",
+                        "move requires an owned resource or exclusive reference",
+                    );
+                    return None;
+                }
+                if !self.access(&binding, name, span, true, reachable) {
+                    return None;
+                }
+                env.bindings.get_mut(name).unwrap().moved = true;
+                Some(Value {
+                    origins: binding.origins,
+                    ..Value::new(binding.ty)
+                })
+            }
+            ExprKind::Borrow {
+                mutable,
+                lifetime,
+                name,
+            } => {
+                let binding = self.binding(env, name, span)?;
+                if !env
+                    .regions
+                    .get(lifetime)
+                    .is_some_and(|depth| binding.depth < *depth)
+                {
+                    self.error(
+                        span,
+                        "B001",
+                        "borrow requires a local region entered after the binding was declared",
+                    );
+                    return None;
+                }
+                let target = match &binding.ty {
+                    Type::Plain(name) | Type::Own(name) => name.clone(),
+                    Type::Ref { .. } => {
+                        self.error(span, "B001", "reborrowing is unsupported");
+                        return None;
+                    }
+                };
+                if *mutable && !binding.mutable {
+                    self.error(span, "T001", "mutable borrow requires a `var` binding");
+                    return None;
+                }
+                if !self.access(&binding, name, span, *mutable, reachable) {
+                    return None;
+                }
+                env.bindings
+                    .get_mut(name)
+                    .unwrap()
+                    .loans
+                    .insert(lifetime.clone(), *mutable);
+                let ty = Type::Ref {
+                    lifetime: lifetime.clone(),
+                    mutable: *mutable,
+                    target,
+                };
+                Some(Value {
+                    origins: BTreeSet::from([Origin::Local]),
+                    ..Value::new(ty)
+                })
+            }
+            ExprKind::Call {
+                name,
+                actuals,
+                args,
+            } => self.call(env, name, actuals, args, span, reachable),
+        }
+    }
+
+    fn call(
+        &mut self,
+        env: &mut Env,
+        name: &str,
+        actuals: &[Actual],
+        args: &[Arg],
+        span: Span,
+        reachable: bool,
+    ) -> Option<Value> {
+        let values: Vec<_> = args
+            .iter()
+            .map(|arg| self.expr(env, &arg.value, reachable))
+            .collect();
+        if let Some(operation) = intrinsic(name) {
+            if !actuals.is_empty() || args.len() != 2 {
+                self.error(span, "T001", "incorrect intrinsic arguments");
+            }
+            for (arg, value) in args.iter().zip(&values) {
+                if arg.comptime {
+                    self.error(arg.value.span, "T002", "unexpected comptime marker");
+                }
+                if let Some(value) = value {
+                    self.require(value, &plain("u32"), arg.value.span);
+                }
+            }
+            return Some(Value::new(plain(operation.result())));
+        }
+        let Some(&callee) = self.functions.get(name) else {
+            self.error(span, "N001", format!("unknown function `{name}`"));
+            return None;
+        };
+        if callee
+            .effects
+            .iter()
+            .any(|effect| !self.function.effects.contains(effect))
+        {
+            self.error(
+                span,
+                "E001",
+                format!("effects of `{name}` exceed the caller's declared effects"),
+            );
+        }
+        if actuals.len() != callee.formals.len() || args.len() != callee.params.len() {
+            self.error(
+                span,
+                "T001",
+                format!("incorrect number of arguments for `{name}`"),
+            );
+            return None;
+        }
+        let mut types = BTreeMap::new();
+        let mut lifetimes = BTreeMap::new();
+        for (formal, actual) in callee.formals.iter().zip(actuals) {
+            match (formal, actual) {
+                (Formal::Type { name, .. }, Actual::Type(ty)) if self.copy_type(ty) => {
+                    types.insert(name.as_str(), ty.as_str());
+                }
+                (Formal::Lifetime(name), Actual::Lifetime(lifetime)) => {
+                    if !self.visible_lifetime(env, lifetime) {
+                        self.error(span, "B001", format!("unknown lifetime `'{lifetime}`"));
+                        return None;
+                    }
+                    lifetimes.insert(name.as_str(), lifetime.as_str());
+                }
+                _ => {
+                    self.error(span, "T001", "generic argument does not satisfy its formal");
+                    return None;
+                }
+            }
+        }
+        let mut valid = true;
+        let mut origins = BTreeSet::new();
+        for ((param, arg), value) in callee.params.iter().zip(args).zip(values) {
+            if arg.comptime != param.comptime
+                || (arg.comptime && value.as_ref().is_some_and(|info| !info.comptime))
+            {
+                self.error(
+                    arg.value.span,
+                    "T002",
+                    "argument does not satisfy the comptime parameter contract",
+                );
+                valid = false;
+            }
+            if let Some(info) = value {
+                valid &= self.require(
+                    &info,
+                    &substitute(&param.ty, &types, &lifetimes),
+                    arg.value.span,
+                );
+                if callee.origins.contains(&param.name) {
+                    origins.extend(info.origins);
+                }
+            } else {
+                valid = false;
+            }
+        }
+        valid.then(|| Value {
+            origins,
+            ..Value::new(substitute(&callee.result, &types, &lifetimes))
+        })
+    }
+}
+
+fn substitute(ty: &Type, types: &BTreeMap<&str, &str>, lifetimes: &BTreeMap<&str, &str>) -> Type {
+    match ty {
+        Type::Plain(name) => plain(types.get(name.as_str()).copied().unwrap_or(name)),
+        Type::Ref {
+            lifetime,
+            mutable,
+            target,
+        } => Type::Ref {
+            lifetime: lifetimes
+                .get(lifetime.as_str())
+                .copied()
+                .unwrap_or(lifetime)
+                .into(),
+            mutable: *mutable,
+            target: types.get(target.as_str()).copied().unwrap_or(target).into(),
+        },
+        Type::Own(_) => ty.clone(),
+    }
+}
+
+pub(crate) enum Intrinsic {
+    LessU32,
+    AddWrappingU32,
+}
+
+impl Intrinsic {
+    fn result(self) -> &'static str {
+        match self {
+            Self::LessU32 => "bool",
+            Self::AddWrappingU32 => "u32",
+        }
+    }
+}
+
+pub(crate) fn intrinsic(name: &str) -> Option<Intrinsic> {
+    match name {
+        "less_u32" => Some(Intrinsic::LessU32),
+        "add_wrapping_u32" => Some(Intrinsic::AddWrappingU32),
+        _ => None,
+    }
+}

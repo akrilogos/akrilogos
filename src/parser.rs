@@ -1,0 +1,398 @@
+use crate::{
+    ast::*,
+    diagnostics::{Diagnostic, Diagnostics, Span},
+    lexer::{Token, TokenKind},
+};
+
+pub struct Parser<'a> {
+    tokens: Vec<Token>,
+    pos: usize,
+    diagnostics: &'a mut Diagnostics,
+}
+
+impl<'a> Parser<'a> {
+    pub fn new(tokens: Vec<Token>, diagnostics: &'a mut Diagnostics) -> Self {
+        Self {
+            tokens,
+            pos: 0,
+            diagnostics,
+        }
+    }
+
+    fn peek(&self) -> &TokenKind {
+        &self.tokens[self.pos].kind
+    }
+    fn span(&self) -> Span {
+        self.tokens[self.pos].span
+    }
+    fn bump(&mut self) -> Token {
+        let token = self.tokens[self.pos].clone();
+        if token.kind != TokenKind::Eof {
+            self.pos += 1;
+        }
+        token
+    }
+
+    fn since(&self, start: Span) -> Span {
+        Span::new(start.start, self.tokens[self.pos - 1].span.end)
+    }
+
+    fn eat(&mut self, kind: TokenKind) -> bool {
+        if *self.peek() != kind {
+            return false;
+        }
+        self.bump();
+        true
+    }
+
+    fn error<T>(&mut self, message: impl Into<String>) -> Option<T> {
+        if *self.peek() != TokenKind::Invalid {
+            self.diagnostics
+                .push(Diagnostic::error(self.span(), "S001", message));
+        }
+        None
+    }
+
+    fn expect(&mut self, kind: TokenKind, text: &str) -> Option<()> {
+        if self.eat(kind) {
+            Some(())
+        } else {
+            self.error(format!("expected {text}"))
+        }
+    }
+
+    fn symbol(&mut self, symbol: char) -> Option<()> {
+        if self.eat(TokenKind::Symbol(symbol)) {
+            Some(())
+        } else {
+            self.error(format!("expected `{symbol}`"))
+        }
+    }
+
+    fn ident(&mut self) -> Option<String> {
+        if let TokenKind::Ident(name) = self.peek() {
+            let name = name.clone();
+            self.bump();
+            Some(name)
+        } else {
+            self.error("expected identifier")
+        }
+    }
+
+    fn lifetime(&mut self) -> Option<String> {
+        if let TokenKind::Lifetime(name) = self.peek() {
+            let name = name.clone();
+            self.bump();
+            Some(name)
+        } else {
+            self.error("expected lifetime")
+        }
+    }
+
+    fn list<T>(
+        &mut self,
+        end: char,
+        allow_empty: bool,
+        item: fn(&mut Self) -> Option<T>,
+    ) -> Option<Vec<T>> {
+        let mut values = Vec::new();
+        if allow_empty && self.eat(TokenKind::Symbol(end)) {
+            return Some(values);
+        }
+        loop {
+            values.push(item(self)?);
+            if !self.eat(TokenKind::Symbol(',')) {
+                break;
+            }
+        }
+        self.symbol(end)?;
+        Some(values)
+    }
+
+    pub fn parse_program(&mut self) -> Program {
+        let mut functions = Vec::new();
+        while *self.peek() != TokenKind::Eof {
+            let start = self.pos;
+            if let Some(function) = self.function() {
+                functions.push(function);
+            } else {
+                if self.pos == start {
+                    self.bump();
+                }
+                while !matches!(
+                    self.peek(),
+                    TokenKind::Eof | TokenKind::Keyword("fn" | "pub")
+                ) {
+                    self.bump();
+                }
+            }
+        }
+        Program { functions }
+    }
+
+    fn function(&mut self) -> Option<Function> {
+        let start = self.span();
+        let public = self.eat(TokenKind::Keyword("pub"));
+        self.expect(TokenKind::Keyword("fn"), "`fn`")?;
+        let name = self.ident()?;
+        let formals = if self.eat(TokenKind::Symbol('[')) {
+            self.list(']', false, Self::formal)?
+        } else {
+            vec![]
+        };
+        self.symbol('(')?;
+        let params = self.list(')', true, Self::param)?;
+        self.expect(TokenKind::Arrow, "`->`")?;
+        let result = self.ty()?;
+        let origins = self.clause("from")?;
+        let effects = self.clause("effects")?;
+        let body = self.block()?;
+        Some(Function {
+            public,
+            name,
+            formals,
+            params,
+            result,
+            origins,
+            effects,
+            body,
+            span: self.since(start),
+        })
+    }
+
+    fn clause(&mut self, keyword: &'static str) -> Option<Vec<String>> {
+        if self.eat(TokenKind::Keyword(keyword)) {
+            self.symbol('(')?;
+            self.list(')', false, Self::ident)
+        } else {
+            Some(vec![])
+        }
+    }
+
+    fn formal(&mut self) -> Option<Formal> {
+        if matches!(self.peek(), TokenKind::Lifetime(_)) {
+            return Some(Formal::Lifetime(self.lifetime()?));
+        }
+        let name = self.ident()?;
+        self.symbol(':')?;
+        Some(Formal::Type {
+            name,
+            bound: self.ident()?,
+        })
+    }
+
+    fn param(&mut self) -> Option<Param> {
+        let start = self.span();
+        let comptime = self.eat(TokenKind::Keyword("comptime"));
+        let name = self.ident()?;
+        self.symbol(':')?;
+        let ty = self.ty()?;
+        Some(Param {
+            comptime,
+            name,
+            ty,
+            span: self.since(start),
+        })
+    }
+
+    fn plain_type(&mut self) -> Option<String> {
+        if self.eat(TokenKind::Keyword("unit")) {
+            Some("unit".into())
+        } else {
+            self.ident()
+        }
+    }
+
+    fn ty(&mut self) -> Option<Type> {
+        if self.eat(TokenKind::Keyword("own")) {
+            return Some(Type::Own(self.ident()?));
+        }
+        if self.eat(TokenKind::Symbol('&')) {
+            let lifetime = self.lifetime()?;
+            let mutable = self.eat(TokenKind::Keyword("mut"));
+            return Some(Type::Ref {
+                lifetime,
+                mutable,
+                target: self.plain_type()?,
+            });
+        }
+        Some(Type::Plain(self.plain_type()?))
+    }
+
+    fn block(&mut self) -> Option<Block> {
+        let start = self.span();
+        self.symbol('{')?;
+        let mut statements = Vec::new();
+        while !self.eat(TokenKind::Symbol('}')) {
+            statements.push(self.statement()?);
+        }
+        Some(Block {
+            statements,
+            span: self.since(start),
+        })
+    }
+
+    fn statement(&mut self) -> Option<Stmt> {
+        let start = self.span();
+        let statement = match self.peek() {
+            TokenKind::Keyword("let" | "var") => {
+                let mutable = self.bump().kind == TokenKind::Keyword("var");
+                let name = self.ident()?;
+                self.symbol(':')?;
+                let ty = self.ty()?;
+                self.symbol('=')?;
+                let value = self.expr()?;
+                Stmt::Bind {
+                    name,
+                    mutable,
+                    ty,
+                    value,
+                    span: start,
+                }
+            }
+            TokenKind::Keyword("return") => {
+                self.bump();
+                Stmt::Return(self.expr()?, start)
+            }
+            TokenKind::Keyword("break" | "continue") => {
+                if self.bump().kind == TokenKind::Keyword("break") {
+                    Stmt::Break(start)
+                } else {
+                    Stmt::Continue(start)
+                }
+            }
+            TokenKind::Keyword("if") => {
+                self.bump();
+                let condition = self.expr()?;
+                let yes = self.block()?;
+                self.expect(TokenKind::Keyword("else"), "`else`")?;
+                return Some(Stmt::If {
+                    condition,
+                    yes,
+                    no: self.block()?,
+                });
+            }
+            TokenKind::Keyword("loop") => {
+                self.bump();
+                return Some(Stmt::Loop(self.block()?));
+            }
+            TokenKind::Keyword("region") => {
+                self.bump();
+                let lifetime = self.lifetime()?;
+                return Some(Stmt::Region {
+                    lifetime,
+                    body: self.block()?,
+                    span: start,
+                });
+            }
+            TokenKind::Symbol('*') => self.assignment()?,
+            TokenKind::Ident(_) if self.tokens[self.pos + 1].kind == TokenKind::Symbol('=') => {
+                self.assignment()?
+            }
+            _ => Stmt::Expr(self.expr()?),
+        };
+        self.symbol(';')?;
+        Some(statement)
+    }
+
+    fn assignment(&mut self) -> Option<Stmt> {
+        let place = self.place()?;
+        self.symbol('=')?;
+        Some(Stmt::Assign {
+            place,
+            value: self.expr()?,
+        })
+    }
+
+    fn place(&mut self) -> Option<Place> {
+        let start = self.span();
+        let deref = self.eat(TokenKind::Symbol('*'));
+        let name = self.ident()?;
+        Some(Place {
+            name,
+            deref,
+            span: self.since(start),
+        })
+    }
+
+    fn actual(&mut self) -> Option<Actual> {
+        if matches!(self.peek(), TokenKind::Lifetime(_)) {
+            Some(Actual::Lifetime(self.lifetime()?))
+        } else {
+            Some(Actual::Type(self.plain_type()?))
+        }
+    }
+
+    fn arg(&mut self) -> Option<Arg> {
+        let comptime = self.eat(TokenKind::Keyword("comptime"));
+        Some(Arg {
+            comptime,
+            value: self.expr()?,
+        })
+    }
+
+    fn expr(&mut self) -> Option<Expr> {
+        let start = self.span();
+        let kind = match self.peek() {
+            TokenKind::Keyword("copy" | "move") => {
+                let copy = self.bump().kind == TokenKind::Keyword("copy");
+                self.symbol('(')?;
+                let kind = if copy {
+                    ExprKind::Copy(self.place()?)
+                } else {
+                    ExprKind::Move(self.ident()?)
+                };
+                self.symbol(')')?;
+                kind
+            }
+            TokenKind::Keyword("borrow" | "borrow_mut") => {
+                let mutable = self.bump().kind == TokenKind::Keyword("borrow_mut");
+                self.symbol('[')?;
+                let lifetime = self.lifetime()?;
+                self.symbol(']')?;
+                self.symbol('(')?;
+                let name = self.ident()?;
+                self.symbol(')')?;
+                ExprKind::Borrow {
+                    mutable,
+                    lifetime,
+                    name,
+                }
+            }
+            TokenKind::Ident(_) => {
+                let name = self.ident()?;
+                let actuals = if self.eat(TokenKind::Symbol('[')) {
+                    self.list(']', false, Self::actual)?
+                } else {
+                    vec![]
+                };
+                self.symbol('(')?;
+                ExprKind::Call {
+                    name,
+                    actuals,
+                    args: self.list(')', true, Self::arg)?,
+                }
+            }
+            TokenKind::Integer { digits, ty } => {
+                let kind = ExprKind::Integer {
+                    digits: digits.clone(),
+                    ty: ty.clone(),
+                };
+                self.bump();
+                kind
+            }
+            TokenKind::Keyword("true" | "false") => {
+                ExprKind::Bool(self.bump().kind == TokenKind::Keyword("true"))
+            }
+            TokenKind::Keyword("unit") => {
+                self.bump();
+                ExprKind::Unit
+            }
+            _ => return self.error("expected expression"),
+        };
+        Some(Expr {
+            kind,
+            span: self.since(start),
+        })
+    }
+}

@@ -1,0 +1,123 @@
+# 核心语法
+
+本章定义首版目标子集。模块导入、用户类型声明、代数和类型及其穷尽分支、外部声明属于后续扩展。示例中的内建算术操作和库接口使用普通函数调用形式。
+
+## 词法
+
+源文件使用 UTF-8。标识符匹配 `[A-Za-z_][A-Za-z0-9_]*`，区分大小写。生命周期标记匹配 `'[A-Za-z_][A-Za-z0-9_]*`，其名称同样避开关键字。`typed_integer` 由 `0` 或以非零数字开头的十进制数字序列，以及紧接的类型后缀组成，例如 `0u32` 和 `16usize`。首版后缀为 `u8`、`u16`、`u32`、`u64` 和 `usize`。扫描器按最长匹配读取记号。整数后缀后必须结束该记号，`12u32x` 触发词法错误。字面量须在目标类型的取值范围内，`usize` 的宽度由目标决定。
+
+ASCII 的空格、制表、CR 和 LF，以及以 `//` 开始到行末的注释可以分隔词法单元。换行只分隔词法单元。声明、赋值、表达式语句和跳转以分号结束，控制流语句由匹配的右花括号结束。关键字为 `pub fn from effects comptime own mut unit let var if else loop break continue return region copy move borrow borrow_mut true false`。
+
+## EBNF
+
+引号表示字面符号，方括号表示可选项，花括号表示零次或多次重复，圆括号用于分组。带引号的方括号和圆括号是源码记号。`ident`、`lifetime` 和 `typed_integer` 由词法定义。空的形参列表写作 `()`。无类型或生命周期实参时省略方括号。列表以逗号分隔。
+
+```ebnf
+program     = { function } ;
+function    = [ "pub" ] "fn" ident [ formals ] "(" [ params ] ")" "->" type [ origins ] [ effect_set ] block ;
+origins     = "from" "(" ident { "," ident } ")" ;
+effect_set  = "effects" "(" ident { "," ident } ")" ;
+formals     = "[" formal { "," formal } "]" ;
+formal      = lifetime | ident ":" ident ;
+params      = param { "," param } ;
+param       = [ "comptime" ] ident ":" type ;
+type        = plain_type | "own" ident | "&" lifetime [ "mut" ] plain_type ;
+plain_type  = ident | "unit" ;
+block       = "{" { statement } "}" ;
+statement   = ( "let" | "var" ) ident ":" type "=" expr ";"
+            | place "=" expr ";" | expr ";"
+            | "return" expr ";" | ( "break" | "continue" ) ";"
+            | "if" expr block "else" block
+            | "loop" block | "region" lifetime block ;
+expr        = "copy" "(" place ")" | "move" "(" ident ")"
+            | ( "borrow" | "borrow_mut" ) "[" lifetime "]" "(" ident ")"
+            | ident [ actuals ] "(" [ args ] ")"
+            | typed_integer | "true" | "false" | "unit" ;
+place       = ident | "*" ident ;
+actuals     = "[" actual { "," actual } "]" ;
+actual      = lifetime | plain_type ;
+args        = arg { "," arg } ;
+arg         = [ "comptime" ] expr ;
+```
+
+`let` 固定绑定，`var` 允许重赋值。`if` 条件类型为 `bool`，真、假两条路径都写出区块。无需执行操作的路径使用空区块。`loop` 从循环体开始执行，`break` 退出最近一层循环，`continue` 进入该层下一轮，正常走到循环体末尾也进入下一轮。每条能够离开函数的路径都须显式 `return`。无结果操作使用类型和值 `unit`，表达式语句只接受 `unit` 类型。语法中的 `*ref` 指定借用目标，`copy(*ref)` 读取其值。绑定名不能直接作为值使用。 [核心语言模型](language-core.md)
+
+返回引用时必须在结果类型后使用 `from(param, …)` 声明可能的来源，按参数声明顺序列出且每个来源只写一次。非引用结果省略 `from`。效果非空时写 `effects(name, …)`，效果名按 ASCII 升序排列且每项只写一次。省略 `effects` 表示空效果集。 [局部状态与效果](language-core.md#局部状态与效果) · [借用与生命周期](language-core.md#借用与生命周期)
+
+## 核心示例
+
+### 显式移动
+
+```ak
+fn forward(item: own Item) -> own Item {
+    let next: own Item = move(item);
+    return move(next);
+}
+```
+
+`Item` 是由示例环境提供的资源类型。调用方和被调用方分别承担显式接收或转移资源的义务。 [值、所有权与释放](language-core.md#值所有权与释放)
+
+### 词法借用与显式算术
+
+以下是拒绝用例。共享借用贯穿整个 region，其中给 `n` 赋值触发 `B002`。
+
+```ak
+fn read_count['r](value: &'r u32) -> u32 {
+    return copy(*value);
+}
+
+fn clamp_step(start: u32, limit: u32) -> u32 {
+    var n: u32 = copy(start);
+    loop {
+        region 'read {
+            let current: u32 = read_count['read](borrow['read](n));
+            if less_u32(copy(current), copy(limit)) {
+                n = add_wrapping_u32(copy(current), 1u32);
+            } else {
+                return copy(current);
+            }
+        }
+    }
+}
+```
+
+对应的接受用例在 region 退出后更新 `n`。本节使用两个具名算术操作，`less_u32(u32, u32) -> bool` 执行无符号比较，`add_wrapping_u32(u32, u32) -> u32` 按模 2³² 计算。
+
+```ak
+fn read_count['r](value: &'r u32) -> u32 {
+    return copy(*value);
+}
+
+fn clamp_step(start: u32, limit: u32) -> u32 {
+    var n: u32 = copy(start);
+    loop {
+        var current: u32 = 0u32;
+        region 'read {
+            current = read_count['read](borrow['read](n));
+        }
+        if less_u32(copy(current), copy(limit)) {
+            n = add_wrapping_u32(copy(current), 1u32);
+        } else {
+            return copy(current);
+        }
+    }
+}
+```
+
+### 类型与编译期实参
+
+```ak
+fn identity[T: Copy](value: T) -> T {
+    return copy(value);
+}
+
+fn alignment(comptime value: usize) -> usize {
+    return copy(value);
+}
+
+fn selected_alignment() -> usize {
+    return identity[usize](alignment(comptime 16usize));
+}
+```
+
+调用中的 `[usize]` 和 `comptime 16usize` 分别指定类型参数和编译期值。类型和生命周期实参按声明顺序提供。 [泛型与编译期参数](language-core.md#泛型与编译期参数)

@@ -1,0 +1,510 @@
+use std::{collections::BTreeMap, fmt::Write};
+
+use crate::{
+    ast::*,
+    checked_program,
+    checker::{intrinsic, CheckOptions, Intrinsic},
+    diagnostics::{Diagnostic, Diagnostics, Span},
+};
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CompileMode {
+    /// Require an entry point suitable for native linking.
+    Executable,
+    /// Emit a module, adding a native entry point if the source defines one.
+    Module,
+}
+
+/// Check a single source file and lower it to LLVM IR for the host pointer width.
+pub fn compile_source(source: &str, mode: CompileMode) -> Result<String, Diagnostics> {
+    let program = checked_program(source, &CheckOptions::default())?;
+    let main = program
+        .functions
+        .iter()
+        .find(|function| function.name == "main");
+    let entry = main.filter(|function| {
+        function.formals.is_empty()
+            && function.params.is_empty()
+            && matches!(&function.result, Type::Plain(name) if name == "unit" || name == "u32")
+    });
+    if mode == CompileMode::Executable && entry.is_none() {
+        return Err(Diagnostics {
+            items: vec![Diagnostic::error(
+                main.map_or(Span::new(0, 0), |function| function.span),
+                "C001",
+                "an executable requires `fn main() -> unit` or `fn main() -> u32`",
+            )],
+        });
+    }
+
+    let mut module = Module::new(&program);
+    for (index, function) in program.functions.iter().enumerate() {
+        if type_arguments(function).next().is_none()
+            && !function.params.iter().any(|param| param.comptime)
+        {
+            module.intern(Instance {
+                function: index,
+                types: Vec::new(),
+                constants: Vec::new(),
+            });
+        }
+    }
+    let mut ir = String::from("source_filename = \"akrilogos\"\n\n");
+    let mut index = 0;
+    while let Some(instance) = module.instances.get(index).cloned() {
+        FunctionIr::new(&mut module, &instance).emit(index, &mut ir);
+        index += 1;
+    }
+
+    if let Some(entry) = entry {
+        let index = module.ids[&Instance {
+            function: module.functions["main"],
+            types: Vec::new(),
+            constants: Vec::new(),
+        }];
+        writeln!(ir, "define i32 @main() {{\nentry:").unwrap();
+        if entry.result == Type::Plain("unit".into()) {
+            writeln!(ir, "  call i8 @ak.{index}()\n  ret i32 0").unwrap();
+        } else {
+            writeln!(ir, "  %status = call i32 @ak.{index}()\n  ret i32 %status").unwrap();
+        }
+        writeln!(ir, "}}").unwrap();
+    }
+    Ok(ir)
+}
+
+#[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct Instance<'a> {
+    function: usize,
+    types: Vec<&'a str>,
+    constants: Vec<u64>,
+}
+
+struct Module<'a> {
+    program: &'a Program,
+    functions: BTreeMap<&'a str, usize>,
+    ids: BTreeMap<Instance<'a>, usize>,
+    instances: Vec<Instance<'a>>,
+}
+
+impl<'a> Module<'a> {
+    fn new(program: &'a Program) -> Self {
+        Self {
+            program,
+            functions: program
+                .functions
+                .iter()
+                .enumerate()
+                .map(|(index, function)| (function.name.as_str(), index))
+                .collect(),
+            ids: BTreeMap::new(),
+            instances: Vec::new(),
+        }
+    }
+
+    fn intern(&mut self, instance: Instance<'a>) -> usize {
+        // Reserve the symbol before emitting the body so recursion reuses it.
+        let next = self.instances.len();
+        let id = *self.ids.entry(instance.clone()).or_insert(next);
+        if id == next {
+            self.instances.push(instance);
+        }
+        id
+    }
+}
+
+type IrType = &'static str;
+
+fn scalar_type(name: &str) -> IrType {
+    match name {
+        "bool" => "i1",
+        "unit" | "u8" => "i8",
+        "u16" => "i16",
+        "u32" => "i32",
+        "u64" => "i64",
+        "usize" => match usize::BITS {
+            16 => "i16",
+            32 => "i32",
+            64 => "i64",
+            _ => unreachable!("unsupported host pointer width"),
+        },
+        _ => unreachable!("unresolved scalar type {name}"),
+    }
+}
+
+fn resolve_type<'a>(types: &BTreeMap<&'a str, &'a str>, name: &'a str) -> &'a str {
+    types.get(name).copied().unwrap_or(name)
+}
+
+fn ir_type(types: &BTreeMap<&str, &str>, ty: &Type) -> IrType {
+    match ty {
+        Type::Plain(name) => scalar_type(resolve_type(types, name)),
+        Type::Ref { .. } => "ptr",
+        Type::Own(_) => unreachable!("no resource layouts in the native compiler"),
+    }
+}
+
+fn type_arguments(function: &Function) -> impl Iterator<Item = &str> {
+    function.formals.iter().filter_map(|formal| match formal {
+        Formal::Type { name, .. } => Some(name.as_str()),
+        Formal::Lifetime(_) => None,
+    })
+}
+
+struct Value {
+    ty: IrType,
+    operand: String,
+}
+
+impl Value {
+    fn constant(ty: IrType, number: u64) -> Self {
+        Self {
+            ty,
+            operand: number.to_string(),
+        }
+    }
+}
+
+#[derive(Clone)]
+struct Slot {
+    ty: IrType,
+    address: String,
+    target: Option<IrType>,
+}
+
+struct LoopTargets {
+    header: usize,
+    exit: usize,
+    has_break: bool,
+}
+
+struct FunctionIr<'a, 'm> {
+    module: &'m mut Module<'a>,
+    function: &'a Function,
+    types: BTreeMap<&'a str, &'a str>,
+    constants: BTreeMap<&'a str, u64>,
+    scopes: Vec<BTreeMap<&'a str, Slot>>,
+    loops: Vec<LoopTargets>,
+    allocas: String,
+    body: String,
+    next_value: usize,
+    next_label: usize,
+}
+
+impl<'a, 'm> FunctionIr<'a, 'm> {
+    fn new(module: &'m mut Module<'a>, instance: &Instance<'a>) -> Self {
+        let function = &module.program.functions[instance.function];
+        Self {
+            module,
+            function,
+            types: type_arguments(function)
+                .zip(instance.types.iter().copied())
+                .collect(),
+            constants: function
+                .params
+                .iter()
+                .filter(|param| param.comptime)
+                .map(|param| param.name.as_str())
+                .zip(instance.constants.iter().copied())
+                .collect(),
+            scopes: vec![BTreeMap::new()],
+            loops: Vec::new(),
+            allocas: String::new(),
+            body: String::new(),
+            next_value: 0,
+            next_label: 0,
+        }
+    }
+
+    fn emit(mut self, id: usize, ir: &mut String) {
+        let result = ir_type(&self.types, &self.function.result);
+        let mut params = Vec::new();
+        for param in &self.function.params {
+            let slot = self.bind(&param.name, &param.ty);
+            let value = if param.comptime {
+                Value::constant(slot.ty, self.constants[param.name.as_str()])
+            } else {
+                let operand = format!("%arg{}", params.len());
+                params.push(format!("{} {operand}", slot.ty));
+                Value {
+                    ty: slot.ty,
+                    operand,
+                }
+            };
+            self.store(&slot.address, &value);
+        }
+        assert!(
+            !self.block(&self.function.body),
+            "checked function must terminate its blocks"
+        );
+        writeln!(
+            ir,
+            "define internal {result} @ak.{id}({}) {{",
+            params.join(", ")
+        )
+        .unwrap();
+        writeln!(ir, "entry:").unwrap();
+        ir.push_str(&self.allocas);
+        ir.push_str(&self.body);
+        writeln!(ir, "}}\n").unwrap();
+    }
+
+    fn bind(&mut self, name: &'a str, ty: &Type) -> Slot {
+        let target = match ty {
+            Type::Ref { target, .. } => Some(scalar_type(resolve_type(&self.types, target))),
+            _ => None,
+        };
+        let slot = Slot {
+            ty: ir_type(&self.types, ty),
+            address: self.fresh_value(),
+            target,
+        };
+        // Reserve stack slots in the entry block, including locals used in loops.
+        writeln!(self.allocas, "  {} = alloca {}", slot.address, slot.ty).unwrap();
+        self.scopes.last_mut().unwrap().insert(name, slot.clone());
+        slot
+    }
+
+    fn binding(&self, name: &str) -> &Slot {
+        self.scopes
+            .iter()
+            .rev()
+            .find_map(|scope| scope.get(name))
+            .unwrap()
+    }
+
+    fn fresh_value(&mut self) -> String {
+        let id = self.next_value;
+        self.next_value += 1;
+        format!("%v{id}")
+    }
+
+    fn instruction(&mut self, ty: IrType, instruction: std::fmt::Arguments<'_>) -> Value {
+        let operand = self.fresh_value();
+        writeln!(self.body, "  {operand} = {instruction}").unwrap();
+        Value { ty, operand }
+    }
+
+    fn load(&mut self, ty: IrType, address: &str) -> Value {
+        self.instruction(ty, format_args!("load {ty}, ptr {address}"))
+    }
+
+    fn store(&mut self, address: &str, value: &Value) {
+        writeln!(
+            self.body,
+            "  store {} {}, ptr {address}",
+            value.ty, value.operand
+        )
+        .unwrap();
+    }
+
+    fn place(&mut self, place: &Place) -> (IrType, String) {
+        let slot = self.binding(&place.name).clone();
+        if place.deref {
+            (
+                slot.target.unwrap(),
+                self.load("ptr", &slot.address).operand,
+            )
+        } else {
+            (slot.ty, slot.address)
+        }
+    }
+
+    fn fresh_label(&mut self) -> usize {
+        let label = self.next_label;
+        self.next_label += 1;
+        label
+    }
+
+    fn label(&mut self, label: usize) {
+        writeln!(self.body, "bb{label}:").unwrap();
+    }
+
+    fn jump(&mut self, label: usize) {
+        writeln!(self.body, "  br label %bb{label}").unwrap();
+    }
+
+    /// Return whether control falls through to the next statement.
+    fn block(&mut self, block: &'a Block) -> bool {
+        self.scopes.push(BTreeMap::new());
+        for statement in &block.statements {
+            if !self.statement(statement) {
+                self.scopes.pop();
+                return false;
+            }
+        }
+        self.scopes.pop();
+        true
+    }
+
+    fn statement(&mut self, stmt: &'a Stmt) -> bool {
+        match stmt {
+            Stmt::Bind {
+                name, ty, value, ..
+            } => {
+                let value = self.expr(value);
+                let slot = self.bind(name, ty);
+                self.store(&slot.address, &value);
+            }
+            Stmt::Assign { place, value } => {
+                let value = self.expr(value);
+                let (_, address) = self.place(place);
+                self.store(&address, &value);
+            }
+            Stmt::Return(expr, _) => {
+                let value = self.expr(expr);
+                writeln!(self.body, "  ret {} {}", value.ty, value.operand).unwrap();
+                return false;
+            }
+            Stmt::Expr(expr) => {
+                self.expr(expr);
+            }
+            Stmt::If { condition, yes, no } => {
+                let condition = self.expr(condition);
+                let yes_label = self.fresh_label();
+                let no_label = self.fresh_label();
+                let join = self.fresh_label();
+                writeln!(
+                    self.body,
+                    "  br i1 {}, label %bb{yes_label}, label %bb{no_label}",
+                    condition.operand
+                )
+                .unwrap();
+                self.label(yes_label);
+                let yes_falls_through = self.block(yes);
+                if yes_falls_through {
+                    self.jump(join);
+                }
+                self.label(no_label);
+                let no_falls_through = self.block(no);
+                if no_falls_through {
+                    self.jump(join);
+                }
+                if yes_falls_through || no_falls_through {
+                    self.label(join);
+                } else {
+                    return false;
+                }
+            }
+            Stmt::Loop(body) => {
+                let header = self.fresh_label();
+                let exit = self.fresh_label();
+                self.loops.push(LoopTargets {
+                    header,
+                    exit,
+                    has_break: false,
+                });
+                self.jump(header);
+                self.label(header);
+                if self.block(body) {
+                    self.jump(header);
+                }
+                if self.loops.pop().unwrap().has_break {
+                    self.label(exit);
+                } else {
+                    return false;
+                }
+            }
+            Stmt::Region { body, .. } => return self.block(body),
+            Stmt::Break(_) => {
+                let targets = self.loops.last_mut().unwrap();
+                targets.has_break = true;
+                let exit = targets.exit;
+                self.jump(exit);
+                return false;
+            }
+            Stmt::Continue(_) => {
+                let header = self.loops.last().unwrap().header;
+                self.jump(header);
+                return false;
+            }
+        }
+        true
+    }
+
+    fn expr(&mut self, expr: &'a Expr) -> Value {
+        match &expr.kind {
+            ExprKind::Copy(place) => {
+                let (ty, address) = self.place(place);
+                self.load(ty, &address)
+            }
+            ExprKind::Move(name) => {
+                let slot = self.binding(name).clone();
+                self.load(slot.ty, &slot.address)
+            }
+            ExprKind::Borrow { name, .. } => Value {
+                ty: "ptr",
+                operand: self.binding(name).address.clone(),
+            },
+            ExprKind::Call {
+                name,
+                actuals,
+                args,
+            } => self.call(name, actuals, args),
+            ExprKind::Integer { digits, ty } => Value {
+                ty: scalar_type(ty),
+                operand: digits.clone(),
+            },
+            ExprKind::Bool(value) => Value::constant("i1", u64::from(*value)),
+            ExprKind::Unit => Value::constant("i8", 0),
+        }
+    }
+
+    fn compile_time_value(&self, expr: &Expr) -> u64 {
+        match &expr.kind {
+            ExprKind::Integer { digits, .. } => digits.parse().unwrap(),
+            ExprKind::Bool(value) => u64::from(*value),
+            ExprKind::Copy(place) => self.constants[place.name.as_str()],
+            _ => unreachable!("checker validated the comptime argument"),
+        }
+    }
+
+    fn call(&mut self, name: &str, actuals: &'a [Actual], args: &'a [Arg]) -> Value {
+        if let Some(operation) = intrinsic(name) {
+            let left = self.expr(&args[0].value);
+            let right = self.expr(&args[1].value);
+            let (ty, opcode) = match operation {
+                Intrinsic::LessU32 => ("i1", "icmp ult"),
+                Intrinsic::AddWrappingU32 => ("i32", "add"),
+            };
+            return self.instruction(
+                ty,
+                format_args!("{opcode} i32 {}, {}", left.operand, right.operand),
+            );
+        }
+
+        let index = self.module.functions[name];
+        let callee = &self.module.program.functions[index];
+        let types: Vec<_> = actuals
+            .iter()
+            .filter_map(|actual| match actual {
+                Actual::Type(ty) => Some(resolve_type(&self.types, ty)),
+                Actual::Lifetime(_) => None,
+            })
+            .collect();
+        let result = ir_type(
+            &type_arguments(callee).zip(types.iter().copied()).collect(),
+            &callee.result,
+        );
+        let mut constants = Vec::new();
+        let mut runtime = Vec::new();
+        // Lower each runtime argument before proceeding to the next.
+        for arg in args {
+            if arg.comptime {
+                constants.push(self.compile_time_value(&arg.value));
+            } else {
+                let value = self.expr(&arg.value);
+                runtime.push(format!("{} {}", value.ty, value.operand));
+            }
+        }
+        let id = self.module.intern(Instance {
+            function: index,
+            types,
+            constants,
+        });
+        self.instruction(
+            result,
+            format_args!("call {result} @ak.{id}({})", runtime.join(", ")),
+        )
+    }
+}

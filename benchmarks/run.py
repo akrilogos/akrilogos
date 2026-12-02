@@ -1,0 +1,264 @@
+"""Compare native Akrilogos and Rust runtime, memory, and executable size on Linux."""
+
+import argparse
+import ctypes
+import json
+from pathlib import Path
+import platform
+import statistics
+import subprocess
+import tempfile
+import time
+
+
+BENCHMARKS = Path(__file__).resolve().parent
+ROOT = BENCHMARKS.parent
+CASES = ("prng", "search", "borrow_state", "tree_walk")
+IMPLEMENTATIONS = ("Akrilogos", "Rust")
+MAX_ROUNDS = (1 << 32) - 1
+FOOTPRINT_ROUNDS = 250_000
+
+# Expected u32 results for the four kernels in CASES order.
+VECTORS = (
+    (0, 0, (0x00000000, 0x00000000, 0x9E3779B9, 0x00000000)),
+    (0, 1, (0x3C6EF35F, 0x14DD4F84, 0x454021B1, 0x5516E1A3)),
+    (MAX_ROUNDS, 16, (0x87303E4F, 0xDD0D1CC6, 0xED1FB7BF, 0x3C44BE8F)),
+    (0x12345678, 129, (0x286CF637, 0x27BC5CE5, 0xA25B9A2E, 0x013F742F)),
+    (0xFEDCBA98, 1025, (0x34EB2C57, 0x7C6DF322, 0x2469507D, 0x1F5DD8A7)),
+)
+
+# The first non-generic function is emitted as @ak.0. Keep the adapter in the
+# emitted module so Clang can optimize through this call at -O3.
+LLVM_ADAPTER = """
+define i32 @akrilogos_benchmark(i32 %case, i32 %seed, i32 %rounds) {
+entry:
+  %checksum = call i32 @ak.0(i32 %case, i32 %seed, i32 %rounds)
+  ret i32 %checksum
+}
+"""
+
+
+def emit_kernel_ir(directory):
+    build = subprocess.run(
+        ["cargo", "build", "--release", "--locked", "--bin", "akrilogos", "--message-format=json"],
+        cwd=ROOT, stdout=subprocess.PIPE, text=True,
+    )
+    compiler = None
+    for line in build.stdout.splitlines():
+        message = json.loads(line)
+        if message["reason"] == "compiler-message":
+            print(message["message"]["rendered"] or "", end="")
+        if message["reason"] == "compiler-artifact" and message["target"]["name"] == "akrilogos":
+            compiler = message["executable"] or compiler
+    build.check_returncode()
+    if compiler is None:
+        raise RuntimeError("Cargo did not report the Akrilogos executable")
+
+    ir = directory / "kernels.ll"
+    subprocess.run(
+        [compiler, "build", "--emit-llvm", BENCHMARKS / "kernels.ak", "-o", ir],
+        cwd=ROOT, check=True,
+    )
+    with ir.open("a", encoding="utf-8") as output:
+        output.write(LLVM_ADAPTER)
+    return ir
+
+
+def build_libraries(directory):
+    ir = emit_kernel_ir(directory)
+    akrilogos = directory / "libakrilogos_benchmark.so"
+    rust = directory / "librust_benchmark.so"
+    subprocess.run(
+        ["clang", "-O3", "-march=native", "-fPIC", "-shared", "-Wno-override-module", "-x", "ir",
+         ir, "-o", akrilogos],
+        check=True,
+    )
+    subprocess.run(
+        ["rustc", "--edition=2021", "--crate-type=cdylib", "-C", "opt-level=3", "-C", "target-cpu=native",
+         "-C", "panic=abort", BENCHMARKS / "kernels.rs", "-o", rust],
+        check=True,
+    )
+    return akrilogos, rust
+
+
+def build_executables(directory):
+    ir = emit_kernel_ir(directory)
+    akrilogos = directory / "akrilogos-benchmark"
+    rust = directory / "rust-benchmark"
+    driver = BENCHMARKS / "footprint.c"
+    driver_object = directory / "driver.o"
+    subprocess.run(
+        ["clang", "-O3", "-march=native", "-Wno-override-module", driver, ir, "-o", akrilogos],
+        check=True,
+    )
+    subprocess.run(
+        ["clang", "-O3", "-march=native", "-DRUST_MAIN", "-c", driver, "-o", driver_object],
+        check=True,
+    )
+    subprocess.run(
+        ["rustc", "--edition=2021", "--cfg", "benchmark_footprint", "-C", "opt-level=3", "-C", "target-cpu=native",
+         "-C", "panic=abort", "-C", "linker=clang", "-C", f"link-arg={driver_object}",
+         BENCHMARKS / "kernels.rs", "-o", rust],
+        check=True,
+    )
+    subprocess.run(["strip", "--strip-all", akrilogos, rust], check=True)
+    return akrilogos, rust
+
+
+def read_kib(path, field):
+    for line in path.read_text().splitlines():
+        if line.startswith(f"{field}:"):
+            return int(line.split()[1])
+    raise RuntimeError(f"{field} missing from {path}")
+
+
+def run_executable(path, seed, rounds, measure_memory=False):
+    with subprocess.Popen(
+        [path], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True,
+    ) as process:
+        process.stdin.write(f"{seed} {rounds}\n")
+        process.stdin.flush()
+        # The process flushes all checksums and waits for stdin to close.
+        results = process.stdout.readline().split()
+        if len(results) != len(CASES) or not all(result.isdecimal() for result in results):
+            raise RuntimeError(f"{path.name} did not return all checksums: {results}")
+
+        memory = ()
+        if measure_memory:
+            proc = Path("/proc") / str(process.pid)
+            memory = (
+                read_kib(proc / "status", "VmHWM"),
+                read_kib(proc / "smaps_rollup", "Rss"),
+            )
+        process.communicate()
+        if process.returncode != 0:
+            raise RuntimeError(f"{path.name} exited with status {process.returncode}")
+    return tuple(map(int, results)), memory
+
+
+def report_footprint(executables, seed, samples, check_only):
+    for name, executable in zip(IMPLEMENTATIONS, executables):
+        for vector_seed, rounds, expected in VECTORS:
+            actual, _ = run_executable(executable, vector_seed, rounds)
+            for case_id, checksum in enumerate(actual):
+                check_result(name, case_id, vector_seed, rounds, checksum, expected[case_id])
+    print(f"Verified {len(VECTORS) * len(CASES)} expected checksums per executable.", flush=True)
+    if check_only:
+        return
+
+    print(f"{platform.system()} {platform.machine()}, seed {seed:#010x}, "
+          f"{FOOTPRINT_ROUNDS:,} rounds per workload, {samples} processes per implementation",
+          flush=True)
+    expected, _ = run_executable(executables[1], seed, FOOTPRINT_ROUNDS)
+    print(f"{'implementation':<15} {'ELF bytes':>12} {'Peak RSS KiB':>14} "
+          f"{'End RSS KiB':>13}", flush=True)
+    for name, executable in zip(IMPLEMENTATIONS, executables):
+        measurements = []
+        for _ in range(samples):
+            actual, memory = run_executable(executable, seed, FOOTPRINT_ROUNDS, measure_memory=True)
+            for case_id, checksum in enumerate(actual):
+                check_result(name, case_id, seed, FOOTPRINT_ROUNDS, checksum, expected[case_id])
+            measurements.append(memory)
+        peak, end = (statistics.median(values) for values in zip(*measurements))
+        print(f"{name:<15} {executable.stat().st_size:>12,} {peak:>14,.0f} "
+              f"{end:>13,.0f}", flush=True)
+
+
+def load_kernel(path):
+    kernel = ctypes.CDLL(str(path)).akrilogos_benchmark
+    kernel.argtypes = (ctypes.c_uint32,) * 3
+    kernel.restype = ctypes.c_uint32
+    return kernel
+
+
+def check_result(implementation, case_id, seed, rounds, actual, expected):
+    if actual != expected:
+        raise RuntimeError(
+            f"{implementation}/{CASES[case_id]} with seed={seed:#010x}, rounds={rounds}: "
+            f"expected {expected:#010x}, got {actual:#010x}"
+        )
+
+
+def verify(kernels):
+    for seed, rounds, expected_results in VECTORS:
+        for case_id, expected in enumerate(expected_results):
+            for name, kernel in zip(IMPLEMENTATIONS, kernels):
+                check_result(name, case_id, seed, rounds, kernel(case_id, seed, rounds), expected)
+    print(f"Verified {len(VECTORS) * len(CASES)} expected checksums per implementation.", flush=True)
+
+
+def timed_call(kernel, case_id, seed, rounds):
+    start = time.perf_counter_ns()
+    checksum = kernel(case_id, seed, rounds)
+    return time.perf_counter_ns() - start, checksum
+
+
+def calibrate(kernels, case_id, seed, target_ns):
+    rounds = 4096
+    while True:
+        ak_time, actual = timed_call(kernels[0], case_id, seed, rounds)
+        rust_time, expected = timed_call(kernels[1], case_id, seed, rounds)
+        check_result(IMPLEMENTATIONS[0], case_id, seed, rounds, actual, expected)
+        # Target the slower implementation to bound time spent on each sample.
+        elapsed = max(ak_time, rust_time)
+        if elapsed >= target_ns * 0.9 or rounds == MAX_ROUNDS:
+            return rounds, expected
+        scale = min(16, target_ns / max(elapsed, 1))
+        rounds = min(MAX_ROUNDS, int(rounds * scale))
+
+
+def measure(kernels, case_id, seed, rounds, checksum, samples):
+    timings = ([], [])
+    for sample in range(samples):
+        # Reverse the order within successive pairs to reduce order effects.
+        order = (0, 1) if (sample + case_id) % 2 == 0 else (1, 0)
+        for index in order:
+            elapsed, actual = timed_call(kernels[index], case_id, seed, rounds)
+            check_result(IMPLEMENTATIONS[index], case_id, seed, rounds, actual, checksum)
+            timings[index].append(elapsed)
+    return timings
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--samples", type=int, default=12, help="paired samples per workload")
+    parser.add_argument("--target-ms", type=int, default=50, help="target duration of the slower kernel")
+    parser.add_argument("--seed", type=lambda value: int(value, 0), default=0x12345678)
+    parser.add_argument("--check", action="store_true", help="build and verify fixed vectors without timing")
+    parser.add_argument("--footprint", action="store_true", help="compare executable size and RSS")
+    args = parser.parse_args()
+    if platform.system() != "Linux":
+        parser.error("this runner requires Linux")
+    if args.samples < 2 or args.target_ms < 1 or not 0 <= args.seed <= MAX_ROUNDS:
+        parser.error("require at least 2 samples, positive target-ms, and a u32 seed")
+
+    with tempfile.TemporaryDirectory(prefix="akrilogos-benchmark-") as directory:
+        directory = Path(directory)
+        if args.footprint:
+            report_footprint(build_executables(directory), args.seed, args.samples, args.check)
+            return
+
+        kernels = tuple(load_kernel(path) for path in build_libraries(directory))
+        verify(kernels)
+        if args.check:
+            return
+
+        print(f"{platform.system()} {platform.machine()}, seed {args.seed:#010x}, "
+              f"{args.samples} samples per implementation", flush=True)
+        print(f"{'workload':<14} {'rounds':>11} {'Akrilogos ms':>13} "
+              f"{'Rust ms':>9} {'AK / Rust':>10} {'checksum':>12}", flush=True)
+        for case_id, name in enumerate(CASES):
+            rounds, checksum = calibrate(kernels, case_id, args.seed, args.target_ms * 1_000_000)
+            ak_samples, rust_samples = measure(kernels, case_id, args.seed, rounds, checksum, args.samples)
+            ak_median = statistics.median(ak_samples)
+            rust_median = statistics.median(rust_samples)
+            print(f"{name:<14} {rounds:>11,} {ak_median / 1e6:>13.3f} "
+                  f"{rust_median / 1e6:>9.3f} {ak_median / rust_median:>9.3f}x "
+                  f"{checksum:>#12x}", flush=True)
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except (OSError, RuntimeError, subprocess.CalledProcessError) as error:
+        raise SystemExit(str(error)) from error
