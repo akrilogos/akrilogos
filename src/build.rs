@@ -12,6 +12,8 @@ use crate::{load_project, USAGE};
 pub(super) fn run(args: &[String]) -> Result<u8, String> {
     let mut mode = CompileMode::Executable;
     let mut release = false;
+    let mut c_sources = Vec::new();
+    let mut libraries = Vec::new();
     let mut output = None;
     let mut source = None;
     let mut flags = true;
@@ -21,6 +23,18 @@ pub(super) fn run(args: &[String]) -> Result<u8, String> {
             "--" if flags => flags = false,
             "--emit-llvm" if flags => mode = CompileMode::Module,
             "--release" if flags => release = true,
+            "--c-source" if flags => c_sources.push(PathBuf::from(args.next().ok_or(USAGE)?)),
+            "--link-lib" if flags => {
+                let library = args.next().ok_or(USAGE)?;
+                if library.is_empty()
+                    || !library
+                        .bytes()
+                        .all(|byte| byte.is_ascii_alphanumeric() || b"_+-".contains(&byte))
+                {
+                    return Err(format!("invalid C library name `{library}`"));
+                }
+                libraries.push(library);
+            }
             "-o" if flags && output.is_none() => {
                 output = Some(PathBuf::from(args.next().ok_or(USAGE)?));
             }
@@ -29,7 +43,7 @@ pub(super) fn run(args: &[String]) -> Result<u8, String> {
             _ => return Err(USAGE.into()),
         }
     }
-    if release && mode == CompileMode::Module {
+    if mode == CompileMode::Module && (release || !c_sources.is_empty() || !libraries.is_empty()) {
         return Err(USAGE.into());
     }
     let source = source.ok_or(USAGE)?;
@@ -49,9 +63,13 @@ pub(super) fn run(args: &[String]) -> Result<u8, String> {
 
     let source_path = Path::new(source);
     let output = output.unwrap_or_else(|| default_output(source_path, mode));
+    let c_sources = c_sources
+        .iter()
+        .map(|path| resolve(path))
+        .collect::<Result<Vec<_>, _>>()?;
     if output
         .canonicalize()
-        .is_ok_and(|path| project.contains_source(&path))
+        .is_ok_and(|path| project.contains_source(&path) || c_sources.contains(&path))
     {
         return Err("output path refers to the source file".into());
     }
@@ -82,10 +100,16 @@ pub(super) fn run(args: &[String]) -> Result<u8, String> {
             let executable = scratch
                 .0
                 .join(format!("program{}", env::consts::EXE_SUFFIX));
-            let status = Command::new("clang")
+            let mut clang = Command::new("clang");
+            clang
                 .arg(if release { "-O2" } else { "-O0" })
                 .args(["-Wno-override-module", "-x", "ir"])
-                .arg(&ir_path)
+                .arg(&ir_path);
+            if !c_sources.is_empty() {
+                clang.args(["-x", "c"]).args(&c_sources);
+            }
+            let status = clang
+                .args(libraries.iter().map(|library| format!("-l{library}")))
                 .arg("-o")
                 .arg(&executable)
                 .status()
@@ -220,6 +244,70 @@ fn read['r, T: Copy](view: &'r T) -> T {
             let executable = default_output(&source, CompileMode::Executable);
             assert_eq!(Command::new(executable).status().unwrap().code(), Some(42));
         }
+    }
+
+    #[test]
+    #[cfg(all(
+        target_os = "linux",
+        target_arch = "x86_64",
+        target_pointer_width = "64"
+    ))]
+    fn calls_c_symbols_from_native_builds() {
+        if let Err(error) = Command::new("clang").arg("--version").output() {
+            assert_eq!(error.kind(), ErrorKind::NotFound);
+            return;
+        }
+        let dir = BuildDir::new(&env::temp_dir()).unwrap();
+        let root = dir.0.join("main.ak");
+        let bridge = dir.0.join("bridge.c");
+        fs::write(
+            &root,
+            r#"mod bindings;
+use bindings::test_bridge_check;
+use bindings::test_bridge_finish;
+fn main() -> u32 effects(foreign) {
+    let byte: u8 = 42u8;
+    region 'read {
+        test_bridge_finish();
+        return test_bridge_check['read](4294967297u64, 4294967298usize, borrow['read](byte));
+    }
+}
+"#,
+        )
+        .unwrap();
+        fs::write(
+            dir.0.join("bindings.ak"),
+            r#"pub extern "c" fn test_bridge_check['r](wide: u64, length: usize, byte: &'r u8) -> u32 effects(foreign);
+pub extern "c" fn test_bridge_finish() -> unit effects(foreign);
+"#,
+        )
+        .unwrap();
+        fs::write(
+            &bridge,
+            r#"#include <stddef.h>
+#include <stdint.h>
+static int finished;
+void test_bridge_finish(void) { finished = 1; }
+uint32_t test_bridge_check(uint64_t wide, size_t length, const uint8_t *byte) {
+    return finished && wide == 4294967297ULL && length == 4294967298ULL ? *byte : 1;
+}
+"#,
+        )
+        .unwrap();
+
+        let root = root.to_str().unwrap().to_owned();
+        let args = vec![
+            "--c-source".into(),
+            bridge.to_str().unwrap().into(),
+            root.clone(),
+        ];
+        assert_eq!(run(&args), Ok(0));
+        let executable = default_output(Path::new(&root), CompileMode::Executable);
+        assert_eq!(Command::new(executable).status().unwrap().code(), Some(42));
+
+        let mut overwrite = args;
+        overwrite.extend(["-o".into(), bridge.to_str().unwrap().into()]);
+        assert!(run(&overwrite).unwrap_err().contains("source file"));
     }
 
     #[test]

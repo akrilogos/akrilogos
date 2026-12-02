@@ -125,7 +125,15 @@ pub(crate) fn check_functions(
     options: &CheckOptions,
     diagnostics: &mut Diagnostics,
 ) {
+    let mut foreign_symbols = BTreeSet::new();
     for &function in &functions.definitions {
+        if function.body.is_none() && !foreign_symbols.insert(&function.name) {
+            diagnostics.push(Diagnostic::error(
+                function.span,
+                "C002",
+                format!("duplicate C symbol `{}`", function.name),
+            ));
+        }
         FunctionCheck {
             function,
             functions,
@@ -277,14 +285,69 @@ impl FunctionCheck<'_> {
                 "effects must be known, sorted, and unique",
             );
         }
+        let Some(body) = &function.body else {
+            self.check_foreign_signature();
+            return;
+        };
         if self.diagnostics.items.len() != start_errors {
             return;
         }
-        let flow = self.block(&function.body, env, 0, None, true);
+        let flow = self.block(body, env, 0, None, true);
         if let Some(env) = flow.next {
-            let end = Self::block_end(&function.body);
+            let end = Self::block_end(body);
             self.check_exit(&env, 0, end);
             self.error(end, "T003", "function can exit without an explicit return");
+        }
+    }
+
+    fn check_foreign_signature(&mut self) {
+        fn integer(ty: &Type) -> bool {
+            matches!(ty, Type::Plain(name) if matches!(name.as_str(), "u32" | "u64" | "usize"))
+        }
+
+        let function = self.function;
+        if !function.effects.iter().any(|effect| effect == "foreign") {
+            self.error(
+                function.span,
+                "E001",
+                "a C declaration requires the `foreign` effect",
+            );
+        }
+        if function.name == "main" {
+            self.error(
+                function.span,
+                "C002",
+                "`main` is reserved for the native entry point",
+            );
+        }
+        if function
+            .formals
+            .iter()
+            .any(|formal| matches!(formal, Formal::Type { .. }))
+        {
+            self.error(
+                function.span,
+                "C002",
+                "C declarations cannot have type parameters",
+            );
+        }
+        for param in &function.params {
+            let byte_ref =
+                matches!(&param.ty, Type::Ref { mutable: false, target, .. } if target == "u8");
+            if param.comptime || !(integer(&param.ty) || byte_ref) {
+                self.error(
+                    param.span,
+                    "C002",
+                    "C parameters require a runtime u32, u64, usize, or shared u8 reference",
+                );
+            }
+        }
+        if !(integer(&function.result) || function.result == plain("unit")) {
+            self.error(
+                function.span,
+                "C002",
+                "C results require u32, u64, usize, or unit",
+            );
         }
     }
 

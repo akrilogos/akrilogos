@@ -54,7 +54,9 @@ pub fn format_source(source: &str) -> Result<String, Diagnostics> {
                 match (last, current) {
                     (Symbol('{'), Symbol('}')) => {}
                     (Symbol('}'), Keyword("else")) => output.push(' '),
-                    (Symbol('}'), Keyword("fn" | "pub" | "mod" | "use")) if depth == 0 => {
+                    (Symbol('}'), Keyword("fn" | "extern" | "pub" | "mod" | "use"))
+                        if depth == 0 =>
+                    {
                         output.push_str("\n\n")
                     }
                     (Symbol('{' | '}' | ';'), _) | (_, Symbol('}')) => output.push('\n'),

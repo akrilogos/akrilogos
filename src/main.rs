@@ -10,7 +10,7 @@ use std::{
 
 mod build;
 
-const USAGE: &str = "usage: akrilogos check [--json] <file>\n       akrilogos build [--emit-llvm | --release] [-o <output>] <file>\n       akrilogos fmt <file>\n       akrilogos snapshot <file>\n       akrilogos replay <snapshot.json>";
+const USAGE: &str = "usage: akrilogos check [--json] <file>\n       akrilogos build [--release] [--c-source <path>]... [--link-lib <name>]... [-o <output>] <file>\n       akrilogos build --emit-llvm [-o <output>] <file>\n       akrilogos fmt <file>\n       akrilogos snapshot <file>\n       akrilogos replay <snapshot.json>";
 
 fn main() -> ExitCode {
     match run(env::args().skip(1).collect()) {

@@ -139,7 +139,7 @@ impl<'a> Parser<'a> {
                 }
                 while !matches!(
                     self.peek(),
-                    TokenKind::Eof | TokenKind::Keyword("fn" | "pub" | "mod" | "use")
+                    TokenKind::Eof | TokenKind::Keyword("fn" | "extern" | "pub" | "mod" | "use")
                 ) {
                     self.bump();
                 }
@@ -184,6 +184,10 @@ impl<'a> Parser<'a> {
     }
 
     fn function(&mut self, start: Span, public: bool) -> Option<Function> {
+        let foreign = self.eat(TokenKind::Keyword("extern"));
+        if foreign {
+            self.expect(TokenKind::CAbi, "\"c\"")?;
+        }
         self.expect(TokenKind::Keyword("fn"), "`fn`")?;
         let name = self.ident()?;
         let formals = if self.eat(TokenKind::Symbol('[')) {
@@ -197,7 +201,12 @@ impl<'a> Parser<'a> {
         let result = self.ty()?;
         let origins = self.clause("from")?;
         let effects = self.clause("effects")?;
-        let body = self.block()?;
+        let body = if foreign {
+            self.symbol(';')?;
+            None
+        } else {
+            Some(self.block()?)
+        };
         Some(Function {
             public,
             name,

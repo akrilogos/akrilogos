@@ -95,6 +95,34 @@ fn checks_compile_time_arguments_and_effect_bounds() {
 }
 
 #[test]
+fn checks_c_import_contracts() {
+    let declaration = r#"extern "c" fn read_byte['r](byte: &'r u8) -> u32 effects(foreign);"#;
+    let caller = "fn f() -> u32 effects(foreign) { let byte: u8 = 42u8; region 'read { return read_byte['read](borrow['read](byte)); } }";
+    accept(&format!("{declaration}\n{caller}"));
+    assert_eq!(
+        format_source(declaration).unwrap(),
+        format!("{declaration}\n")
+    );
+    reject(
+        &format!("{declaration}\n{}", caller.replace(" effects(foreign)", "")),
+        "E001",
+        "read_byte['read](borrow['read](byte))",
+    );
+    let missing_effect = r#"extern "c" fn missing() -> unit;"#;
+    reject(missing_effect, "E001", missing_effect);
+    reject(
+        r#"extern "c" fn take['r](byte: &'r mut u8) -> unit effects(foreign);"#,
+        "C002",
+        "byte: &'r mut u8",
+    );
+    reject(
+        r#"extern "c" fn narrow(byte: u8) -> unit effects(foreign);"#,
+        "C002",
+        "byte: u8",
+    );
+}
+
+#[test]
 fn checks_explicit_exits_and_resource_transfers() {
     accept("fn f() -> unit { loop { continue; } }");
     reject("fn f() -> unit {}", "T003", "}");

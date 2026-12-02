@@ -62,6 +62,19 @@ pub fn answer() -> u32 {
 
 当前后端支持核心标量、局部变量、控制流、跨文件函数调用、词法借用以及泛型和编译期参数实例化。独立编译单元的链接、资源布局和发布 C ABI 属于后续阶段。 [源码模块规则](docs/syntax.md#源码模块)
 
+### 调用 C 库
+
+Linux x86-64 原型支持用 `extern "c" fn` 声明 C 函数。原生构建可重复使用 `--c-source <path>` 编译适配器，并通过 `--link-lib <name>` 链接系统搜索路径中的库。路径相对于当前工作目录，库名填写链接选项 `-l` 后的部分。
+
+安装 zlib 开发头文件和库后，从仓库根目录构建并运行 CRC-32 示例。程序校验空输入和字节 `a` 的结果，成功时以状态码 0 退出。
+
+```bash
+cargo run -- build --c-source examples/zlib/crc32.c --link-lib z -o /tmp/akrilogos-crc32 examples/zlib/main.ak
+/tmp/akrilogos-crc32
+```
+
+示例通过只读借用传入一个字节。C 适配器使用固定读取长度，并依据 `zlib.h` 处理库的类型。 [C 导入规则](docs/syntax.md#c-导入) · [C 边界契约](docs/modules-and-abi.md#c-导入)
+
 ## 与 Rust 对照的运行基准
 
 在装有 Python 3、Cargo、rustc 和 Clang 的 Linux 主机上，从仓库根目录运行。

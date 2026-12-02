@@ -57,8 +57,36 @@ pub(crate) fn compile_functions(
     }
 
     let mut module = Module::new(functions);
+    let mut ir = String::from("source_filename = \"akrilogos\"\n\n");
     for (index, function) in functions.definitions.iter().enumerate() {
-        if type_arguments(function).next().is_none()
+        if function.body.is_none() {
+            if !cfg!(all(
+                target_os = "linux",
+                target_arch = "x86_64",
+                target_pointer_width = "64"
+            )) {
+                return Err(Diagnostics {
+                    items: vec![Diagnostic::error(
+                        function.span,
+                        "C002",
+                        "C ABI imports currently target Linux x86-64",
+                    )],
+                });
+            }
+            let result = foreign_result(&function.result);
+            let params = function
+                .params
+                .iter()
+                .map(|param| ir_type(&BTreeMap::new(), &param.ty))
+                .collect::<Vec<_>>();
+            writeln!(
+                ir,
+                "declare ccc {result} @{}({})",
+                function.name,
+                params.join(", ")
+            )
+            .unwrap();
+        } else if type_arguments(function).next().is_none()
             && !function.params.iter().any(|param| param.comptime)
         {
             module.intern(Instance {
@@ -68,7 +96,6 @@ pub(crate) fn compile_functions(
             });
         }
     }
-    let mut ir = String::from("source_filename = \"akrilogos\"\n\n");
     let mut index = 0;
     while let Some(instance) = module.instances.get(index).cloned() {
         FunctionIr::new(&mut module, &instance).emit(index, &mut ir);
@@ -153,6 +180,14 @@ fn ir_type(types: &BTreeMap<&str, &str>, ty: &Type) -> IrType {
         Type::Plain(name) => scalar_type(resolve_type(types, name)),
         Type::Ref { .. } => "ptr",
         Type::Own(_) => unreachable!("no resource layouts in the native compiler"),
+    }
+}
+
+fn foreign_result(ty: &Type) -> IrType {
+    if matches!(ty, Type::Plain(name) if name == "unit") {
+        "void"
+    } else {
+        ir_type(&BTreeMap::new(), ty)
     }
 }
 
@@ -246,7 +281,7 @@ impl<'a, 'm> FunctionIr<'a, 'm> {
             self.store(&slot.address, &value);
         }
         assert!(
-            !self.block(&self.function.body),
+            !self.block(self.function.body.as_ref().unwrap()),
             "checked function must terminate its blocks"
         );
         writeln!(
@@ -512,6 +547,19 @@ impl<'a, 'm> FunctionIr<'a, 'm> {
                 let value = self.expr(&arg.value);
                 runtime.push(format!("{} {}", value.ty, value.operand));
             }
+        }
+        if callee.body.is_none() {
+            let abi_result = foreign_result(&callee.result);
+            let call = format!(
+                "call ccc {abi_result} @{}({})",
+                callee.name,
+                runtime.join(", ")
+            );
+            if abi_result == "void" {
+                writeln!(self.body, "  {call}").unwrap();
+                return Value::constant(result, 0);
+            }
+            return self.instruction(result, format_args!("{call}"));
         }
         let id = self.module.intern(Instance {
             function: index,

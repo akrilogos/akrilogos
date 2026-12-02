@@ -32,7 +32,7 @@ pub struct Function {
     pub result: Type,
     pub origins: Vec<String>,
     pub effects: Vec<String>,
-    pub body: Block,
+    pub body: Option<Block>,
     pub span: Span,
 }
 

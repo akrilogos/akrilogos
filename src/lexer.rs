@@ -9,6 +9,7 @@ pub enum TokenKind {
     Symbol(char),
     Arrow,
     PathSeparator,
+    CAbi,
     Invalid,
     Eof,
 }
@@ -21,6 +22,7 @@ pub struct Token {
 
 const KEYWORDS: &[&str] = &[
     "pub",
+    "extern",
     "fn",
     "mod",
     "use",
@@ -102,6 +104,10 @@ pub(crate) fn lex_with_comments(
             b':' if bytes.get(pos) == Some(&b':') => {
                 pos += 1;
                 TokenKind::PathSeparator
+            }
+            b'"' if bytes[pos..].starts_with(b"c\"") => {
+                pos += 2;
+                TokenKind::CAbi
             }
             b'(' | b')' | b'{' | b'}' | b'[' | b']' | b':' | b';' | b',' | b'=' | b'&' | b'*' => {
                 TokenKind::Symbol(char::from(byte))

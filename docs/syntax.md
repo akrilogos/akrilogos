@@ -1,22 +1,23 @@
 # 核心语法
 
-本章定义首版目标子集。用户类型声明、代数和类型及其穷尽分支、外部声明属于后续扩展。示例中的内建算术操作和库接口使用普通函数调用形式。
+本章定义首版目标子集。用户类型声明、代数和类型及其穷尽分支属于后续扩展。示例中的内建算术操作和库接口使用普通函数调用形式。
 
 ## 词法
 
 源文件使用 UTF-8。标识符匹配 `[A-Za-z_][A-Za-z0-9_]*`，区分大小写。生命周期标记匹配 `'[A-Za-z_][A-Za-z0-9_]*`，其名称同样避开关键字。`typed_integer` 由 `0` 或以非零数字开头的十进制数字序列，以及紧接的类型后缀组成，例如 `0u32` 和 `16usize`。首版后缀为 `u8`、`u16`、`u32`、`u64` 和 `usize`。扫描器按最长匹配读取记号。整数后缀后必须结束该记号，`12u32x` 触发词法错误。字面量须在目标类型的取值范围内，`usize` 的宽度由目标决定。
 
-ASCII 的空格、制表、CR 和 LF，以及以 `//` 开始到行末的注释可以分隔词法单元。换行只分隔词法单元。模块声明、导入、绑定声明、赋值、表达式语句和跳转以分号结束，控制流语句由匹配的右花括号结束。关键字为 `pub fn mod use crate from effects comptime own mut unit let var if else loop break continue return region copy move borrow borrow_mut true false`。
+ASCII 的空格、制表、CR 和 LF，以及以 `//` 开始到行末的注释可以分隔词法单元。换行只分隔词法单元。模块声明、导入、外部函数声明、绑定声明、赋值、表达式语句和跳转以分号结束，控制流语句由匹配的右花括号结束。关键字为 `pub extern fn mod use crate from effects comptime own mut unit let var if else loop break continue return region copy move borrow borrow_mut true false`。
 
 ## EBNF
 
 引号表示字面符号，方括号表示可选项，花括号表示零次或多次重复，圆括号用于分组。带引号的方括号和圆括号是源码记号。`ident`、`lifetime` 和 `typed_integer` 由词法定义。空的形参列表写作 `()`。无类型或生命周期实参时省略方括号。列表以逗号分隔。
 
 ```ebnf
-program     = { module | import | function } ;
+program     = { module | import | function | foreign_fn } ;
 module      = [ "pub" ] "mod" ident ";" ;
 import      = "use" ( "crate" | ident ) "::" ident { "::" ident } ";" ;
 function    = [ "pub" ] "fn" ident [ formals ] "(" [ params ] ")" "->" type [ origins ] [ effect_set ] block ;
+foreign_fn  = [ "pub" ] "extern" '"c"' "fn" ident [ formals ] "(" [ params ] ")" "->" type [ origins ] [ effect_set ] ";" ;
 origins     = "from" "(" ident { "," ident } ")" ;
 effect_set  = "effects" "(" ident { "," ident } ")" ;
 formals     = "[" formal { "," formal } "]" ;
@@ -50,7 +51,13 @@ arg         = [ "comptime" ] expr ;
 
 `check` 和 `build` 从命令行指定的根文件加载模块。在 `src/main.ak` 中，`mod math;` 加载 `src/math.ak`。在 `src/math.ak` 中，`mod vector;` 加载 `src/math/vector.ak`。每个模块在自己的作用域中声明函数和子模块，声明顺序不影响名称解析。
 
-`use math::answer;` 从当前模块沿子模块查找 `answer`，并将该名称引入文件内的函数作用域。`use crate::math::answer;` 从根模块开始查找，也可用 `use crate::answer;` 导入根模块的函数。导入只能引用用 `pub fn` 声明的函数。普通模块声明对声明它的模块及其后代可见，`pub mod` 允许路径从此范围之外经过该子模块。导入名须与本模块的其他函数名和内建操作名区分。跨模块调用按导出的函数签名检查类型、借用来源和效果。 [模块与 ABI](modules-and-abi.md)
+`use math::answer;` 从当前模块沿子模块查找 `answer`，并将该名称引入文件内的函数作用域。`use crate::math::answer;` 从根模块开始查找，也可用 `use crate::answer;` 导入根模块的函数。导入只能引用用 `pub` 声明的函数。普通模块声明对声明它的模块及其后代可见，`pub mod` 允许路径从此范围之外经过该子模块。导入名须与本模块的其他函数名和内建操作名区分。跨模块调用按导出的函数签名检查类型、借用来源和效果。 [模块与 ABI](modules-and-abi.md)
+
+## C 导入
+
+`extern "c" fn read_byte['r](byte: &'r u8) -> u32 effects(foreign);` 声明一个外部函数。函数名原样作为 C 链接符号，每个项目对同一 C 符号声明一次，`main` 保留给原生入口。外部声明必须包含 `foreign` 效果，调用方须在其上界中涵盖声明的全部效果。
+
+形参支持运行期 `u32`、`u64`、`usize` 和带显式生命周期的共享 `u8` 引用。结果支持这三种整数类型及 `unit`。生命周期形参在机器码中擦除。 [C 边界契约](modules-and-abi.md#c-导入)
 
 ## 核心示例
 
