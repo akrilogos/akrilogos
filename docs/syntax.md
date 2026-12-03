@@ -53,6 +53,12 @@ arg         = [ "comptime" ] expr ;
 
 `use math::answer;` 从当前模块沿子模块查找 `answer`，并将该名称引入文件内的函数作用域。`use crate::math::answer;` 从根模块开始查找，也可用 `use crate::answer;` 导入根模块的函数。导入只能引用用 `pub` 声明的函数。普通模块声明对声明它的模块及其后代可见，`pub mod` 允许路径从此范围之外经过该子模块。导入名须与本模块的其他函数名和内建操作名区分。跨模块调用按导出的函数签名检查类型、借用来源和效果。 [模块与 ABI](modules-and-abi.md)
 
+### 标准库
+
+`use std::num::min_u32;` 从编译器内置的标准库模块导入公共函数。每个源码模块都可显式导入。若当前模块声明了 `mod std;` 或 `pub mod std;`，该名称按普通子模块解析。以 `crate::` 开头的路径从项目根模块解析。
+
+标准库导入使用项目入口 `check` 和 `build`。单文件 `snapshot` 和 `replay` 的输入范围仍是单个源码文件。 [标准库接口](../stdlib/README.md)
+
 ## C 导入
 
 `extern "c" fn read_byte['r](byte: &'r u8) -> u32 effects(foreign);` 声明一个外部函数。函数名原样作为 C 链接符号，每个项目对同一 C 符号声明一次，`main` 保留给原生入口。外部声明必须包含 `foreign` 效果，调用方须在其上界中涵盖声明的全部效果。

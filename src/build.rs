@@ -63,7 +63,7 @@ pub(super) fn run(args: &[String]) -> Result<u8, String> {
 
     let source_path = Path::new(source);
     let output = output.unwrap_or_else(|| default_output(source_path, mode));
-    let c_sources = c_sources
+    let mut c_sources = c_sources
         .iter()
         .map(|path| resolve(path))
         .collect::<Result<Vec<_>, _>>()?;
@@ -97,6 +97,11 @@ pub(super) fn run(args: &[String]) -> Result<u8, String> {
     let artifact = match mode {
         CompileMode::Module => ir_path,
         CompileMode::Executable => {
+            for (name, source) in project.native_sources() {
+                let path = scratch.0.join(name);
+                fs::write(&path, source).map_err(|error| format!("writing {name}: {error}"))?;
+                c_sources.push(path);
+            }
             let executable = scratch
                 .0
                 .join(format!("program{}", env::consts::EXE_SUFFIX));
@@ -308,6 +313,102 @@ uint32_t test_bridge_check(uint64_t wide, size_t length, const uint8_t *byte) {
         let mut overwrite = args;
         overwrite.extend(["-o".into(), bridge.to_str().unwrap().into()]);
         assert!(run(&overwrite).unwrap_err().contains("source file"));
+    }
+
+    #[test]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn bootstrap_lexer_matches_the_rust_lexer() {
+        use akrilogos::{
+            diagnostics::Diagnostics,
+            lexer::{lex, TokenKind},
+        };
+
+        if let Err(error) = Command::new("clang").arg("--version").output() {
+            assert_eq!(error.kind(), ErrorKind::NotFound);
+            return;
+        }
+        let dir = BuildDir::new(&env::temp_dir()).unwrap();
+        let bootstrap = Path::new(env!("CARGO_MANIFEST_DIR")).join("bootstrap");
+        let lexer = bootstrap.join("lexer.ak");
+        let executable = dir.0.join("lexer");
+        assert_eq!(
+            run(&[
+                "-o".into(),
+                executable.to_str().unwrap().into(),
+                lexer.to_str().unwrap().into(),
+            ]),
+            Ok(0)
+        );
+
+        let input = dir.0.join("source.ak");
+        let keywords = "pub extern fn mod use crate from effects comptime own mut unit let var if else loop break continue return region copy move borrow borrow_mut true false";
+        let lifetime_keywords = keywords
+            .split_whitespace()
+            .map(|word| format!("'{word} "))
+            .collect::<String>();
+        let lexical_edges = concat!(
+            "0u8 1u16 2u32 3u64 4usize 00u8 0 55 12u32x 12_U32 1U8 256u8 ",
+            "3usizeusize _ _r Upper9 borrow_mu borrow_mutated 'borrow_other 'ok '0 ",
+            "( ) { } [ ] : ; , = & * -> - > :: ::: \"c\" \"C\" / + \0 é 零 🦀\u{feff}",
+        );
+        let across_buffer_growth = format!("//{}\nnext 42u32", "🦀".repeat(3_000));
+        for source in [
+            "",
+            " \r\n\t",
+            keywords,
+            &lifetime_keywords,
+            lexical_edges,
+            "//零\r//\r\n// end🦀",
+            "\"c",
+            "'",
+            "1usize",
+            &across_buffer_growth,
+            include_str!("../examples/zlib/main.ak"),
+            include_str!("../benchmarks/kernels.ak"),
+            include_str!("../bootstrap/lexer.ak"),
+        ] {
+            fs::write(&input, source).unwrap();
+            let output = Command::new(&executable)
+                .stdin(fs::File::open(&input).unwrap())
+                .output()
+                .unwrap();
+            assert!(output.status.success(), "{:?}", output);
+            let mut diagnostics = Diagnostics::default();
+            let tokens = lex(source, &mut diagnostics);
+            let mut expected = Vec::new();
+            let mut cursor = 0;
+            for token in tokens {
+                // The Rust lexer skips comments. Its gaps contain comments and whitespace.
+                while cursor < token.span.start {
+                    if source.as_bytes()[cursor].is_ascii_whitespace() {
+                        cursor += 1;
+                        continue;
+                    }
+                    assert!(source[cursor..].starts_with("//"));
+                    let start = cursor;
+                    cursor += source[cursor..token.span.start]
+                        .find(['\r', '\n'])
+                        .unwrap_or(token.span.start - cursor);
+                    expected.push(format!("9 {start} {cursor}"));
+                }
+                let kind = match token.kind {
+                    TokenKind::Eof => 0,
+                    TokenKind::Ident(_) => 1,
+                    TokenKind::Lifetime(_) => 2,
+                    TokenKind::Integer { .. } => 3,
+                    TokenKind::Keyword(_) => 4,
+                    TokenKind::Arrow => 5,
+                    TokenKind::PathSeparator => 6,
+                    TokenKind::Invalid => 7,
+                    TokenKind::CAbi => 8,
+                    TokenKind::Symbol(symbol) => u32::from(symbol),
+                };
+                expected.push(format!("{kind} {} {}", token.span.start, token.span.end));
+                cursor = token.span.end;
+            }
+            let actual = String::from_utf8(output.stdout).unwrap();
+            assert_eq!(actual.lines().collect::<Vec<_>>(), expected, "{source}");
+        }
     }
 
     #[test]

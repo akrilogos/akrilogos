@@ -2,7 +2,7 @@ use std::{collections::BTreeMap, fmt::Write};
 
 use crate::{
     ast::*,
-    checker::{check_functions, intrinsic, CheckOptions, Intrinsic},
+    checker::{check_functions, CheckOptions, IntegerOperator},
     diagnostics::{Diagnostic, Diagnostics, Span},
     parse_source,
     project::Functions,
@@ -178,8 +178,7 @@ fn resolve_type<'a>(types: &BTreeMap<&'a str, &'a str>, name: &'a str) -> &'a st
 fn ir_type(types: &BTreeMap<&str, &str>, ty: &Type) -> IrType {
     match ty {
         Type::Plain(name) => scalar_type(resolve_type(types, name)),
-        Type::Ref { .. } => "ptr",
-        Type::Own(_) => unreachable!("no resource layouts in the native compiler"),
+        Type::Ref { .. } | Type::Own(_) => "ptr",
     }
 }
 
@@ -213,10 +212,10 @@ impl Value {
 }
 
 #[derive(Clone)]
-struct Slot {
+struct Slot<'a> {
     ty: IrType,
     address: String,
-    target: Option<IrType>,
+    target: Option<&'a str>,
 }
 
 struct LoopTargets {
@@ -230,7 +229,7 @@ struct FunctionIr<'a, 'm> {
     function: &'a Function,
     types: BTreeMap<&'a str, &'a str>,
     constants: BTreeMap<&'a str, u64>,
-    scopes: Vec<BTreeMap<&'a str, Slot>>,
+    scopes: Vec<BTreeMap<&'a str, Slot<'a>>>,
     loops: Vec<LoopTargets>,
     allocas: String,
     body: String,
@@ -296,9 +295,9 @@ impl<'a, 'm> FunctionIr<'a, 'm> {
         writeln!(ir, "}}\n").unwrap();
     }
 
-    fn bind(&mut self, name: &'a str, ty: &Type) -> Slot {
+    fn bind(&mut self, name: &'a str, ty: &'a Type) -> Slot<'a> {
         let target = match ty {
-            Type::Ref { target, .. } => Some(scalar_type(resolve_type(&self.types, target))),
+            Type::Ref { target, .. } => Some(resolve_type(&self.types, target)),
             _ => None,
         };
         let slot = Slot {
@@ -312,7 +311,7 @@ impl<'a, 'm> FunctionIr<'a, 'm> {
         slot
     }
 
-    fn binding(&self, name: &str) -> &Slot {
+    fn binding(&self, name: &str) -> &Slot<'a> {
         self.scopes
             .iter()
             .rev()
@@ -349,7 +348,7 @@ impl<'a, 'm> FunctionIr<'a, 'm> {
         let slot = self.binding(&place.name).clone();
         if place.deref {
             (
-                slot.target.unwrap(),
+                scalar_type(slot.target.unwrap()),
                 self.load("ptr", &slot.address).operand,
             )
         } else {
@@ -507,16 +506,23 @@ impl<'a, 'm> FunctionIr<'a, 'm> {
     }
 
     fn call(&mut self, name: &str, actuals: &'a [Actual], args: &'a [Arg]) -> Value {
-        if let Some(operation) = intrinsic(name) {
+        if let Some(operation) = self
+            .module
+            .functions
+            .intrinsic(self.function.span.file, name)
+        {
             let left = self.expr(&args[0].value);
             let right = self.expr(&args[1].value);
-            let (ty, opcode) = match operation {
-                Intrinsic::LessU32 => ("i1", "icmp ult"),
-                Intrinsic::AddWrappingU32 => ("i32", "add"),
+            let opcode = match operation.operator {
+                IntegerOperator::Less => "icmp ult",
+                IntegerOperator::Equal => "icmp eq",
+                IntegerOperator::Add => "add",
+                IntegerOperator::Subtract => "sub",
+                IntegerOperator::Multiply => "mul",
             };
             return self.instruction(
-                ty,
-                format_args!("{opcode} i32 {}, {}", left.operand, right.operand),
+                scalar_type(operation.result()),
+                format_args!("{opcode} {} {}, {}", left.ty, left.operand, right.operand),
             );
         }
 

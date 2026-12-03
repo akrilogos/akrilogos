@@ -8,7 +8,7 @@ use serde_json::Value;
 
 use crate::{
     ast::{Function, Import, Program},
-    checker::{check_functions, intrinsic},
+    checker::{check_functions, intrinsic, Intrinsic},
     codegen::compile_functions,
     diagnostics::{Diagnostic, Diagnostics, Span},
     parse_source, CheckOptions, CompileMode,
@@ -18,11 +18,12 @@ use crate::{
 pub struct Project {
     files: Vec<SourceFile>,
     diagnostics: Diagnostics,
+    standard_modules: BTreeMap<String, usize>,
 }
 
 struct SourceFile {
     path: PathBuf,
-    canonical: PathBuf,
+    canonical: Option<PathBuf>,
     source: String,
     program: Program,
     parent: Option<usize>,
@@ -42,15 +43,17 @@ impl Project {
         let mut project = Self {
             files: Vec::new(),
             diagnostics: Diagnostics::default(),
+            standard_modules: BTreeMap::new(),
         };
-        project.load_file(root.to_owned(), canonical, source, directory, None);
+        project.load_file(root.to_owned(), Some(canonical), source, directory, None);
+        project.load_standard_modules();
         Ok(project)
     }
 
     fn load_file(
         &mut self,
         path: PathBuf,
-        canonical: PathBuf,
+        canonical: Option<PathBuf>,
         source: String,
         directory: &Path,
         parent: Option<usize>,
@@ -92,7 +95,7 @@ impl Project {
             let input = path.canonicalize().and_then(|canonical| {
                 if self
                     .ancestors(file)
-                    .any(|ancestor| self.files[ancestor].canonical == canonical)
+                    .any(|ancestor| self.files[ancestor].canonical.as_ref() == Some(&canonical))
                 {
                     return Err(io::Error::new(
                         io::ErrorKind::InvalidData,
@@ -104,7 +107,7 @@ impl Project {
             });
             match input {
                 Ok((canonical, source)) => {
-                    let child = self.load_file(path, canonical, source, &stem, Some(file));
+                    let child = self.load_file(path, Some(canonical), source, &stem, Some(file));
                     self.files[file].children.insert(
                         module.name,
                         ChildModule {
@@ -129,14 +132,57 @@ impl Project {
         std::iter::successors(Some(file), |&file| self.files[file].parent)
     }
 
+    // A local `mod std;` keeps the same precedence as any other local module.
+    fn is_standard_import(&self, file: usize, import: &Import) -> bool {
+        !import.from_root
+            && import.modules.first().is_some_and(|name| name == "std")
+            && !self.files[file].children.contains_key("std")
+    }
+
+    fn load_standard_modules(&mut self) {
+        let mut requested = BTreeSet::new();
+        for (file, source) in self.files.iter().enumerate() {
+            for import in &source.program.imports {
+                if let [_, name, ..] = import.modules.as_slice() {
+                    if self.is_standard_import(file, import) {
+                        requested.insert(name.clone());
+                    }
+                }
+            }
+        }
+        for name in requested {
+            let Some(module) = standard_module(&name) else {
+                continue;
+            };
+            let path = Path::new("<stdlib>").join(&name).with_extension("ak");
+            let file = self.load_file(path, None, module.source.into(), Path::new(""), None);
+            self.standard_modules.insert(name, file);
+        }
+    }
+
     fn import_target(
         &self,
         caller: usize,
         import: &Import,
         functions: &Functions<'_>,
     ) -> Result<usize, String> {
-        let mut file = if import.from_root { 0 } else { caller };
-        for name in &import.modules {
+        let (mut file, modules) = if self.is_standard_import(caller, import) {
+            let [_, name, rest @ ..] = import.modules.as_slice() else {
+                return Err("expected a standard library module after `std`".into());
+            };
+            let file = self
+                .standard_modules
+                .get(name)
+                .copied()
+                .ok_or_else(|| format!("unknown standard library module `{name}`"))?;
+            (file, rest)
+        } else {
+            (
+                if import.from_root { 0 } else { caller },
+                import.modules.as_slice(),
+            )
+        };
+        for name in modules {
             let child = self.files[file]
                 .children
                 .get(name)
@@ -163,7 +209,9 @@ impl Project {
         }
 
         let mut functions = Functions::new(
-            self.files.iter().map(|file| &file.program),
+            self.files
+                .iter()
+                .map(|file| (&file.program, file.canonical.is_none())),
             &mut diagnostics,
         );
         let declaration_errors = diagnostics.items.len();
@@ -180,7 +228,9 @@ impl Project {
             }
         }
         for (file, import, index) in imports {
-            if intrinsic(&import.name).is_some() || functions.find(file, &import.name).is_some() {
+            if functions.intrinsic(file, &import.name).is_some()
+                || functions.find(file, &import.name).is_some()
+            {
                 diagnostics.push(Diagnostic::error(
                     import.span,
                     "N001",
@@ -191,7 +241,15 @@ impl Project {
             }
         }
         if diagnostics.items.len() == declaration_errors {
-            check_functions(&functions, &CheckOptions::default(), &mut diagnostics);
+            let mut options = CheckOptions::default();
+            if self.standard_modules.contains_key("bytes")
+                || self.standard_modules.contains_key("io")
+            {
+                options
+                    .resource_types
+                    .extend(["Allocator", "ByteBuffer"].map(String::from));
+            }
+            check_functions(&functions, &options, &mut diagnostics);
         }
         if diagnostics.is_empty() {
             Ok(functions)
@@ -214,11 +272,22 @@ impl Project {
     }
 
     pub fn has_modules(&self) -> bool {
-        !self.files[0].program.modules.is_empty()
+        !self.files[0].program.modules.is_empty() || !self.standard_modules.is_empty()
     }
 
     pub fn contains_source(&self, canonical: &Path) -> bool {
-        self.files.iter().any(|file| file.canonical == canonical)
+        self.files
+            .iter()
+            .any(|file| file.canonical.as_deref() == Some(canonical))
+    }
+
+    /// C sources needed to link a native executable using the imported standard modules.
+    pub fn native_sources(&self) -> impl Iterator<Item = (&'static str, &'static str)> + '_ {
+        self.standard_modules
+            .keys()
+            .filter_map(|name| standard_module(name)?.native_source)
+            .collect::<BTreeSet<_>>()
+            .into_iter()
     }
 
     pub fn report<E>(
@@ -240,21 +309,50 @@ impl Project {
     }
 }
 
+struct StandardModule {
+    source: &'static str,
+    native_source: Option<(&'static str, &'static str)>,
+}
+
+fn standard_module(name: &str) -> Option<StandardModule> {
+    const RUNTIME: Option<(&str, &str)> = Some(("std-io.c", include_str!("../stdlib/io.c")));
+    let (source, native_source) = match name {
+        "ascii" => (include_str!("../stdlib/ascii.ak"), None),
+        "io" => (include_str!("../stdlib/io.ak"), RUNTIME),
+        "bytes" => (include_str!("../stdlib/bytes.ak"), RUNTIME),
+        "mem" => (include_str!("../stdlib/mem.ak"), None),
+        "num" => (include_str!("../stdlib/num.ak"), None),
+        _ => return None,
+    };
+    Some(StandardModule {
+        source,
+        native_source,
+    })
+}
+
 /// Function definitions and the call names available in each source module.
 pub(crate) struct Functions<'a> {
     pub definitions: Vec<&'a Function>,
     scopes: Vec<BTreeMap<&'a str, usize>>,
+    standard_start: usize,
 }
 
 impl<'a> Functions<'a> {
-    fn new(programs: impl IntoIterator<Item = &'a Program>, diagnostics: &mut Diagnostics) -> Self {
+    fn new(
+        programs: impl IntoIterator<Item = (&'a Program, bool)>,
+        diagnostics: &mut Diagnostics,
+    ) -> Self {
         let mut definitions = Vec::new();
         let mut scopes = Vec::new();
-        for program in programs {
+        let mut standard_start = None;
+        for (program, standard) in programs {
+            if standard {
+                standard_start.get_or_insert(scopes.len());
+            }
             let mut scope = BTreeMap::new();
             for function in &program.functions {
                 let name = function.name.as_str();
-                if scope.contains_key(name) || intrinsic(name).is_some() {
+                if scope.contains_key(name) || intrinsic(name, standard).is_some() {
                     diagnostics.push(Diagnostic::error(
                         function.span,
                         "N001",
@@ -267,9 +365,11 @@ impl<'a> Functions<'a> {
             }
             scopes.push(scope);
         }
+        let standard_start = standard_start.unwrap_or(scopes.len());
         Self {
             definitions,
             scopes,
+            standard_start,
         }
     }
 
@@ -286,10 +386,18 @@ impl<'a> Functions<'a> {
                 "modules require a project root file",
             ));
         }
-        Self::new([program], diagnostics)
+        Self::new([(program, false)], diagnostics)
     }
 
     pub fn find(&self, file: usize, name: &str) -> Option<usize> {
         self.scopes[file].get(name).copied()
+    }
+
+    pub fn intrinsic(&self, file: usize, name: &str) -> Option<Intrinsic> {
+        intrinsic(name, self.is_standard(file))
+    }
+
+    pub fn is_standard(&self, file: usize) -> bool {
+        file >= self.standard_start
     }
 }

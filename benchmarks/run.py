@@ -1,8 +1,9 @@
-"""Compare native Akrilogos and Rust runtime, memory, and executable size on Linux."""
+"""Compare Akrilogos, Rust, Go, Zig, and C runtime and footprint on Linux."""
 
 import argparse
 import ctypes
 import json
+import os
 from pathlib import Path
 import platform
 import statistics
@@ -14,7 +15,7 @@ import time
 BENCHMARKS = Path(__file__).resolve().parent
 ROOT = BENCHMARKS.parent
 CASES = ("prng", "search", "borrow_state", "tree_walk")
-IMPLEMENTATIONS = ("Akrilogos", "Rust")
+IMPLEMENTATIONS = ("Akrilogos", "Rust", "Go", "Zig", "C")
 MAX_ROUNDS = (1 << 32) - 1
 FOOTPRINT_ROUNDS = 250_000
 
@@ -64,6 +65,24 @@ def emit_kernel_ir(directory):
     return ir
 
 
+def build_go(output, entry, *flags):
+    subprocess.run(
+        ["go", "build", *flags, "-o", output, BENCHMARKS / "go" / "kernels.go",
+         BENCHMARKS / "go" / entry],
+        env={**os.environ, "CGO_ENABLED": "1" if entry == "shared.go" else "0", "CC": "clang"},
+        check=True,
+    )
+
+
+def build_zig(directory, command, output, *flags):
+    subprocess.run(
+        ["zig", command, "-O", "ReleaseFast", "-mcpu=native", "-fllvm",
+         "--cache-dir", directory / "zig-cache", f"-femit-bin={output}",
+         BENCHMARKS / "kernels.zig", *flags],
+        check=True,
+    )
+
+
 def build_libraries(directory):
     ir = emit_kernel_ir(directory)
     akrilogos = directory / "libakrilogos_benchmark.so"
@@ -78,7 +97,16 @@ def build_libraries(directory):
          "-C", "panic=abort", BENCHMARKS / "kernels.rs", "-o", rust],
         check=True,
     )
-    return akrilogos, rust
+    go = directory / "libgo_benchmark.so"
+    zig = directory / "libzig_benchmark.so"
+    c = directory / "libc_benchmark.so"
+    build_go(go, "shared.go", "-buildmode=c-shared")
+    build_zig(directory, "build-lib", zig, "-dynamic", "-fPIC")
+    subprocess.run(
+        ["clang", "-O3", "-march=native", "-fPIC", "-shared", BENCHMARKS / "kernels.c", "-o", c],
+        check=True,
+    )
+    return akrilogos, rust, go, zig, c
 
 
 def build_executables(directory):
@@ -101,8 +129,18 @@ def build_executables(directory):
          BENCHMARKS / "kernels.rs", "-o", rust],
         check=True,
     )
-    subprocess.run(["strip", "--strip-all", akrilogos, rust], check=True)
-    return akrilogos, rust
+    go = directory / "go-benchmark"
+    zig = directory / "zig-benchmark"
+    c = directory / "c-benchmark"
+    build_go(go, "footprint.go", "-ldflags=-s -w")
+    # Link Zig's object with the same system C driver and libc as Akrilogos and C.
+    zig_object = directory / "zig-kernels.o"
+    build_zig(directory, "build-obj", zig_object)
+    for kernel, output in ((zig_object, zig), (BENCHMARKS / "kernels.c", c)):
+        subprocess.run(["clang", "-O3", "-march=native", driver, kernel, "-o", output], check=True)
+    executables = (akrilogos, rust, go, zig, c)
+    subprocess.run(["strip", "--strip-all", *executables], check=True)
+    return executables
 
 
 def read_kib(path, field):
@@ -196,11 +234,12 @@ def timed_call(kernel, case_id, seed, rounds):
 def calibrate(kernels, case_id, seed, target_ns):
     rounds = 4096
     while True:
-        ak_time, actual = timed_call(kernels[0], case_id, seed, rounds)
-        rust_time, expected = timed_call(kernels[1], case_id, seed, rounds)
-        check_result(IMPLEMENTATIONS[0], case_id, seed, rounds, actual, expected)
+        results = [timed_call(kernel, case_id, seed, rounds) for kernel in kernels]
+        expected = results[1][1]  # Rust reference, checked against the fixed vectors.
+        for name, (_, actual) in zip(IMPLEMENTATIONS, results):
+            check_result(name, case_id, seed, rounds, actual, expected)
         # Target the slower implementation to bound time spent on each sample.
-        elapsed = max(ak_time, rust_time)
+        elapsed = max(duration for duration, _ in results)
         if elapsed >= target_ns * 0.9 or rounds == MAX_ROUNDS:
             return rounds, expected
         scale = min(16, target_ns / max(elapsed, 1))
@@ -208,11 +247,11 @@ def calibrate(kernels, case_id, seed, target_ns):
 
 
 def measure(kernels, case_id, seed, rounds, checksum, samples):
-    timings = ([], [])
+    timings = [[] for _ in kernels]
     for sample in range(samples):
-        # Reverse the order within successive pairs to reduce order effects.
-        order = (0, 1) if (sample + case_id) % 2 == 0 else (1, 0)
-        for index in order:
+        # Rotate the starting implementation so each takes a turn at each position.
+        for offset in range(len(kernels)):
+            index = (sample + case_id + offset) % len(kernels)
             elapsed, actual = timed_call(kernels[index], case_id, seed, rounds)
             check_result(IMPLEMENTATIONS[index], case_id, seed, rounds, actual, checksum)
             timings[index].append(elapsed)
@@ -221,8 +260,8 @@ def measure(kernels, case_id, seed, rounds, checksum, samples):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--samples", type=int, default=12, help="paired samples per workload")
-    parser.add_argument("--target-ms", type=int, default=50, help="target duration of the slower kernel")
+    parser.add_argument("--samples", type=int, default=12, help="samples per implementation per workload")
+    parser.add_argument("--target-ms", type=int, default=50, help="target duration of the slowest kernel")
     parser.add_argument("--seed", type=lambda value: int(value, 0), default=0x12345678)
     parser.add_argument("--check", action="store_true", help="build and verify fixed vectors without timing")
     parser.add_argument("--footprint", action="store_true", help="compare executable size and RSS")
@@ -245,16 +284,15 @@ def main():
 
         print(f"{platform.system()} {platform.machine()}, seed {args.seed:#010x}, "
               f"{args.samples} samples per implementation", flush=True)
-        print(f"{'workload':<14} {'rounds':>11} {'Akrilogos ms':>13} "
-              f"{'Rust ms':>9} {'AK / Rust':>10} {'checksum':>12}", flush=True)
+        columns = " ".join(f"{name + ' ms':>13}" for name in IMPLEMENTATIONS)
+        print(f"{'workload':<14} {'rounds':>11} {columns} {'AK / Rust':>10} {'checksum':>12}", flush=True)
         for case_id, name in enumerate(CASES):
             rounds, checksum = calibrate(kernels, case_id, args.seed, args.target_ms * 1_000_000)
-            ak_samples, rust_samples = measure(kernels, case_id, args.seed, rounds, checksum, args.samples)
-            ak_median = statistics.median(ak_samples)
-            rust_median = statistics.median(rust_samples)
-            print(f"{name:<14} {rounds:>11,} {ak_median / 1e6:>13.3f} "
-                  f"{rust_median / 1e6:>9.3f} {ak_median / rust_median:>9.3f}x "
-                  f"{checksum:>#12x}", flush=True)
+            timings = measure(kernels, case_id, args.seed, rounds, checksum, args.samples)
+            medians = [statistics.median(values) for values in timings]
+            times = " ".join(f"{median / 1e6:>13.3f}" for median in medians)
+            print(f"{name:<14} {rounds:>11,} {times} "
+                  f"{medians[0] / medians[1]:>9.3f}x {checksum:>#12x}", flush=True)
 
 
 if __name__ == "__main__":

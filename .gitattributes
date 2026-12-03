@@ -1,0 +1,2 @@
+# Akrilogos uses .ak, which GitHub Linguist associates with Aiken.
+*.ak linguist-language=Text -linguist-detectable

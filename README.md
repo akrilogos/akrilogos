@@ -75,18 +75,49 @@ cargo run -- build --c-source examples/zlib/crc32.c --link-lib z -o /tmp/akrilog
 
 示例通过只读借用传入一个字节。C 适配器使用固定读取长度，并依据 `zlib.h` 处理库的类型。 [C 导入规则](docs/syntax.md#c-导入) · [C 边界契约](docs/modules-and-abi.md#c-导入)
 
-## 与 Rust 对照的运行基准
+## 标准库
 
-在装有 Python 3、Cargo、rustc 和 Clang 的 Linux 主机上，从仓库根目录运行。
+用 `use std::<模块>::<函数>;` 导入编译器自带的标准库。例如，`use std::num::min_u32;` 将 `min_u32` 引入当前文件。Linux x86-64 上，`build` 会自动链接 `std::bytes` 和 `std::io` 共用的 C 运行时。
+
+| 模块 | 接口 |
+| --- | --- |
+| `std::num` | 五种无符号整数的比较、最小值、最大值、回绕加减乘和饱和加减 |
+| `std::ascii` | ASCII 字符分类和大小写转换 |
+| `std::mem` | 通过独占借用交换或替换 `Copy` 值 |
+| `std::bytes` | 显式分配器、可增长字节缓冲区、带边界检查的索引 |
+| `std::io` | 读写字节、限长缓冲读取、输出十进制整数、刷新标准输出 |
+
+[导入规则](docs/syntax.md#标准库) · [函数签名和返回值](stdlib/README.md)
+
+## 自举实验
+
+自举从一个用 Akrilogos 实现的词法分析器开始。Rust 编译器负责构建它，词法分析器通过标准库缓冲输入、扫描字节并写出记号。Linux x86-64 上可用 Clang 构建，再让词法分析器读取自己的源码。
+
+```bash
+cargo build
+cargo run -- build bootstrap/lexer.ak -o target/bootstrap-lexer
+target/bootstrap-lexer < bootstrap/lexer.ak
+cargo test bootstrap_lexer_matches_the_rust_lexer
+```
+
+输入为 UTF-8 源码，最多 2³²−2 字节。输出每行记录 `kind start end`，区间按字节计数且右端点不包含在内。类别 0 至 9 依次表示 EOF、标识符、生命周期、带类型的整数、关键字、箭头、路径分隔符、无效记号、C ABI 标记和注释。单字符符号使用其 ASCII 值。关键字和整数后缀可从源码区间取回，整数范围仍由类型检查负责。Rust 测试逐项比较记号类别和区间，语料包含自举词法分析器源码及词法边界用例。 [自举路线](docs/prototype-roadmap.md#阶段五-自举与自实现后端)
+
+退出码 0 表示成功，1 表示读取失败，2 表示输入超出上限，3 表示分配失败，4 表示写入或刷新失败。
+
+## 与 Rust、Go、Zig、C 对照的运行基准
+
+在装有 Python 3、Cargo、rustc、Clang、Go（含 cgo）和 Zig（含 LLVM 后端）的 Linux 主机上，从仓库根目录运行。
 
 ```bash
 python3 benchmarks/run.py
 python3 benchmarks/run.py --check
 ```
 
-四个用例分别测量整数递推、数据依赖的有界搜索、通过共享和可变借用更新状态，以及固定深度的树遍历。整数递推按 1024 步和 16 步合并仿射变换，搜索展开至 16 次尝试，树遍历按深度展开并合并最底层叶节点。借用用例还覆盖 `Copy` 泛型和编译期布尔参数。 [Akrilogos 实现](benchmarks/kernels.ak) · [Rust 实现](benchmarks/kernels.rs)
+四个用例分别测量整数递推、数据依赖的有界搜索、通过引用或指针更新状态，以及固定深度的树遍历。整数递推按 1024 步和 16 步合并仿射变换，搜索展开至 16 次尝试，树遍历按深度展开并合并最底层叶节点。Akrilogos 的状态更新用例还覆盖共享和可变借用、`Copy` 泛型及编译期布尔参数。 [Akrilogos 实现](benchmarks/kernels.ak) · [Rust 实现](benchmarks/kernels.rs) · [Go 实现](benchmarks/go/kernels.go) · [Zig 实现](benchmarks/kernels.zig) · [C 实现](benchmarks/kernels.c)
 
-脚本通过 Akrilogos 的 `build --emit-llvm` 生成 IR，再在同一模块附加仅用于基准的 LLVM 入口。Clang 和 rustc 均按优化级别 3 构建动态库，并分别使用 `-march=native` 和 `-C target-cpu=native` 针对本机 CPU 优化。脚本在同一进程内用相同的 `u32` 种子和轮数交替调用两种实现，每个用例独立校准轮数，最多取 `u32` 的上限，报告两边的耗时中位数、比值及校验值。`AK / Rust` 大于 1 表示 Akrilogos 耗时更长。计时涵盖内核及一次动态库调用。可用 `--samples`、`--target-ms` 和 `--seed` 调整采样，也可用 `--check` 单独运行固定校验向量。 [运行脚本](benchmarks/run.py)
+脚本为 Akrilogos 生成 LLVM IR，并附加仅用于基准的入口。Akrilogos 和 C 使用 Clang 的 `-O3 -march=native`，Rust 使用 `-C opt-level=3 -C target-cpu=native`，Zig 使用 `-O ReleaseFast -mcpu=native -fllvm`，Go 使用工具链的默认优化与 CPU 目标。
+
+脚本在同一进程内轮换调用顺序，五种实现使用相同的 `u32` 种子和轮数。每个用例按耗时最长的实现校准轮数，最多取 `u32` 的上限。表格报告各实现的耗时中位数、`AK / Rust` 比值及共同的校验值。计时涵盖内核及一次动态库调用，Go 的调用还经过 cgo。可用 `--samples`、`--target-ms` 和 `--seed` 调整采样，也可用 `--check` 单独运行固定校验向量。 [运行脚本](benchmarks/run.py)
 
 ### 内存占用和可执行文件大小
 
@@ -95,6 +126,6 @@ python3 benchmarks/run.py --footprint
 python3 benchmarks/run.py --footprint --check
 ```
 
-该模式还需要 `strip` 和 Linux 的 `/proc`。脚本使用相同的 C 输入输出驱动，将四个内核分别构建为 Akrilogos 和使用标准库的 Rust 可执行文件。两边均使用优化级别 3 并针对本机 CPU 优化，文件大小按剥离符号后的 ELF 字节数统计。
+该模式还需要 `strip` 和 Linux 的 `/proc`。Akrilogos、Rust、Zig 和 C 共用同一份 C 输入输出驱动，Go 使用标准库实现相同的输入输出协议，并关闭 cgo 构建可执行文件。各语言沿用上述优化和 CPU 设置，文件大小按剥离符号后的 ELF 字节数统计。
 
 每个样本启动一个独立进程，每项运行 250,000 轮并校验结果。脚本报告峰值驻留内存（`VmHWM`）和计算完成时的驻留内存（`smaps_rollup` 中的 `Rss`）的中位数，包含启动代码和驻留的共享库页面。

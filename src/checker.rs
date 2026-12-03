@@ -331,10 +331,19 @@ impl FunctionCheck<'_> {
                 "C declarations cannot have type parameters",
             );
         }
+        // Only compiler-supplied adapters may transfer native resource handles.
+        let standard = self.functions.is_standard(function.span.file);
         for param in &function.params {
             let byte_ref =
                 matches!(&param.ty, Type::Ref { mutable: false, target, .. } if target == "u8");
-            if param.comptime || !(integer(&param.ty) || byte_ref) {
+            let resource = standard
+                && match &param.ty {
+                    Type::Own(name) | Type::Ref { target: name, .. } => {
+                        self.options.resource_types.contains(name)
+                    }
+                    Type::Plain(_) => false,
+                };
+            if param.comptime || !(integer(&param.ty) || byte_ref || resource) {
                 self.error(
                     param.span,
                     "C002",
@@ -342,7 +351,9 @@ impl FunctionCheck<'_> {
                 );
             }
         }
-        if !(integer(&function.result) || function.result == plain("unit")) {
+        let owned_result = standard
+            && matches!(&function.result, Type::Own(name) if self.options.resource_types.contains(name));
+        if !(integer(&function.result) || function.result == plain("unit") || owned_result) {
             self.error(
                 function.span,
                 "C002",
@@ -893,7 +904,7 @@ impl FunctionCheck<'_> {
             .iter()
             .map(|arg| self.expr(env, &arg.value, reachable))
             .collect();
-        if let Some(operation) = intrinsic(name) {
+        if let Some(operation) = self.functions.intrinsic(self.function.span.file, name) {
             if !actuals.is_empty() || args.len() != 2 {
                 self.error(span, "T001", "incorrect intrinsic arguments");
             }
@@ -902,7 +913,7 @@ impl FunctionCheck<'_> {
                     self.error(arg.value.span, "T002", "unexpected comptime marker");
                 }
                 if let Some(value) = value {
-                    self.require(value, &plain("u32"), arg.value.span);
+                    self.require(value, &plain(operation.operand), arg.value.span);
                 }
             }
             return Some(Value::new(plain(operation.result())));
@@ -1004,24 +1015,56 @@ fn substitute(ty: &Type, types: &BTreeMap<&str, &str>, lifetimes: &BTreeMap<&str
     }
 }
 
-pub(crate) enum Intrinsic {
-    LessU32,
-    AddWrappingU32,
+pub(crate) struct Intrinsic {
+    pub operand: &'static str,
+    pub operator: IntegerOperator,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum IntegerOperator {
+    Less,
+    Equal,
+    Add,
+    Subtract,
+    Multiply,
 }
 
 impl Intrinsic {
-    fn result(self) -> &'static str {
-        match self {
-            Self::LessU32 => "bool",
-            Self::AddWrappingU32 => "u32",
+    pub fn result(&self) -> &'static str {
+        match self.operator {
+            IntegerOperator::Less | IntegerOperator::Equal => "bool",
+            IntegerOperator::Add | IntegerOperator::Subtract | IntegerOperator::Multiply => {
+                self.operand
+            }
         }
     }
 }
 
-pub(crate) fn intrinsic(name: &str) -> Option<Intrinsic> {
-    match name {
-        "less_u32" => Some(Intrinsic::LessU32),
-        "add_wrapping_u32" => Some(Intrinsic::AddWrappingU32),
-        _ => None,
-    }
+pub(crate) fn intrinsic(name: &str, standard: bool) -> Option<Intrinsic> {
+    let (operator, operand) = match name {
+        "less_u32" => (IntegerOperator::Less, "u32"),
+        "add_wrapping_u32" => (IntegerOperator::Add, "u32"),
+        _ if standard => {
+            let (operator, operand) = name.strip_prefix("primitive_")?.split_once('_')?;
+            let operator = match operator {
+                "lt" => IntegerOperator::Less,
+                "eq" => IntegerOperator::Equal,
+                "add" => IntegerOperator::Add,
+                "sub" => IntegerOperator::Subtract,
+                "mul" => IntegerOperator::Multiply,
+                _ => return None,
+            };
+            let operand = match operand {
+                "u8" => "u8",
+                "u16" => "u16",
+                "u32" => "u32",
+                "u64" => "u64",
+                "usize" => "usize",
+                _ => return None,
+            };
+            (operator, operand)
+        }
+        _ => return None,
+    };
+    Some(Intrinsic { operand, operator })
 }
