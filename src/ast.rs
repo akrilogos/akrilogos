@@ -4,8 +4,24 @@ use std::fmt;
 #[derive(Clone, Debug)]
 pub struct Program {
     pub functions: Vec<Function>,
+    pub enums: Vec<EnumDecl>,
     pub modules: Vec<ModuleDecl>,
     pub imports: Vec<Import>,
+}
+
+#[derive(Clone, Debug)]
+pub struct EnumDecl {
+    pub name: String,
+    pub public: bool,
+    pub variants: Vec<VariantDecl>,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug)]
+pub struct VariantDecl {
+    pub name: String,
+    pub payload: Option<String>,
+    pub span: Span,
 }
 
 #[derive(Clone, Debug)]
@@ -53,6 +69,10 @@ pub struct Param {
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub enum Type {
     Plain(String),
+    Enum {
+        id: usize,
+        name: String,
+    },
     Own(String),
     Ref {
         lifetime: String,
@@ -64,7 +84,7 @@ pub enum Type {
 impl fmt::Display for Type {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            Self::Plain(name) => formatter.write_str(name),
+            Self::Plain(name) | Self::Enum { name, .. } => formatter.write_str(name),
             Self::Own(name) => write!(formatter, "own {name}"),
             Self::Ref {
                 lifetime,
@@ -104,6 +124,11 @@ pub enum Stmt {
         yes: Block,
         no: Block,
     },
+    Match {
+        value: Expr,
+        arms: Vec<MatchArm>,
+        span: Span,
+    },
     Loop(Block),
     Region {
         lifetime: String,
@@ -112,6 +137,15 @@ pub enum Stmt {
     },
     Break(Span),
     Continue(Span),
+}
+
+#[derive(Clone, Debug)]
+pub struct MatchArm {
+    pub ty: String,
+    pub variant: String,
+    pub binding: Option<String>,
+    pub body: Block,
+    pub span: Span,
 }
 
 #[derive(Clone, Debug)]
@@ -152,6 +186,11 @@ pub enum ExprKind {
         name: String,
         actuals: Vec<Actual>,
         args: Vec<Arg>,
+    },
+    Variant {
+        ty: String,
+        variant: String,
+        payload: Option<Box<Expr>>,
     },
     Integer {
         digits: String,

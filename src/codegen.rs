@@ -1,4 +1,7 @@
-use std::{collections::BTreeMap, fmt::Write};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fmt::Write,
+};
 
 use crate::{
     ast::*,
@@ -42,8 +45,12 @@ pub(crate) fn compile_functions(
         .enumerate()
         .find(|(_, function)| function.span.file == 0 && function.name == "main");
     let entry = main.filter(|(_, function)| {
-        function.formals.is_empty()
-            && function.params.is_empty()
+        let mut streams = BTreeSet::new();
+        function.body.is_some()
+            && function.formals.is_empty()
+            && function.params.iter().all(|param| {
+                !param.comptime && entry_stream(&param.ty).is_some_and(|name| streams.insert(name))
+            })
             && matches!(&function.result, Type::Plain(name) if name == "unit" || name == "u32")
     });
     if mode == CompileMode::Executable && entry.is_none() {
@@ -51,7 +58,7 @@ pub(crate) fn compile_functions(
             items: vec![Diagnostic::error(
                 main.map_or(Span::new(0, 0), |(_, function)| function.span),
                 "C001",
-                "an executable requires `fn main() -> unit` or `fn main() -> u32`",
+                "an executable requires `main` returning `unit` or `u32`, with at most one `own Stdin` and one `own Stdout` parameter",
             )],
         });
     }
@@ -86,7 +93,8 @@ pub(crate) fn compile_functions(
                 params.join(", ")
             )
             .unwrap();
-        } else if type_arguments(function).next().is_none()
+        } else if (mode == CompileMode::Module || entry.is_some_and(|(root, _)| index == root))
+            && type_arguments(function).next().is_none()
             && !function.params.iter().any(|param| param.comptime)
         {
             module.intern(Instance {
@@ -109,14 +117,33 @@ pub(crate) fn compile_functions(
             constants: Vec::new(),
         }];
         writeln!(ir, "define i32 @main() {{\nentry:").unwrap();
+        let mut args = Vec::new();
+        for (param_index, param) in entry.params.iter().enumerate() {
+            let symbol = entry_stream(&param.ty).unwrap();
+            writeln!(ir, "  %stream{param_index} = call ccc ptr @{symbol}()").unwrap();
+            args.push(format!("ptr %stream{param_index}"));
+        }
+        let args = args.join(", ");
         if entry.result == Type::Plain("unit".into()) {
-            writeln!(ir, "  call i8 @ak.{index}()\n  ret i32 0").unwrap();
+            writeln!(ir, "  call i8 @ak.{index}({args})\n  ret i32 0").unwrap();
         } else {
-            writeln!(ir, "  %status = call i32 @ak.{index}()\n  ret i32 %status").unwrap();
+            writeln!(
+                ir,
+                "  %status = call i32 @ak.{index}({args})\n  ret i32 %status"
+            )
+            .unwrap();
         }
         writeln!(ir, "}}").unwrap();
     }
     Ok(ir)
+}
+
+fn entry_stream(ty: &Type) -> Option<&'static str> {
+    match ty {
+        Type::Own(name) if name == "Stdin" => Some("ak_std_entry_stdin"),
+        Type::Own(name) if name == "Stdout" => Some("ak_std_entry_stdout"),
+        _ => None,
+    }
 }
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
@@ -154,6 +181,20 @@ impl<'a> Module<'a> {
 
 type IrType = &'static str;
 
+const TAGGED_VALUE: IrType = "{ i32, i64 }";
+
+fn enum_type(decl: &EnumDecl) -> IrType {
+    if decl
+        .variants
+        .iter()
+        .any(|variant| variant.payload.is_some())
+    {
+        TAGGED_VALUE
+    } else {
+        "i32"
+    }
+}
+
 fn scalar_type(name: &str) -> IrType {
     match name {
         "bool" => "i1",
@@ -179,7 +220,22 @@ fn ir_type(types: &BTreeMap<&str, &str>, ty: &Type) -> IrType {
     match ty {
         Type::Plain(name) => scalar_type(resolve_type(types, name)),
         Type::Ref { .. } | Type::Own(_) => "ptr",
+        Type::Enum { .. } => unreachable!("enum layout requires its declaration"),
     }
+}
+
+fn function_type(
+    functions: &Functions<'_>,
+    file: usize,
+    types: &BTreeMap<&str, &str>,
+    ty: &Type,
+) -> IrType {
+    if let Type::Plain(name) = ty {
+        if let Some(id) = functions.find_enum(file, name) {
+            return enum_type(functions.enums[id]);
+        }
+    }
+    ir_type(types, ty)
 }
 
 fn foreign_result(ty: &Type) -> IrType {
@@ -263,7 +319,7 @@ impl<'a, 'm> FunctionIr<'a, 'm> {
     }
 
     fn emit(mut self, id: usize, ir: &mut String) {
-        let result = ir_type(&self.types, &self.function.result);
+        let result = self.local_type(&self.function.result);
         let mut params = Vec::new();
         for param in &self.function.params {
             let slot = self.bind(&param.name, &param.ty);
@@ -300,8 +356,21 @@ impl<'a, 'm> FunctionIr<'a, 'm> {
             Type::Ref { target, .. } => Some(resolve_type(&self.types, target)),
             _ => None,
         };
+        self.bind_slot(name, self.local_type(ty), target)
+    }
+
+    fn local_type(&self, ty: &Type) -> IrType {
+        function_type(
+            self.module.functions,
+            self.function.span.file,
+            &self.types,
+            ty,
+        )
+    }
+
+    fn bind_slot(&mut self, name: &'a str, ty: IrType, target: Option<&'a str>) -> Slot<'a> {
         let slot = Slot {
-            ty: ir_type(&self.types, ty),
+            ty,
             address: self.fresh_value(),
             target,
         };
@@ -432,6 +501,10 @@ impl<'a, 'm> FunctionIr<'a, 'm> {
                     return false;
                 }
             }
+            Stmt::Match { value, arms, .. } => {
+                let value = self.expr(value);
+                return self.match_arms(value, arms);
+            }
             Stmt::Loop(body) => {
                 let header = self.fresh_label();
                 let exit = self.fresh_label();
@@ -468,6 +541,64 @@ impl<'a, 'm> FunctionIr<'a, 'm> {
         true
     }
 
+    fn match_arms(&mut self, value: Value, arms: &'a [MatchArm]) -> bool {
+        let decl = self.enum_decl(&arms[0].ty);
+        let tag = if value.ty == TAGGED_VALUE {
+            self.instruction(
+                "i32",
+                format_args!("extractvalue {TAGGED_VALUE} {}, 0", value.operand),
+            )
+            .operand
+        } else {
+            value.operand.clone()
+        };
+        let invalid = self.fresh_label();
+        let join = self.fresh_label();
+        writeln!(self.body, "  switch i32 {tag}, label %bb{invalid} [").unwrap();
+        let mut branches = Vec::new();
+        for arm in arms {
+            let index = variant_index(decl, &arm.variant);
+            let label = self.fresh_label();
+            writeln!(self.body, "    i32 {index}, label %bb{label}").unwrap();
+            branches.push((arm, &decl.variants[index], label));
+        }
+        writeln!(self.body, "  ]").unwrap();
+        self.label(invalid);
+        writeln!(self.body, "  unreachable").unwrap();
+        let mut falls_through = false;
+        for (arm, variant, label) in branches {
+            self.label(label);
+            self.scopes.push(BTreeMap::new());
+            if let (Some(binding), Some(payload)) = (&arm.binding, &variant.payload) {
+                let ty = scalar_type(payload);
+                let mut payload = self.instruction(
+                    "i64",
+                    format_args!("extractvalue {TAGGED_VALUE} {}, 1", value.operand),
+                );
+                if ty != "i64" {
+                    payload =
+                        self.instruction(ty, format_args!("trunc i64 {} to {ty}", payload.operand));
+                }
+                let slot = self.bind_slot(binding, ty, None);
+                self.store(&slot.address, &payload);
+            }
+            if self.block(&arm.body) {
+                self.jump(join);
+                falls_through = true;
+            }
+            self.scopes.pop();
+        }
+        if falls_through {
+            self.label(join);
+        }
+        falls_through
+    }
+
+    fn enum_decl(&self, name: &str) -> &'a EnumDecl {
+        let functions = self.module.functions;
+        functions.enums[functions.find_enum(self.function.span.file, name).unwrap()]
+    }
+
     fn expr(&mut self, expr: &'a Expr) -> Value {
         match &expr.kind {
             ExprKind::Copy(place) => {
@@ -487,6 +618,33 @@ impl<'a, 'm> FunctionIr<'a, 'm> {
                 actuals,
                 args,
             } => self.call(name, actuals, args),
+            ExprKind::Variant {
+                ty,
+                variant,
+                payload,
+            } => {
+                let decl = self.enum_decl(ty);
+                let index = variant_index(decl, variant);
+                if enum_type(decl) != TAGGED_VALUE {
+                    return Value::constant("i32", index as u64);
+                }
+                let mut payload = payload
+                    .as_ref()
+                    .map_or_else(|| Value::constant("i64", 0), |payload| self.expr(payload));
+                if payload.ty != "i64" {
+                    payload = self.instruction(
+                        "i64",
+                        format_args!("zext {} {} to i64", payload.ty, payload.operand),
+                    );
+                }
+                self.instruction(
+                    TAGGED_VALUE,
+                    format_args!(
+                        "insertvalue {TAGGED_VALUE} {{ i32 {index}, i64 0 }}, i64 {}, 1",
+                        payload.operand
+                    ),
+                )
+            }
             ExprKind::Integer { digits, ty } => Value {
                 ty: scalar_type(ty),
                 operand: digits.clone(),
@@ -539,7 +697,9 @@ impl<'a, 'm> FunctionIr<'a, 'm> {
                 Actual::Lifetime(_) => None,
             })
             .collect();
-        let result = ir_type(
+        let result = function_type(
+            self.module.functions,
+            callee.span.file,
             &type_arguments(callee).zip(types.iter().copied()).collect(),
             &callee.result,
         );
@@ -577,4 +737,11 @@ impl<'a, 'm> FunctionIr<'a, 'm> {
             format_args!("call {result} @ak.{id}({})", runtime.join(", ")),
         )
     }
+}
+
+fn variant_index(decl: &EnumDecl, name: &str) -> usize {
+    decl.variants
+        .iter()
+        .position(|variant| variant.name == name)
+        .unwrap()
 }

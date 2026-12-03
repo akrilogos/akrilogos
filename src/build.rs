@@ -341,7 +341,7 @@ uint32_t test_bridge_check(uint64_t wide, size_t length, const uint8_t *byte) {
         );
 
         let input = dir.0.join("source.ak");
-        let keywords = "pub extern fn mod use crate from effects comptime own mut unit let var if else loop break continue return region copy move borrow borrow_mut true false";
+        let keywords = "pub extern fn enum mod use crate from effects comptime own mut unit let var if match else loop break continue return region copy move borrow borrow_mut true false";
         let lifetime_keywords = keywords
             .split_whitespace()
             .map(|word| format!("'{word} "))
@@ -349,7 +349,7 @@ uint32_t test_bridge_check(uint64_t wide, size_t length, const uint8_t *byte) {
         let lexical_edges = concat!(
             "0u8 1u16 2u32 3u64 4usize 00u8 0 55 12u32x 12_U32 1U8 256u8 ",
             "3usizeusize _ _r Upper9 borrow_mu borrow_mutated 'borrow_other 'ok '0 ",
-            "( ) { } [ ] : ; , = & * -> - > :: ::: \"c\" \"C\" / + \0 é 零 🦀\u{feff}",
+            "( ) { } [ ] : ; , = & * -> - > :: ::: \"c\" \"C\" / + \0 \x0b \x0c é 零 🦀\u{feff}",
         );
         let across_buffer_growth = format!("//{}\nnext 42u32", "🦀".repeat(3_000));
         for source in [
@@ -446,6 +446,55 @@ uint32_t test_bridge_check(uint64_t wide, size_t length, const uint8_t *byte) {
             let ir = compile_source(source, CompileMode::Module).unwrap();
             assert!(!ir.contains("@main()"));
         }
+    }
+
+    #[test]
+    fn executable_ir_only_emits_functions_reachable_from_main() {
+        let dir = BuildDir::new(&env::temp_dir()).unwrap();
+        let root = dir.0.join("main.ak");
+        fs::write(
+            &root,
+            "use std::num::min_u32; fn main() -> u32 { return min_u32(42u32, 7u32); }",
+        )
+        .unwrap();
+        let project = akrilogos::Project::load(&root).unwrap();
+        let executable = project.compile(CompileMode::Executable).unwrap();
+        assert_eq!(executable.matches("define internal").count(), 3);
+        let module = project.compile(CompileMode::Module).unwrap();
+        assert_eq!(module.matches("define internal").count(), 46);
+    }
+
+    #[test]
+    fn resolves_enum_signatures_in_their_defining_module() {
+        let dir = BuildDir::new(&env::temp_dir()).unwrap();
+        let root = dir.0.join("main.ak");
+        fs::write(
+            dir.0.join("child.ak"),
+            "pub enum Status { Value(u64), Empty } enum Private { Empty } pub fn make() -> Status { return Status::Value(18446744073709551615u64); }",
+        )
+        .unwrap();
+        fs::write(
+            &root,
+            "mod child; use child::Status; use child::make; fn take(result: Status) -> u32 { match copy(result) { Status::Empty { return 1u32; } Status::Value(value) { return 0u32; } } } fn main() -> u32 { return take(make()); }",
+        )
+        .unwrap();
+        let project = akrilogos::Project::load(&root).unwrap();
+        assert!(project.check().is_empty());
+        let ir = project.compile(CompileMode::Executable).unwrap();
+        assert!(ir.contains("switch i32"));
+        assert!(ir.contains("i64 18446744073709551615"));
+
+        fs::write(
+            &root,
+            "mod child; use child::make; enum Status { Value(u64), Empty } fn main() -> u32 { let result: Status = make(); return 0u32; }",
+        )
+        .unwrap();
+        let project = akrilogos::Project::load(&root).unwrap();
+        assert_eq!(project.check().items[0].code, "T001");
+
+        fs::write(&root, "mod child; use child::Private;").unwrap();
+        let project = akrilogos::Project::load(&root).unwrap();
+        assert!(project.check().items[0].message.contains("is private"));
     }
 
     #[test]

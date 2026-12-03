@@ -28,7 +28,27 @@
 
 ## `std::io`
 
-原生构建支持 Linux x86-64。标准流随进程提供。读写和刷新函数要求调用方声明 `effects(block, foreign, io, nondeterministic)`。缓冲读取还要求 `allocate`。
+原生构建支持 Linux x86-64。读写和刷新函数要求调用方声明 `effects(block, foreign, io, nondeterministic)`。缓冲读取还要求 `allocate`。
+
+原生入口 `main` 可以接收 `own Stdin`、`own Stdout`，每种至多一个，按参数顺序传入。程序通过共享借用把读写权限传给下游函数，再用 `release_stdin`、`release_stdout` 消费句柄。两个消费操作都要求 `foreign`，底层流由 C 运行时管理。需要确认输出成功的调用方应在消费句柄前调用 `flush_output`。
+
+| 接收显式句柄的函数 | 对应的原型接口 |
+| --- | --- |
+| `read_byte_from['s](stream: &'s Stdin)` | `read_byte()` |
+| `read_to_end_from['s, 'b, 'a](stream: &'s Stdin, buffer: &'b mut ByteBuffer, allocator: &'a Allocator, limit: u32)` | `read_stdin_to_end` |
+| `write_byte_to['s](stream: &'s Stdout, byte: u32)` | `write_byte` |
+| `write_u32_to['s](stream: &'s Stdout, value: u32)` | `write_u32` |
+| `write_u64_to['s](stream: &'s Stdout, value: u64)` | `write_u64` |
+| `flush_output['s](stream: &'s Stdout)` | `flush_stdout()` |
+
+显式句柄接口沿用下文的返回值和效果。原型接口为既有调用方保留，直接访问进程标准流。
+
+| 返回枚举的接口 | 变体 |
+| --- | --- |
+| `read_byte_result['s](stream: &'s Stdin) -> ReadByte` | `Byte(u32)` 包含 0 至 255 的字节值，`Eof` 表示流结束，`IoError` 表示读取失败 |
+| `read_to_end['s, 'b, 'a](stream: &'s Stdin, buffer: &'b mut ByteBuffer, allocator: &'a Allocator, limit: u32) -> ReadToEnd` | `Complete`、`IoError`、`LimitExceeded`、`AllocationFailed` 分别对应下文的 0 至 3 |
+
+从 `std::io` 导入函数及其结果类型，例如 `use std::io::ReadByte;`。使用 `match` 处理每个变体。限长读取的前缀保留与重试语义适用于两种返回形式。 [枚举与穷尽分支](../docs/syntax.md#枚举与穷尽分支)
 
 | 函数 | 结果 |
 | --- | --- |
@@ -51,7 +71,11 @@
 
 失败时保留原有字节和已追加的前缀。达到上限或扩容失败时，下一个尚未追加的字节仍可读取。
 
-输出可能被缓冲。程序可检查 `flush_stdout` 的返回值以发现刷新时的写入错误。
+`write_bytes_to['s, 'b](stream: &'s Stdout, buffer: &'b ByteBuffer, offset: u32, count: u32) -> u32` 向标准输出写入指定范围，返回流接受的字节数。范围无效或长度为零时返回 0。
+
+输出可能被缓冲。程序可检查 `flush_output` 或 `flush_stdout` 的返回值以发现刷新时的写入错误。批量写入的返回值只描述本次调用期间流接受的前缀。后续刷新失败时，已实际送达的字节数未知。
+
+标准输出连接到管道且读端关闭时，写入或刷新遵循进程的 `SIGPIPE` 处理策略。默认策略会终止进程。如果进程忽略该信号，写入失败通过返回值报告。
 
 ## `std::bytes`
 
@@ -64,9 +88,12 @@
 | `empty_byte_buffer() -> own ByteBuffer` | 创建零长度缓冲区，首次写入时才分配存储 |
 | `release_byte_buffer(buffer: own ByteBuffer) -> unit` | 消费缓冲区并释放存储 |
 | `byte_len['r](buffer: &'r ByteBuffer) -> u32` | 返回字节数 |
+| `get_byte['r](buffer: &'r ByteBuffer, offset: u32) -> ByteAt` | 返回 `ByteAt::Byte(u32)` 或 `ByteAt::OutOfBounds`，从 `std::bytes` 显式导入 `ByteAt` 即可匹配 |
 | `byte_at['r](buffer: &'r ByteBuffer, offset: u32) -> u32` | 返回 0 至 255 的字节值，越界时返回 256 |
 | `append_byte['b, 'a](buffer: &'b mut ByteBuffer, allocator: &'a Allocator, byte: u32) -> bool` | 追加一个字节。字节值超出范围、达到最大长度或扩容失败时返回 `false`，原有字节和长度保持不变 |
+| `reserve_bytes['b, 'a](buffer: &'b mut ByteBuffer, allocator: &'a Allocator, capacity: u32) -> bool` | 确保总容量至少达到指定字节数。长度和内容保持原样，扩容失败时返回 `false` |
+| `clear_bytes['b](buffer: &'b mut ByteBuffer) -> unit` | 将长度清零，保留容量供后续写入复用 |
 
-所有函数都要求 `foreign`，`append_byte` 还要求 `allocate`，`release_byte_buffer` 还要求 `release`。首次分配时，缓冲区取得系统分配器的状态，用于后续扩容和释放。分配器句柄可先于缓冲区释放。
+所有函数都要求 `foreign`，`append_byte` 和 `reserve_bytes` 还要求 `allocate`，`release_byte_buffer` 还要求 `release`。首次分配时，缓冲区取得系统分配器的状态，用于后续扩容和释放。分配器句柄可先于缓冲区释放。
 
 原生构建支持 Linux x86-64。手动链接 `build --emit-llvm` 生成的 `std::bytes` 或 `std::io` 程序时，将 [io.c](io.c) 一起传给 Clang。

@@ -31,11 +31,12 @@ fn checks_examples_directly_from_the_spec() {
         .skip(1)
         .map(|example| example.split_once("```").unwrap().0)
         .collect();
-    assert_eq!(examples.len(), 4);
+    assert_eq!(examples.len(), 5);
     accept(examples[0]);
     reject(examples[1], "B002", "n");
     accept(examples[2]);
     accept(examples[3]);
+    accept(examples[4]);
     for example in examples {
         assert_eq!(format_source(example).unwrap(), example);
     }
@@ -72,6 +73,50 @@ fn checks_syntax_names_and_literal_ranges() {
         "fn f() -> unit { let a: u8 = 1u8; a = 2u8; return unit; }",
         "T001",
         "a",
+    );
+}
+
+#[test]
+fn checks_enum_construction_and_match_flow() {
+    let declaration = "enum Status { Value(u32), Empty }";
+    reject(
+        &format!("{declaration} fn f() -> Status {{ return Status::Value(true); }}"),
+        "T001",
+        "true",
+    );
+    let missing = "match copy(status) { Status::Value(value) { return copy(value); } }";
+    reject(
+        &format!("{declaration} fn f(status: Status) -> u32 {{ {missing} }}"),
+        "T004",
+        missing,
+    );
+    let duplicate = "Status::Empty {}";
+    reject(
+        &format!("{declaration} fn f(status: Status) -> unit {{ match copy(status) {{ Status::Value(value) {{}} Status::Empty {{}} {duplicate} }} return unit; }}"),
+        "T004",
+        duplicate,
+    );
+    let wrong_payload = "Status::Value {}";
+    reject(
+        &format!("{declaration} fn f(status: Status) -> unit {{ match copy(status) {{ {wrong_payload} Status::Empty {{}} }} return unit; }}"),
+        "T004",
+        wrong_payload,
+    );
+    reject(
+        &format!("{declaration} fn f(status: Status) -> unit {{ match copy(status) {{ Status::Value(value) {{}} Status::Empty {{}} }} let escaped: u32 = copy(value); return unit; }}"),
+        "N001",
+        "value",
+    );
+    reject(
+        &format!("{declaration} fn f(item: own Item, status: Status) -> own Item {{ match copy(status) {{ Status::Value(value) {{ let other: own Item = move(item); }} Status::Empty {{}} }} return move(item); }}"),
+        "O003",
+        "}",
+    );
+    reject("enum Status { Value, Value }", "N001", "Value");
+    reject(
+        "enum Status { Recursive(Status) }",
+        "T001",
+        "Recursive(Status)",
     );
 }
 

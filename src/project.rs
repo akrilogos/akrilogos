@@ -7,7 +7,7 @@ use std::{
 use serde_json::Value;
 
 use crate::{
-    ast::{Function, Import, Program},
+    ast::{EnumDecl, Function, Import, Program, Type},
     checker::{check_functions, intrinsic, Intrinsic},
     codegen::compile_functions,
     diagnostics::{Diagnostic, Diagnostics, Span},
@@ -160,12 +160,7 @@ impl Project {
         }
     }
 
-    fn import_target(
-        &self,
-        caller: usize,
-        import: &Import,
-        functions: &Functions<'_>,
-    ) -> Result<usize, String> {
+    fn import_target(&self, caller: usize, import: &Import) -> Result<usize, String> {
         let (mut file, modules) = if self.is_standard_import(caller, import) {
             let [_, name, rest @ ..] = import.modules.as_slice() else {
                 return Err("expected a standard library module after `std`".into());
@@ -192,13 +187,7 @@ impl Project {
             }
             file = child.file;
         }
-        let index = functions
-            .find(file, &import.name)
-            .ok_or_else(|| format!("unknown function `{}`", import.name))?;
-        if !functions.definitions[index].public {
-            return Err(format!("function `{}` is private", import.name));
-        }
-        Ok(index)
+        Ok(file)
     }
 
     fn checked_functions(&self) -> Result<Functions<'_>, Diagnostics> {
@@ -219,25 +208,16 @@ impl Project {
         let mut imports = Vec::new();
         for (file, source) in self.files.iter().enumerate() {
             for import in &source.program.imports {
-                match self.import_target(file, import, &functions) {
-                    Ok(index) => imports.push((file, import, index)),
-                    Err(message) => {
-                        diagnostics.push(Diagnostic::error(import.span, "N001", message))
-                    }
-                }
+                let export = self
+                    .import_target(file, import)
+                    .and_then(|target| functions.export(target, &import.name));
+                imports.push((file, import, export));
             }
         }
-        for (file, import, index) in imports {
-            if functions.intrinsic(file, &import.name).is_some()
-                || functions.find(file, &import.name).is_some()
+        for (file, import, export) in imports {
+            if let Err(message) = export.and_then(|item| functions.import(file, &import.name, item))
             {
-                diagnostics.push(Diagnostic::error(
-                    import.span,
-                    "N001",
-                    format!("duplicate function name `{}` in this module", import.name),
-                ));
-            } else {
-                functions.scopes[file].insert(&import.name, index);
+                diagnostics.push(Diagnostic::error(import.span, "N001", message));
             }
         }
         if diagnostics.items.len() == declaration_errors {
@@ -248,6 +228,11 @@ impl Project {
                 options
                     .resource_types
                     .extend(["Allocator", "ByteBuffer"].map(String::from));
+            }
+            if self.standard_modules.contains_key("io") {
+                options
+                    .resource_types
+                    .extend(["Stdin", "Stdout"].map(String::from));
             }
             check_functions(&functions, &options, &mut diagnostics);
         }
@@ -330,10 +315,18 @@ fn standard_module(name: &str) -> Option<StandardModule> {
     })
 }
 
-/// Function definitions and the call names available in each source module.
+#[derive(Clone, Copy)]
+enum Export {
+    Function(usize),
+    Enum(usize),
+}
+
+/// Declarations and the names available in each source module.
 pub(crate) struct Functions<'a> {
     pub definitions: Vec<&'a Function>,
     scopes: Vec<BTreeMap<&'a str, usize>>,
+    pub enums: Vec<&'a EnumDecl>,
+    enum_scopes: Vec<BTreeMap<&'a str, usize>>,
     standard_start: usize,
 }
 
@@ -345,6 +338,8 @@ impl<'a> Functions<'a> {
         let mut definitions = Vec::new();
         let mut scopes = Vec::new();
         let mut standard_start = None;
+        let mut enums = Vec::new();
+        let mut enum_scopes = Vec::new();
         for (program, standard) in programs {
             if standard {
                 standard_start.get_or_insert(scopes.len());
@@ -364,11 +359,26 @@ impl<'a> Functions<'a> {
                 definitions.push(function);
             }
             scopes.push(scope);
+            let mut enum_scope = BTreeMap::new();
+            for decl in &program.enums {
+                let name = decl.name.as_str();
+                if enum_scope.insert(name, enums.len()).is_some() {
+                    diagnostics.push(Diagnostic::error(
+                        decl.span,
+                        "N001",
+                        format!("duplicate type `{name}`"),
+                    ));
+                }
+                enums.push(decl);
+            }
+            enum_scopes.push(enum_scope);
         }
         let standard_start = standard_start.unwrap_or(scopes.len());
         Self {
             definitions,
             scopes,
+            enums,
+            enum_scopes,
             standard_start,
         }
     }
@@ -391,6 +401,55 @@ impl<'a> Functions<'a> {
 
     pub fn find(&self, file: usize, name: &str) -> Option<usize> {
         self.scopes[file].get(name).copied()
+    }
+
+    fn export(&self, file: usize, name: &str) -> Result<Export, String> {
+        match (self.find(file, name), self.find_enum(file, name)) {
+            (Some(function), Some(ty))
+                if self.definitions[function].public && self.enums[ty].public =>
+            {
+                Err(format!("ambiguous import `{name}`"))
+            }
+            (Some(index), _) if self.definitions[index].public => Ok(Export::Function(index)),
+            (_, Some(id)) if self.enums[id].public => Ok(Export::Enum(id)),
+            (Some(_), _) => Err(format!("function `{name}` is private")),
+            (_, Some(_)) => Err(format!("type `{name}` is private")),
+            _ => Err(format!("unknown function or type `{name}`")),
+        }
+    }
+
+    fn import(&mut self, file: usize, name: &'a str, item: Export) -> Result<(), String> {
+        match item {
+            Export::Function(index) => {
+                if self.intrinsic(file, name).is_some() || self.find(file, name).is_some() {
+                    return Err(format!("duplicate function name `{name}` in this module"));
+                }
+                self.scopes[file].insert(name, index);
+            }
+            Export::Enum(id) => {
+                if self.find_enum(file, name).is_some() {
+                    return Err(format!("duplicate type name `{name}` in this module"));
+                }
+                self.enum_scopes[file].insert(name, id);
+            }
+        }
+        Ok(())
+    }
+
+    pub fn find_enum(&self, file: usize, name: &str) -> Option<usize> {
+        self.enum_scopes[file].get(name).copied()
+    }
+
+    pub fn resolve_type(&self, file: usize, ty: &Type) -> Type {
+        if let Type::Plain(name) = ty {
+            if let Some(id) = self.find_enum(file, name) {
+                return Type::Enum {
+                    id,
+                    name: name.clone(),
+                };
+            }
+        }
+        ty.clone()
     }
 
     pub fn intrinsic(&self, file: usize, name: &str) -> Option<Intrinsic> {

@@ -1,3 +1,6 @@
+use std::num::wrapping_mul_u32;
+use std::num::wrapping_sub_u32;
+
 // The runner exposes this first function through a benchmark-only LLVM wrapper.
 fn kernel(case_id: u32, seed: u32, rounds: u32) -> u32 {
     if less_u32(copy(case_id), 1u32) {
@@ -15,72 +18,35 @@ fn kernel(case_id: u32, seed: u32, rounds: u32) -> u32 {
     }
 }
 
-// One step of a wrapping linear congruential generator: 5 * state + 1013904223.
+// One step of a wrapping linear congruential generator.
 fn advance(state: u32) -> u32 {
-    let twice: u32 = add_wrapping_u32(copy(state), copy(state));
-    let four_times: u32 = add_wrapping_u32(copy(twice), copy(twice));
-    return add_wrapping_u32(add_wrapping_u32(copy(four_times), copy(state)), 1013904223u32);
-}
-
-// Compose 1024 steps modulo 2^32. LLVM folds each group of four into one affine step.
-fn advance_4(state: u32) -> u32 {
-    let first: u32 = advance(copy(state));
-    let second: u32 = advance(copy(first));
-    let third: u32 = advance(copy(second));
-    return advance(copy(third));
-}
-
-fn advance_16(state: u32) -> u32 {
-    let first: u32 = advance_4(copy(state));
-    let second: u32 = advance_4(copy(first));
-    let third: u32 = advance_4(copy(second));
-    return advance_4(copy(third));
-}
-
-fn advance_64(state: u32) -> u32 {
-    let first: u32 = advance_16(copy(state));
-    let second: u32 = advance_16(copy(first));
-    let third: u32 = advance_16(copy(second));
-    return advance_16(copy(third));
-}
-
-fn advance_256(state: u32) -> u32 {
-    let first: u32 = advance_64(copy(state));
-    let second: u32 = advance_64(copy(first));
-    let third: u32 = advance_64(copy(second));
-    return advance_64(copy(third));
-}
-
-fn advance_1024(state: u32) -> u32 {
-    let first: u32 = advance_256(copy(state));
-    let second: u32 = advance_256(copy(first));
-    let third: u32 = advance_256(copy(second));
-    return advance_256(copy(third));
+    return add_wrapping_u32(wrapping_mul_u32(copy(state), 5u32), 1013904223u32);
 }
 
 fn prng(seed: u32, rounds: u32) -> u32 {
     var state: u32 = copy(seed);
     var remaining: u32 = copy(rounds);
+    // Match the other kernels' 1024-step and 16-step affine transforms modulo 2^32.
     loop {
         if less_u32(copy(remaining), 1024u32) {
             break;
         } else {
-            state = advance_1024(copy(state));
-            remaining = add_wrapping_u32(copy(remaining), 4294966272u32);
+            state = add_wrapping_u32(wrapping_mul_u32(copy(state), 689565697u32), 2145125376u32);
+            remaining = wrapping_sub_u32(copy(remaining), 1024u32);
         }
     }
     loop {
         if less_u32(copy(remaining), 16u32) {
             break;
         } else {
-            state = advance_16(copy(state));
-            remaining = add_wrapping_u32(copy(remaining), 4294967280u32);
+            state = add_wrapping_u32(wrapping_mul_u32(copy(state), 2264035265u32), 237153808u32);
+            remaining = wrapping_sub_u32(copy(remaining), 16u32);
         }
     }
     loop {
         if less_u32(0u32, copy(remaining)) {
             state = advance(copy(state));
-            remaining = add_wrapping_u32(copy(remaining), 4294967295u32);
+            remaining = wrapping_sub_u32(copy(remaining), 1u32);
         } else {
             return copy(state);
         }

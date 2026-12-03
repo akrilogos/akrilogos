@@ -115,6 +115,7 @@ impl<'a> Parser<'a> {
     pub fn parse_program(&mut self) -> Program {
         let mut program = Program {
             functions: Vec::new(),
+            enums: Vec::new(),
             modules: Vec::new(),
             imports: Vec::new(),
         };
@@ -129,6 +130,9 @@ impl<'a> Parser<'a> {
                 TokenKind::Keyword("use") if !public => self
                     .import(start)
                     .map(|import| program.imports.push(import)),
+                TokenKind::Keyword("enum") => self
+                    .enum_decl(start, public)
+                    .map(|decl| program.enums.push(decl)),
                 _ => self
                     .function(start, public)
                     .map(|function| program.functions.push(function)),
@@ -139,13 +143,47 @@ impl<'a> Parser<'a> {
                 }
                 while !matches!(
                     self.peek(),
-                    TokenKind::Eof | TokenKind::Keyword("fn" | "extern" | "pub" | "mod" | "use")
+                    TokenKind::Eof
+                        | TokenKind::Keyword("fn" | "enum" | "extern" | "pub" | "mod" | "use")
                 ) {
                     self.bump();
                 }
             }
         }
         program
+    }
+
+    fn enum_decl(&mut self, start: Span, public: bool) -> Option<EnumDecl> {
+        self.bump();
+        let name = self.ident()?;
+        self.symbol('{')?;
+        let variants = self.list('}', false, Self::variant_decl)?;
+        Some(EnumDecl {
+            name,
+            public,
+            variants,
+            span: self.since(start),
+        })
+    }
+
+    fn variant_decl(&mut self) -> Option<VariantDecl> {
+        let start = self.span();
+        let name = self.ident()?;
+        let payload = self.parenthesized(Self::plain_type)?;
+        Some(VariantDecl {
+            name,
+            payload,
+            span: self.since(start),
+        })
+    }
+
+    fn parenthesized<T>(&mut self, parse: fn(&mut Self) -> Option<T>) -> Option<Option<T>> {
+        if !self.eat(TokenKind::Symbol('(')) {
+            return Some(None);
+        }
+        let item = parse(self)?;
+        self.symbol(')')?;
+        Some(Some(item))
     }
 
     fn module(&mut self, start: Span, public: bool) -> Option<ModuleDecl> {
@@ -332,6 +370,20 @@ impl<'a> Parser<'a> {
                     no: self.block()?,
                 });
             }
+            TokenKind::Keyword("match") => {
+                self.bump();
+                let value = self.expr()?;
+                self.symbol('{')?;
+                let mut arms = vec![self.match_arm()?];
+                while !self.eat(TokenKind::Symbol('}')) {
+                    arms.push(self.match_arm()?);
+                }
+                return Some(Stmt::Match {
+                    value,
+                    arms,
+                    span: self.since(start),
+                });
+            }
             TokenKind::Keyword("loop") => {
                 self.bump();
                 return Some(Stmt::Loop(self.block()?));
@@ -353,6 +405,21 @@ impl<'a> Parser<'a> {
         };
         self.symbol(';')?;
         Some(statement)
+    }
+
+    fn match_arm(&mut self) -> Option<MatchArm> {
+        let start = self.span();
+        let ty = self.ident()?;
+        self.expect(TokenKind::PathSeparator, "`::`")?;
+        let variant = self.ident()?;
+        let binding = self.parenthesized(Self::ident)?;
+        Some(MatchArm {
+            ty,
+            variant,
+            binding,
+            body: self.block()?,
+            span: self.since(start),
+        })
     }
 
     fn assignment(&mut self) -> Option<Stmt> {
@@ -421,6 +488,18 @@ impl<'a> Parser<'a> {
             }
             TokenKind::Ident(_) => {
                 let name = self.ident()?;
+                if self.eat(TokenKind::PathSeparator) {
+                    let variant = self.ident()?;
+                    let payload = self.parenthesized(Self::expr)?.map(Box::new);
+                    return Some(Expr {
+                        kind: ExprKind::Variant {
+                            ty: name,
+                            variant,
+                            payload,
+                        },
+                        span: self.since(start),
+                    });
+                }
                 let actuals = if self.eat(TokenKind::Symbol('[')) {
                     self.list(']', false, Self::actual)?
                 } else {

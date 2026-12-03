@@ -2,15 +2,20 @@ use std::ascii::is_ascii_alphabetic;
 use std::ascii::is_ascii_alphanumeric;
 use std::ascii::is_ascii_digit;
 use std::bytes::byte_at;
+use std::bytes::ByteAt;
+use std::bytes::get_byte;
 use std::bytes::byte_len;
 use std::bytes::empty_byte_buffer;
 use std::bytes::release_allocator;
 use std::bytes::release_byte_buffer;
 use std::bytes::system_allocator;
-use std::io::flush_stdout;
-use std::io::read_stdin_to_end;
-use std::io::write_byte;
-use std::io::write_u32;
+use std::io::flush_output;
+use std::io::ReadToEnd;
+use std::io::read_to_end;
+use std::io::write_byte_to;
+use std::io::write_u32_to;
+use std::io::release_stdin;
+use std::io::release_stdout;
 use std::num::eq_u32;
 fn between(byte: u32, first: u32, last: u32) -> bool {
     if less_u32(copy(byte), copy(first)) {
@@ -63,10 +68,17 @@ fn scan_ident['src](source: &'src ByteBuffer, start: u32) -> u32 effects(foreign
 fn scan_digits['src](source: &'src ByteBuffer, start: u32) -> u32 effects(foreign) {
     var pos: u32 = copy(start);
     loop {
-        if is_ascii_digit(byte_at['src](copy(source), copy(pos))) {
-            pos = next(copy(pos));
-        } else {
-            return copy(pos);
+        match get_byte['src](copy(source), copy(pos)) {
+            ByteAt::Byte(byte) {
+                if is_ascii_digit(copy(byte)) {
+                    pos = next(copy(pos));
+                } else {
+                    return copy(pos);
+                }
+            }
+            ByteAt::OutOfBounds {
+                return copy(pos);
+            }
         }
     }
 }
@@ -188,6 +200,14 @@ fn long_keyword['src](source: &'src ByteBuffer, start: u32, end: u32) -> bool ef
 
 fn keyword['src](source: &'src ByteBuffer, start: u32, end: u32) -> bool effects(foreign) {
     let code: u32 = word_code['src](copy(source), copy(start), copy(end));
+    // enum
+    if eq_u32(copy(code), 1369421u32) {
+        return true;
+    } else {}
+    // match
+    if eq_u32(copy(code), 218448072u32) {
+        return true;
+    } else {}
     // pub
     if eq_u32(copy(code), 66882u32) {
         return true;
@@ -420,33 +440,33 @@ fn scan_token['src, 'out](source: &'src ByteBuffer, start: u32, length: u32, kin
     return copy(end);
 }
 
-fn emit_token(kind: u32, start: u32, end: u32) -> bool effects(block, foreign, io, nondeterministic) {
-    if write_u32(copy(kind)) {} else {
+fn emit_token['out](output: &'out Stdout, kind: u32, start: u32, end: u32) -> bool effects(block, foreign, io, nondeterministic) {
+    if write_u32_to['out](copy(output), copy(kind)) {} else {
         return false;
     }
-    if write_byte(32u32) {} else {
+    if write_byte_to['out](copy(output), 32u32) {} else {
         return false;
     }
-    if write_u32(copy(start)) {} else {
+    if write_u32_to['out](copy(output), copy(start)) {} else {
         return false;
     }
-    if write_byte(32u32) {} else {
+    if write_byte_to['out](copy(output), 32u32) {} else {
         return false;
     }
-    if write_u32(copy(end)) {} else {
+    if write_u32_to['out](copy(output), copy(end)) {} else {
         return false;
     }
-    return write_byte(10u32);
+    return write_byte_to['out](copy(output), 10u32);
 }
 
-fn tokenize['src](source: &'src ByteBuffer) -> bool effects(block, foreign, io, nondeterministic) {
+fn tokenize['src, 'out](source: &'src ByteBuffer, output: &'out Stdout) -> bool effects(block, foreign, io, nondeterministic) {
     let length: u32 = byte_len['src](copy(source));
     var pos: u32 = 0u32;
     var kind: u32 = 0u32;
     loop {
         if less_u32(copy(pos), copy(length)) {} else {
-            if emit_token(0u32, copy(length), copy(length)) {
-                return flush_stdout();
+            if emit_token['out](copy(output), 0u32, copy(length), copy(length)) {
+                return flush_output['out](copy(output));
             } else {
                 return false;
             }
@@ -456,10 +476,10 @@ fn tokenize['src](source: &'src ByteBuffer) -> bool effects(block, foreign, io, 
             continue;
         } else {}
         var end: u32 = 0u32;
-        region 'out {
-            end = scan_token['src, 'out](copy(source), copy(pos), copy(length), borrow_mut['out](kind));
+        region 'kind {
+            end = scan_token['src, 'kind](copy(source), copy(pos), copy(length), borrow_mut['kind](kind));
         }
-        if emit_token(copy(kind), copy(pos), copy(end)) {
+        if emit_token['out](copy(output), copy(kind), copy(pos), copy(end)) {
             pos = copy(end);
         } else {
             return false;
@@ -467,22 +487,36 @@ fn tokenize['src](source: &'src ByteBuffer) -> bool effects(block, foreign, io, 
     }
 }
 
-fn main() -> u32 effects(allocate, block, foreign, io, nondeterministic, release) {
+fn main(input: own Stdin, output: own Stdout) -> u32 effects(allocate, block, foreign, io, nondeterministic, release) {
     let allocator: own Allocator = system_allocator();
     var source: own ByteBuffer = empty_byte_buffer();
-    var status: u32 = 0u32;
+    var result: ReadToEnd = ReadToEnd::Complete;
     region 'read {
         // Leave room for two bytes of lookahead in u32 offsets.
-        status = read_stdin_to_end['read, 'read](borrow_mut['read](source), borrow['read](allocator), 4294967294u32);
+        result = read_to_end['read, 'read, 'read](borrow['read](input), borrow_mut['read](source), borrow['read](allocator), 4294967294u32);
     }
+    release_stdin(move(input));
     release_allocator(move(allocator));
-    if eq_u32(copy(status), 0u32) {
-        region 'scan {
-            if tokenize['scan](borrow['scan](source)) {} else {
-                status = 4u32;
+    var status: u32 = 0u32;
+    match copy(result) {
+        ReadToEnd::Complete {
+            region 'scan {
+                if tokenize['scan, 'scan](borrow['scan](source), borrow['scan](output)) {} else {
+                    status = 4u32;
+                }
             }
         }
-    } else {}
+        ReadToEnd::IoError {
+            status = 1u32;
+        }
+        ReadToEnd::LimitExceeded {
+            status = 2u32;
+        }
+        ReadToEnd::AllocationFailed {
+            status = 3u32;
+        }
+    }
+    release_stdout(move(output));
     release_byte_buffer(move(source));
     return copy(status);
 }

@@ -125,6 +125,32 @@ pub(crate) fn check_functions(
     options: &CheckOptions,
     diagnostics: &mut Diagnostics,
 ) {
+    for decl in &functions.enums {
+        if scalar(&decl.name) || options.resource_types.contains(&decl.name) {
+            diagnostics.push(Diagnostic::error(
+                decl.span,
+                "N001",
+                format!("type `{}` is already defined", decl.name),
+            ));
+        }
+        let mut names = BTreeSet::new();
+        for variant in &decl.variants {
+            if !names.insert(&variant.name) {
+                diagnostics.push(Diagnostic::error(
+                    variant.span,
+                    "N001",
+                    format!("duplicate variant `{}`", variant.name),
+                ));
+            }
+            if variant.payload.as_deref().is_some_and(|ty| !scalar(ty)) {
+                diagnostics.push(Diagnostic::error(
+                    variant.span,
+                    "T001",
+                    "enum payloads require a scalar type",
+                ));
+            }
+        }
+    }
     let mut foreign_symbols = BTreeSet::new();
     for &function in &functions.definitions {
         if function.body.is_none() && !foreign_symbols.insert(&function.name) {
@@ -152,6 +178,10 @@ struct FunctionCheck<'a> {
 }
 
 impl FunctionCheck<'_> {
+    fn resolve_type(&self, ty: &Type) -> Type {
+        self.functions.resolve_type(self.function.span.file, ty)
+    }
+
     fn error(&mut self, span: Span, code: &'static str, message: impl Into<String>) {
         self.diagnostics
             .push(Diagnostic::error(span, code, message));
@@ -176,7 +206,14 @@ impl FunctionCheck<'_> {
 
     fn check_type(&mut self, env: &Env, ty: &Type, span: Span) -> bool {
         let valid = match ty {
-            Type::Plain(name) => self.copy_type(name),
+            Type::Plain(name) => {
+                self.copy_type(name)
+                    || self
+                        .functions
+                        .find_enum(self.function.span.file, name)
+                        .is_some()
+            }
+            Type::Enum { .. } => true,
             Type::Own(name) => self.options.resource_types.contains(name),
             Type::Ref {
                 lifetime, target, ..
@@ -210,6 +247,7 @@ impl FunctionCheck<'_> {
                 Formal::Type { name, bound } => {
                     if scalar(name)
                         || self.options.resource_types.contains(name)
+                        || self.functions.find_enum(function.span.file, name).is_some()
                         || !types.insert(name)
                     {
                         self.error(function.span, "N001", format!("duplicate type `{name}`"));
@@ -238,14 +276,15 @@ impl FunctionCheck<'_> {
                 );
                 continue;
             }
-            let mut value = Value::new(param.ty.clone());
+            let ty = self.resolve_type(&param.ty);
+            let mut value = Value::new(ty.clone());
             if matches!(param.ty, Type::Ref { .. }) {
                 value.origins.insert(Origin::Param(param.name.clone()));
             }
             Self::bind(
                 &mut env,
                 &param.name,
-                param.ty.clone(),
+                ty,
                 false,
                 param.comptime,
                 Some(value),
@@ -341,7 +380,7 @@ impl FunctionCheck<'_> {
                     Type::Own(name) | Type::Ref { target: name, .. } => {
                         self.options.resource_types.contains(name)
                     }
-                    Type::Plain(_) => false,
+                    Type::Plain(_) | Type::Enum { .. } => false,
                 };
             if param.comptime || !(integer(&param.ty) || byte_ref || resource) {
                 self.error(
@@ -522,14 +561,15 @@ impl FunctionCheck<'_> {
                 span,
             } => {
                 let valid_type = self.check_type(env, ty, *span);
+                let ty = self.resolve_type(ty);
                 let value_info = self
                     .expr(env, value, reachable)
-                    .filter(|info| valid_type && self.require(info, ty, value.span));
+                    .filter(|info| valid_type && self.require(info, &ty, value.span));
                 if env.bindings.contains_key(name) {
                     self.error(*span, "N001", format!("duplicate binding `{name}`"));
                 } else {
-                    self.check_storage(env, ty, env.depth, *span);
-                    Self::bind(env, name, ty.clone(), *mutable, false, value_info);
+                    self.check_storage(env, &ty, env.depth, *span);
+                    Self::bind(env, name, ty, *mutable, false, value_info);
                 }
             }
             Stmt::Assign { place, value } => {
@@ -538,7 +578,7 @@ impl FunctionCheck<'_> {
             }
             Stmt::Return(value, span) => {
                 if let Some(info) = self.expr(env, value, reachable) {
-                    if self.require(&info, &self.function.result, value.span) && matches!(info.ty, Type::Ref { .. }) &&
+                    if self.require(&info, &self.resolve_type(&self.function.result), value.span) && matches!(info.ty, Type::Ref { .. }) &&
                         (info.origins.is_empty() || info.origins.iter().any(|origin| !matches!(origin, Origin::Param(name) if self.function.origins.contains(name)))) {
                         self.error(value.span, "B001", "returned reference has an undeclared origin");
                     }
@@ -567,6 +607,16 @@ impl FunctionCheck<'_> {
                     self.merge(slot, other, Self::block_end(no), reachable);
                 }
                 return left;
+            }
+            Stmt::Match { value, arms, span } => {
+                let Some(info) = self.expr(env, value, reachable) else {
+                    return Flow::next(env.clone());
+                };
+                let Type::Enum { id, .. } = info.ty else {
+                    self.error(value.span, "T004", "match requires an enum value");
+                    return Flow::next(env.clone());
+                };
+                return self.match_arms(env, id, arms, *span, loop_depth, reachable);
             }
             Stmt::Loop(body) => {
                 let mut entry = env.clone();
@@ -619,6 +669,93 @@ impl FunctionCheck<'_> {
             }
         }
         Flow::next(env.clone())
+    }
+
+    fn match_arms(
+        &mut self,
+        env: &Env,
+        id: usize,
+        arms: &[MatchArm],
+        span: Span,
+        loop_depth: usize,
+        reachable: bool,
+    ) -> Flow {
+        let decl = self.functions.enums[id];
+        let mut seen = BTreeSet::new();
+        let mut flow = Flow::default();
+        for arm in arms {
+            if self.functions.find_enum(self.function.span.file, &arm.ty) != Some(id) {
+                self.error(
+                    arm.span,
+                    "T004",
+                    format!("expected a variant of `{}`", decl.name),
+                );
+                continue;
+            }
+            let Some(variant) = decl
+                .variants
+                .iter()
+                .find(|variant| variant.name == arm.variant)
+            else {
+                self.error(
+                    arm.span,
+                    "T004",
+                    format!("unknown variant `{}::{}`", arm.ty, arm.variant),
+                );
+                continue;
+            };
+            if !seen.insert(&variant.name) {
+                self.error(
+                    arm.span,
+                    "T004",
+                    format!("duplicate match arm `{}::{}`", arm.ty, arm.variant),
+                );
+            }
+            let mut branch = env.clone();
+            match (&variant.payload, &arm.binding) {
+                (Some(ty), Some(binding)) if !env.bindings.contains_key(binding) => {
+                    branch.depth += 1;
+                    Self::bind(
+                        &mut branch,
+                        binding,
+                        plain(ty),
+                        false,
+                        false,
+                        Some(Value::new(plain(ty))),
+                    );
+                    branch.depth -= 1;
+                }
+                (Some(_), Some(binding)) => {
+                    self.error(arm.span, "N001", format!("duplicate binding `{binding}`"));
+                }
+                (Some(_), None) | (None, Some(_)) => {
+                    self.error(arm.span, "T004", "pattern must match the variant payload");
+                }
+                (None, None) => {}
+            }
+            let result = self.block(&arm.body, branch, loop_depth, None, reachable);
+            for (slot, other) in [
+                (&mut flow.next, result.next),
+                (&mut flow.breaks, result.breaks),
+                (&mut flow.continues, result.continues),
+            ] {
+                self.merge(slot, other, arm.span, reachable);
+            }
+        }
+        let missing: Vec<_> = decl
+            .variants
+            .iter()
+            .filter(|variant| !seen.contains(&variant.name))
+            .map(|variant| format!("`{}::{}`", decl.name, variant.name))
+            .collect();
+        if !missing.is_empty() {
+            self.error(
+                span,
+                "T004",
+                format!("non-exhaustive match, missing {}", missing.join(", ")),
+            );
+        }
+        flow
     }
 
     fn check_storage(&mut self, env: &Env, ty: &Type, depth: usize, span: Span) -> bool {
@@ -856,6 +993,10 @@ impl FunctionCheck<'_> {
                 }
                 let target = match &binding.ty {
                     Type::Plain(name) | Type::Own(name) => name.clone(),
+                    Type::Enum { .. } => {
+                        self.error(span, "T001", "borrowing enum values is unsupported");
+                        return None;
+                    }
                     Type::Ref { .. } => {
                         self.error(span, "B001", "reborrowing is unsupported");
                         return None;
@@ -888,6 +1029,40 @@ impl FunctionCheck<'_> {
                 actuals,
                 args,
             } => self.call(env, name, actuals, args, span, reachable),
+            ExprKind::Variant {
+                ty,
+                variant,
+                payload,
+            } => {
+                let value = payload.as_ref().map(|expr| self.expr(env, expr, reachable));
+                let Some(id) = self.functions.find_enum(self.function.span.file, ty) else {
+                    self.error(span, "N001", format!("unknown enum `{ty}`"));
+                    return None;
+                };
+                let decl = self.functions.enums[id];
+                let Some(variant_decl) = decl.variants.iter().find(|item| item.name == *variant)
+                else {
+                    self.error(span, "N001", format!("unknown variant `{ty}::{variant}`"));
+                    return None;
+                };
+                match (&variant_decl.payload, value) {
+                    (Some(expected), Some(Some(info))) => {
+                        if !self.require(&info, &plain(expected), payload.as_ref().unwrap().span) {
+                            return None;
+                        }
+                    }
+                    (None, None) => {}
+                    (_, Some(None)) => return None,
+                    _ => {
+                        self.error(span, "T001", "constructor must match the variant payload");
+                        return None;
+                    }
+                }
+                Some(Value::new(Type::Enum {
+                    id,
+                    name: ty.clone(),
+                }))
+            }
         }
     }
 
@@ -978,7 +1153,11 @@ impl FunctionCheck<'_> {
             if let Some(info) = value {
                 valid &= self.require(
                     &info,
-                    &substitute(&param.ty, &types, &lifetimes),
+                    &substitute(
+                        &self.functions.resolve_type(callee.span.file, &param.ty),
+                        &types,
+                        &lifetimes,
+                    ),
                     arg.value.span,
                 );
                 if callee.origins.contains(&param.name) {
@@ -990,7 +1169,13 @@ impl FunctionCheck<'_> {
         }
         valid.then(|| Value {
             origins,
-            ..Value::new(substitute(&callee.result, &types, &lifetimes))
+            ..Value::new(substitute(
+                &self
+                    .functions
+                    .resolve_type(callee.span.file, &callee.result),
+                &types,
+                &lifetimes,
+            ))
         })
     }
 }
@@ -1011,7 +1196,7 @@ fn substitute(ty: &Type, types: &BTreeMap<&str, &str>, lifetimes: &BTreeMap<&str
             mutable: *mutable,
             target: types.get(target.as_str()).copied().unwrap_or(target).into(),
         },
-        Type::Own(_) => ty.clone(),
+        Type::Own(_) | Type::Enum { .. } => ty.clone(),
     }
 }
 
