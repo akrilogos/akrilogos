@@ -8,6 +8,7 @@ pub struct Parser<'a> {
     tokens: Vec<Token>,
     pos: usize,
     diagnostics: &'a mut Diagnostics,
+    needs_std_bytes: bool,
 }
 
 impl<'a> Parser<'a> {
@@ -16,6 +17,7 @@ impl<'a> Parser<'a> {
             tokens,
             pos: 0,
             diagnostics,
+            needs_std_bytes: false,
         }
     }
 
@@ -101,7 +103,7 @@ impl<'a> Parser<'a> {
         &mut self,
         end: char,
         allow_empty: bool,
-        item: fn(&mut Self) -> Option<T>,
+        mut item: impl FnMut(&mut Self) -> Option<T>,
     ) -> Option<Vec<T>> {
         let mut values = Vec::new();
         if allow_empty && self.eat(TokenKind::Symbol(end)) {
@@ -123,6 +125,7 @@ impl<'a> Parser<'a> {
             enums: Vec::new(),
             modules: Vec::new(),
             imports: Vec::new(),
+            needs_std_bytes: false,
         };
         while *self.peek() != TokenKind::Eof {
             let position = self.pos;
@@ -155,6 +158,7 @@ impl<'a> Parser<'a> {
                 }
             }
         }
+        program.needs_std_bytes = self.needs_std_bytes;
         program
     }
 
@@ -314,6 +318,13 @@ impl<'a> Parser<'a> {
         if self.eat(TokenKind::Symbol('&')) {
             let lifetime = self.lifetime()?;
             let mutable = self.eat(TokenKind::Keyword("mut"));
+            if self.eat(TokenKind::Symbol('[')) {
+                if !mutable || self.plain_type()? != "u8" {
+                    return self.error("only exclusive byte views are supported");
+                }
+                self.symbol(']')?;
+                return Some(Type::ByteView { lifetime });
+            }
             let name = self.plain_type()?;
             return Some(Type::Ref {
                 lifetime,
@@ -390,7 +401,13 @@ impl<'a> Parser<'a> {
                 self.bump();
                 let value = self.expr()?;
                 self.symbol('{')?;
-                let mut arms = vec![self.match_arm()?];
+                let mut arms = if matches!(&value.kind, ExprKind::Call { name, .. }
+                    if matches!(ByteViewOp::named(name), Some(ByteViewOp::Split)))
+                {
+                    Vec::new()
+                } else {
+                    vec![self.match_arm()?]
+                };
                 while !self.eat(TokenKind::Symbol('}')) {
                     arms.push(self.match_arm()?);
                 }
@@ -425,14 +442,21 @@ impl<'a> Parser<'a> {
 
     fn match_arm(&mut self) -> Option<MatchArm> {
         let start = self.span();
-        let ty = self.ident()?;
-        self.expect(TokenKind::PathSeparator, "`::`")?;
-        let variant = self.ident()?;
-        let binding = self.parenthesized(Self::ident)?;
+        let name = self.ident()?;
+        let (ty, variant) = if self.eat(TokenKind::PathSeparator) {
+            (Some(name), self.ident()?)
+        } else {
+            (None, name)
+        };
+        let bindings = if self.eat(TokenKind::Symbol('(')) {
+            Some(self.list(')', true, Self::ident)?)
+        } else {
+            None
+        };
         Some(MatchArm {
             ty,
             variant,
-            binding,
+            bindings,
             body: self.block()?,
             span: self.since(start),
         })
@@ -466,12 +490,22 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn arg(&mut self) -> Option<Arg> {
+    fn arg(&mut self, allow_view_place: bool) -> Option<Arg> {
         let comptime = self.eat(TokenKind::Keyword("comptime"));
-        Some(Arg {
-            comptime,
-            value: self.expr()?,
-        })
+        let value = if allow_view_place
+            && matches!(self.peek(), TokenKind::Ident(_))
+            && matches!(self.tokens[self.pos + 1].kind, TokenKind::Symbol(',' | ')'))
+        {
+            let start = self.span();
+            let name = self.ident()?;
+            Expr {
+                kind: ExprKind::ViewPlace(name),
+                span: self.since(start),
+            }
+        } else {
+            self.expr()?
+        };
+        Some(Arg { comptime, value })
     }
 
     fn expr(&mut self) -> Option<Expr> {
@@ -526,10 +560,19 @@ impl<'a> Parser<'a> {
                     vec![]
                 };
                 self.symbol('(')?;
+                let op = ByteViewOp::named(&name);
+                self.needs_std_bytes |= matches!(op, Some(ByteViewOp::Create | ByteViewOp::Load));
+                let mut allow_view_place = matches!(
+                    op,
+                    Some(ByteViewOp::Len | ByteViewOp::Load | ByteViewOp::Store)
+                );
+                let args = self.list(')', true, |parser| {
+                    parser.arg(std::mem::take(&mut allow_view_place))
+                })?;
                 ExprKind::Call {
                     name,
                     actuals,
-                    args: self.list(')', true, Self::arg)?,
+                    args,
                 }
             }
             TokenKind::Integer { .. } | TokenKind::Float { .. } | TokenKind::StringLiteral(_) => {

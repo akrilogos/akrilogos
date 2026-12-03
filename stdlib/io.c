@@ -166,6 +166,19 @@ uint32_t ak_std_byte_len(ByteBuffer *const *slot) {
     return buffer == NULL ? 0 : buffer->length;
 }
 
+struct ByteView {
+    uint8_t *data;
+    uint32_t length;
+};
+
+struct ByteView ak_std_view_bytes_mut(ByteBuffer *const *slot) {
+    ByteBuffer *buffer = *slot;
+    if (buffer == NULL || buffer->length == 0) {
+        return (struct ByteView){NULL, 0};
+    }
+    return (struct ByteView){buffer->bytes, buffer->length};
+}
+
 uint32_t ak_std_byte_at(ByteBuffer *const *slot, uint32_t offset) {
     const ByteBuffer *buffer = *slot;
     return buffer != NULL && offset < buffer->length ? buffer->bytes[offset] : 256;

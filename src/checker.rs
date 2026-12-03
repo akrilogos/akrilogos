@@ -7,6 +7,10 @@ use crate::{
     project::Functions,
 };
 
+mod liveness;
+
+use liveness::Liveness;
+
 #[derive(Clone, Debug)]
 pub struct CheckOptions {
     pub usize_bits: UsizeWidth,
@@ -47,7 +51,7 @@ const EFFECTS: &[&str] = &[
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 enum Origin {
     Param(String),
-    Local,
+    Local { binding: String, mutable: bool },
 }
 
 #[derive(Clone)]
@@ -75,7 +79,6 @@ struct Binding {
     depth: usize,
     moved: bool,
     origins: BTreeSet<Origin>,
-    loans: BTreeMap<String, bool>,
 }
 
 #[derive(Clone, Default, PartialEq, Eq)]
@@ -83,6 +86,8 @@ struct Env {
     bindings: BTreeMap<String, Binding>,
     regions: BTreeMap<String, usize>,
     depth: usize,
+    argument_origins: BTreeSet<Origin>,
+    indexed_views: BTreeSet<String>,
 }
 
 #[derive(Default)]
@@ -152,7 +157,7 @@ pub(crate) fn check_functions(
             }
         }
     }
-    let mut foreign_symbols = BTreeSet::new();
+    let mut foreign_symbols = BTreeSet::from([BYTE_VIEW_ADAPTER]);
     for &function in &functions.definitions {
         if function.body.is_none() && !foreign_symbols.insert(&function.name) {
             diagnostics.push(Diagnostic::error(
@@ -166,6 +171,7 @@ pub(crate) fn check_functions(
             functions,
             options,
             diagnostics,
+            liveness: Liveness::default(),
         }
         .run();
     }
@@ -176,6 +182,7 @@ struct FunctionCheck<'a> {
     functions: &'a Functions<'a>,
     options: &'a CheckOptions,
     diagnostics: &'a mut Diagnostics,
+    liveness: Liveness<'a>,
 }
 
 impl FunctionCheck<'_> {
@@ -221,6 +228,12 @@ impl FunctionCheck<'_> {
     }
 
     fn check_type(&mut self, env: &Env, ty: &Type, span: Span) -> bool {
+        if let Some(lifetime) = ty.lifetime() {
+            if !self.visible_lifetime(env, lifetime) {
+                self.error(span, "B001", format!("unknown lifetime `'{lifetime}`"));
+                return false;
+            }
+        }
         let valid = match ty {
             Type::Plain(name) => {
                 name == "ThreadEntry"
@@ -230,15 +243,9 @@ impl FunctionCheck<'_> {
                         .find_enum(self.function.span.file, name)
                         .is_some()
             }
-            Type::Enum { .. } => true,
+            Type::Enum { .. } | Type::ByteView { .. } => true,
             Type::Own(name) => self.resource_type(name),
-            Type::Ref {
-                lifetime, target, ..
-            } => {
-                if !self.visible_lifetime(env, lifetime) {
-                    self.error(span, "B001", format!("unknown lifetime `'{lifetime}`"));
-                    return false;
-                }
+            Type::Ref { target, .. } => {
                 (target.args.is_empty() && self.copy_value_type(&target.name))
                     || self.resource_type(target)
             }
@@ -297,7 +304,7 @@ impl FunctionCheck<'_> {
             }
             let ty = self.resolve_type(&param.ty);
             let mut value = Value::new(ty.clone());
-            if matches!(param.ty, Type::Ref { .. }) {
+            if param.ty.lifetime().is_some() {
                 value.origins.insert(Origin::Param(param.name.clone()));
             }
             Self::bind(
@@ -328,7 +335,13 @@ impl FunctionCheck<'_> {
             Type::Ref { mutable: true, .. } => false,
             _ => function.origins.is_empty(),
         };
-        if !origins_valid {
+        if matches!(function.result, Type::ByteView { .. }) {
+            self.error(
+                function.span,
+                "B001",
+                "a function cannot return a byte view",
+            );
+        } else if !origins_valid {
             self.error(function.span, "B001", "invalid return reference origins");
         }
         if function
@@ -350,6 +363,7 @@ impl FunctionCheck<'_> {
         if self.diagnostics.items.len() != start_errors {
             return;
         }
+        self.liveness = Liveness::analyze(body);
         let flow = self.block(body, env, 0, None, true);
         if let Some(env) = flow.next {
             let end = Self::block_end(body);
@@ -397,7 +411,7 @@ impl FunctionCheck<'_> {
             let resource = standard
                 && match &param.ty {
                     Type::Own(name) | Type::Ref { target: name, .. } => self.resource_type(name),
-                    Type::Plain(_) | Type::Enum { .. } => false,
+                    Type::Plain(_) | Type::Enum { .. } | Type::ByteView { .. } => false,
                 };
             let scalar_output = standard
                 && matches!(&param.ty, Type::Ref { mutable: true, target, .. } if matches!(target.name.as_str(), "u32" | "u64") && target.args.is_empty());
@@ -461,7 +475,6 @@ impl FunctionCheck<'_> {
                 depth: env.depth,
                 moved: value.is_none(),
                 origins: value.map_or_else(BTreeSet::new, |value| value.origins),
-                loans: BTreeMap::new(),
             },
         );
     }
@@ -470,15 +483,8 @@ impl FunctionCheck<'_> {
         if &value.ty == expected {
             return true;
         }
-        let rule = match (&value.ty, expected) {
-            (
-                Type::Ref {
-                    lifetime: actual, ..
-                },
-                Type::Ref {
-                    lifetime: expected, ..
-                },
-            ) if actual != expected => "B001",
+        let rule = match (value.ty.lifetime(), expected.lifetime()) {
+            (Some(actual), Some(expected)) if actual != expected => "B001",
             _ => "T001",
         };
         self.error(
@@ -512,9 +518,6 @@ impl FunctionCheck<'_> {
         env.bindings.retain(|_, binding| binding.depth < depth);
         if let Some(region) = region {
             env.regions.remove(region);
-            for binding in env.bindings.values_mut() {
-                binding.loans.remove(region);
-            }
         }
         env.depth -= 1;
     }
@@ -538,9 +541,6 @@ impl FunctionCheck<'_> {
             }
             binding.moved |= incoming.moved;
             binding.origins.extend(incoming.origins.iter().cloned());
-            for (region, mutable) in &incoming.loans {
-                *binding.loans.entry(region.clone()).or_default() |= mutable;
-            }
         }
     }
 
@@ -626,7 +626,9 @@ impl FunctionCheck<'_> {
             }
             Stmt::Return(value, span) => {
                 if let Some(info) = self.expr(env, value, reachable) {
-                    if self.require(&info, &self.resolve_type(&self.function.result), value.span) && matches!(info.ty, Type::Ref { .. }) &&
+                    if matches!(info.ty, Type::ByteView { .. }) {
+                        self.error(value.span, "B001", "a byte view cannot be returned");
+                    } else if self.require(&info, &self.resolve_type(&self.function.result), value.span) && matches!(info.ty, Type::Ref { .. }) &&
                         (info.origins.is_empty() || info.origins.iter().any(|origin| !matches!(origin, Origin::Param(name) if self.function.origins.contains(name)))) {
                         self.error(value.span, "B001", "returned reference has an undeclared origin");
                     }
@@ -657,6 +659,19 @@ impl FunctionCheck<'_> {
                 return StatementFlow::Branch(left);
             }
             Stmt::Match { value, arms, span } => {
+                if let ExprKind::Call {
+                    name,
+                    actuals,
+                    args,
+                } = &value.kind
+                {
+                    if matches!(ByteViewOp::named(name), Some(ByteViewOp::Split)) {
+                        let source = self.split_source(env, actuals, args, value.span, reachable);
+                        return StatementFlow::Branch(
+                            self.split_arms(env, source, arms, *span, loop_depth, reachable),
+                        );
+                    }
+                }
                 let Some(info) = self.expr(env, value, reachable) else {
                     return StatementFlow::Next;
                 };
@@ -742,7 +757,8 @@ impl FunctionCheck<'_> {
         let mut seen = BTreeSet::new();
         let mut flow = Flow::default();
         for arm in arms {
-            if self.functions.find_enum(self.function.span.file, &arm.ty) != Some(id) {
+            let ty = arm.ty.as_deref().unwrap_or_default();
+            if self.functions.find_enum(self.function.span.file, ty) != Some(id) {
                 self.error(
                     arm.span,
                     "T004",
@@ -758,7 +774,7 @@ impl FunctionCheck<'_> {
                 self.error(
                     arm.span,
                     "T004",
-                    format!("unknown variant `{}::{}`", arm.ty, arm.variant),
+                    format!("unknown variant `{ty}::{}`", arm.variant),
                 );
                 continue;
             };
@@ -766,12 +782,12 @@ impl FunctionCheck<'_> {
                 self.error(
                     arm.span,
                     "T004",
-                    format!("duplicate match arm `{}::{}`", arm.ty, arm.variant),
+                    format!("duplicate match arm `{ty}::{}`", arm.variant),
                 );
             }
             let mut branch = env.clone();
-            match (&variant.payload, &arm.binding) {
-                (Some(ty), Some(binding)) if !env.bindings.contains_key(binding) => {
+            match (&variant.payload, arm.bindings.as_deref()) {
+                (Some(ty), Some([binding])) if !env.bindings.contains_key(binding) => {
                     branch.depth += 1;
                     Self::bind(
                         &mut branch,
@@ -783,22 +799,15 @@ impl FunctionCheck<'_> {
                     );
                     branch.depth -= 1;
                 }
-                (Some(_), Some(binding)) => {
+                (Some(_), Some([binding])) => {
                     self.error(arm.span, "N001", format!("duplicate binding `{binding}`"));
                 }
-                (Some(_), None) | (None, Some(_)) => {
+                (Some(_), _) | (None, Some(_)) => {
                     self.error(arm.span, "T004", "pattern must match the variant payload");
                 }
                 (None, None) => {}
             }
-            let result = self.block(&arm.body, branch, loop_depth, None, reachable);
-            for (slot, other) in [
-                (&mut flow.next, result.next),
-                (&mut flow.breaks, result.breaks),
-                (&mut flow.continues, result.continues),
-            ] {
-                self.merge(slot, other, arm.span, reachable);
-            }
+            self.merge_arm(&mut flow, arm, branch, loop_depth, reachable);
         }
         let missing: Vec<_> = decl
             .variants
@@ -816,8 +825,99 @@ impl FunctionCheck<'_> {
         flow
     }
 
+    fn merge_arm(
+        &mut self,
+        flow: &mut Flow,
+        arm: &MatchArm,
+        branch: Env,
+        loop_depth: usize,
+        reachable: bool,
+    ) {
+        let result = self.block(&arm.body, branch, loop_depth, None, reachable);
+        self.merge(&mut flow.next, result.next, arm.span, reachable);
+        self.merge(&mut flow.breaks, result.breaks, arm.span, reachable);
+        self.merge(&mut flow.continues, result.continues, arm.span, reachable);
+    }
+
+    fn split_arms(
+        &mut self,
+        env: &Env,
+        source: Option<Value>,
+        arms: &[MatchArm],
+        span: Span,
+        loop_depth: usize,
+        reachable: bool,
+    ) -> Flow {
+        let mut seen = BTreeSet::new();
+        let mut flow = Flow::default();
+        for arm in arms {
+            let mut branch = env.clone();
+            match (
+                arm.ty.as_deref(),
+                arm.variant.as_str(),
+                arm.bindings.as_deref(),
+            ) {
+                (None, "Split", Some([left, right])) if left != right => {
+                    if let Some(source) = &source {
+                        // The split consumes one permission and partitions it. Both
+                        // children keep the root loan, including when a range is empty.
+                        branch.depth += 1;
+                        for name in [left, right] {
+                            if branch.bindings.contains_key(name) {
+                                self.error(
+                                    arm.span,
+                                    "T004",
+                                    format!("duplicate split binding `{name}`"),
+                                );
+                            } else {
+                                Self::bind(
+                                    &mut branch,
+                                    name,
+                                    source.ty.clone(),
+                                    false,
+                                    false,
+                                    Some(source.clone()),
+                                );
+                            }
+                        }
+                        branch.depth -= 1;
+                    }
+                }
+                (None, "OutOfBounds", None) => {}
+                _ => {
+                    self.error(
+                        arm.span,
+                        "T004",
+                        "expected `Split(left, right)` or `OutOfBounds`",
+                    );
+                    continue;
+                }
+            }
+            if !seen.insert(arm.variant.as_str()) {
+                self.error(
+                    arm.span,
+                    "T004",
+                    format!("duplicate split arm `{}`", arm.variant),
+                );
+            }
+            if source.is_some() {
+                self.merge_arm(&mut flow, arm, branch, loop_depth, reachable);
+            }
+        }
+        for variant in ["Split", "OutOfBounds"] {
+            if !seen.contains(variant) {
+                self.error(
+                    span,
+                    "T004",
+                    format!("non-exhaustive split, missing `{variant}`"),
+                );
+            }
+        }
+        flow
+    }
+
     fn check_storage(&mut self, env: &Env, ty: &Type, depth: usize, span: Span) -> bool {
-        if let Type::Ref { lifetime, .. } = ty {
+        if let Some(lifetime) = ty.lifetime() {
             if env
                 .regions
                 .get(lifetime)
@@ -840,6 +940,7 @@ impl FunctionCheck<'_> {
 
     fn access(
         &mut self,
+        env: &Env,
         binding: &Binding,
         name: &str,
         span: Span,
@@ -852,24 +953,36 @@ impl FunctionCheck<'_> {
         if binding.moved {
             let rule = match binding.ty {
                 Type::Own(_) => "O001",
-                Type::Ref { mutable: true, .. } => "B002",
+                _ if binding.ty.is_exclusive() => "B002",
                 _ => return false,
             };
             self.error(span, rule, format!("binding `{name}` has been moved"));
             return false;
         }
-        self.loan_access(binding, name, span, exclusive, reachable)
+        self.loan_access(env, name, span, exclusive, reachable)
     }
 
     fn loan_access(
         &mut self,
-        binding: &Binding,
+        env: &Env,
         name: &str,
         span: Span,
         exclusive: bool,
         reachable: bool,
     ) -> bool {
-        if reachable && binding.loans.values().any(|mutable| *mutable || exclusive) {
+        if !reachable {
+            return true;
+        }
+        let conflicts = self
+            .liveness
+            .before(span)
+            .filter_map(|name| env.bindings.get(name))
+            .flat_map(|binding| &binding.origins)
+            .chain(&env.argument_origins)
+            .any(|origin| {
+                matches!(origin, Origin::Local { binding, mutable } if binding == name && (*mutable || exclusive))
+            });
+        if conflicts {
             self.error(
                 span,
                 "B002",
@@ -892,7 +1005,7 @@ impl FunctionCheck<'_> {
             return;
         };
         if place.deref {
-            if !self.access(&binding, &place.name, place.span, false, reachable) {
+            if !self.access(env, &binding, &place.name, place.span, false, reachable) {
                 return;
             }
             if let Type::Ref {
@@ -915,7 +1028,7 @@ impl FunctionCheck<'_> {
             );
             return;
         }
-        if !binding.mutable || matches!(binding.ty, Type::Ref { mutable: true, .. }) {
+        if !binding.mutable || binding.ty.is_exclusive() {
             self.error(
                 place.span,
                 "T001",
@@ -923,7 +1036,7 @@ impl FunctionCheck<'_> {
             );
             return;
         }
-        if !self.loan_access(&binding, &place.name, place.span, true, reachable) {
+        if !self.loan_access(env, &place.name, place.span, true, reachable) {
             return;
         }
         if reachable && matches!(binding.ty, Type::Own(_)) && !binding.moved {
@@ -1013,7 +1126,7 @@ impl FunctionCheck<'_> {
             }
             ExprKind::Copy(place) => {
                 let binding = self.binding(env, &place.name, place.span)?;
-                if !self.access(&binding, &place.name, place.span, false, reachable) {
+                if !self.access(env, &binding, &place.name, place.span, false, reachable) {
                     return None;
                 }
                 if place.deref {
@@ -1034,8 +1147,12 @@ impl FunctionCheck<'_> {
                         self.error(span, "O001", "cannot copy an owned resource");
                         None
                     }
-                    Type::Ref { mutable: true, .. } => {
-                        self.error(span, "B002", "cannot copy an exclusive reference");
+                    ty if ty.is_exclusive() => {
+                        self.error(
+                            span,
+                            "B002",
+                            format!("cannot copy exclusive value of type {ty}"),
+                        );
                         None
                     }
                     ty => Some(Value {
@@ -1047,15 +1164,23 @@ impl FunctionCheck<'_> {
             }
             ExprKind::Move(name) => {
                 let binding = self.binding(env, name, span)?;
-                if !matches!(binding.ty, Type::Own(_) | Type::Ref { mutable: true, .. }) {
+                if env.indexed_views.contains(name) {
                     self.error(
                         span,
-                        "T001",
-                        "move requires an owned resource or exclusive reference",
+                        "B002",
+                        format!("cannot move `{name}` during an indexed operation on it"),
                     );
                     return None;
                 }
-                if !self.access(&binding, name, span, true, reachable) {
+                if !matches!(binding.ty, Type::Own(_)) && !binding.ty.is_exclusive() {
+                    self.error(
+                        span,
+                        "T001",
+                        "move requires an owned resource or exclusive value",
+                    );
+                    return None;
+                }
+                if !self.access(env, &binding, name, span, true, reachable) {
                     return None;
                 }
                 env.bindings.get_mut(name).unwrap().moved = true;
@@ -1096,7 +1221,7 @@ impl FunctionCheck<'_> {
                         self.error(span, "T001", "borrowing enum values is unsupported");
                         return None;
                     }
-                    Type::Ref { .. } => {
+                    Type::Ref { .. } | Type::ByteView { .. } => {
                         self.error(span, "B001", "reborrowing is unsupported");
                         return None;
                     }
@@ -1105,21 +1230,19 @@ impl FunctionCheck<'_> {
                     self.error(span, "T001", "mutable borrow requires a `var` binding");
                     return None;
                 }
-                if !self.access(&binding, name, span, *mutable, reachable) {
+                if !self.access(env, &binding, name, span, *mutable, reachable) {
                     return None;
                 }
-                env.bindings
-                    .get_mut(name)
-                    .unwrap()
-                    .loans
-                    .insert(lifetime.clone(), *mutable);
                 let ty = Type::Ref {
                     lifetime: lifetime.clone(),
                     mutable: *mutable,
                     target,
                 };
                 Some(Value {
-                    origins: BTreeSet::from([Origin::Local]),
+                    origins: BTreeSet::from([Origin::Local {
+                        binding: name.clone(),
+                        mutable: *mutable,
+                    }]),
                     ..Value::new(ty)
                 })
             }
@@ -1128,6 +1251,7 @@ impl FunctionCheck<'_> {
                 actuals,
                 args,
             } => self.call(env, name, actuals, args, span, reachable),
+            ExprKind::ViewPlace(_) => unreachable!("view places are checked by their operation"),
             ExprKind::Variant {
                 ty,
                 variant,
@@ -1174,10 +1298,20 @@ impl FunctionCheck<'_> {
         span: Span,
         reachable: bool,
     ) -> Option<Value> {
-        let values: Vec<_> = args
-            .iter()
-            .map(|arg| self.expr(env, &arg.value, reachable))
-            .collect();
+        if let Some(operation) = ByteViewOp::named(name) {
+            return self.byte_view_call(env, operation, actuals, args, span, reachable);
+        }
+        // Earlier argument values remain in use while later arguments evaluate.
+        let enclosing_origins = env.argument_origins.clone();
+        let mut values = Vec::with_capacity(args.len());
+        for arg in args {
+            let value = self.expr(env, &arg.value, reachable);
+            if let Some(value) = &value {
+                env.argument_origins.extend(value.origins.iter().cloned());
+            }
+            values.push(value);
+        }
+        env.argument_origins = enclosing_origins;
         if let Some(conversion) = self.functions.scalar_bits(self.function.span.file, name) {
             let ([Actual::Type(ty)], [arg]) = (actuals, args) else {
                 self.error(span, "T001", "incorrect scalar conversion arguments");
@@ -1295,6 +1429,174 @@ impl FunctionCheck<'_> {
             ))
         })
     }
+
+    fn byte_view_call(
+        &mut self,
+        env: &mut Env,
+        operation: ByteViewOp,
+        actuals: &[Actual],
+        args: &[Arg],
+        span: Span,
+        reachable: bool,
+    ) -> Option<Value> {
+        match operation {
+            ByteViewOp::Create => {
+                let ([Actual::Lifetime(lifetime)], [arg]) = (actuals, args) else {
+                    self.error(
+                        span,
+                        "T001",
+                        "`view_bytes_mut` requires a lifetime and one argument",
+                    );
+                    return None;
+                };
+                if !self.visible_lifetime(env, lifetime) {
+                    self.error(span, "B001", format!("unknown lifetime `'{lifetime}`"));
+                    return None;
+                }
+                if !self
+                    .function
+                    .effects
+                    .iter()
+                    .any(|effect| effect == "foreign")
+                {
+                    self.error(
+                        span,
+                        "E001",
+                        "`view_bytes_mut` requires the `foreign` effect",
+                    );
+                }
+                let value = self.view_operand(
+                    env,
+                    arg,
+                    &Type::Ref {
+                        lifetime: lifetime.clone(),
+                        mutable: true,
+                        target: TypeName {
+                            name: "ByteBuffer".into(),
+                            args: Vec::new(),
+                        },
+                    },
+                    reachable,
+                )?;
+                Some(Value {
+                    origins: value.origins,
+                    ..Value::new(Type::ByteView {
+                        lifetime: lifetime.clone(),
+                    })
+                })
+            }
+            ByteViewOp::Split => {
+                self.error(span, "T004", "`split_bytes_mut` requires a match");
+                None
+            }
+            _ => {
+                let (operands, result): (&[_], _) = match operation {
+                    ByteViewOp::Len => (&[], plain("u32")),
+                    ByteViewOp::Load => {
+                        let (id, decl) = self.functions.byte_load();
+                        (
+                            &["u32"],
+                            Type::Enum {
+                                id,
+                                name: decl.name.clone(),
+                            },
+                        )
+                    }
+                    ByteViewOp::Store => (&["u32", "u8"], plain("bool")),
+                    _ => unreachable!(),
+                };
+                let Some((place, args)) = args.split_first() else {
+                    self.error(span, "T001", "expected a named byte view");
+                    return None;
+                };
+                let ExprKind::ViewPlace(name) = &place.value.kind else {
+                    self.error(place.value.span, "T001", "expected a named byte view");
+                    return None;
+                };
+                if !actuals.is_empty() || args.len() != operands.len() || place.comptime {
+                    self.error(span, "T001", "incorrect byte view operation arguments");
+                    return None;
+                }
+                let binding = self.binding(env, name, place.value.span)?;
+                if !matches!(binding.ty, Type::ByteView { .. }) {
+                    self.error(place.value.span, "T001", "expected a byte view");
+                    return None;
+                }
+                if !self.access(env, &binding, name, place.value.span, false, reachable) {
+                    return None;
+                }
+                let enclosing_origins = env.argument_origins.clone();
+                env.argument_origins.extend(binding.origins);
+                let newly_indexed = env.indexed_views.insert(name.clone());
+                let mut valid = true;
+                for (arg, operand) in args.iter().zip(operands) {
+                    valid &= self
+                        .view_operand(env, arg, &plain(operand), reachable)
+                        .is_some();
+                }
+                if newly_indexed {
+                    env.indexed_views.remove(name);
+                }
+                env.argument_origins = enclosing_origins;
+                valid.then(|| Value::new(result))
+            }
+        }
+    }
+
+    fn split_source(
+        &mut self,
+        env: &mut Env,
+        actuals: &[Actual],
+        args: &[Arg],
+        span: Span,
+        reachable: bool,
+    ) -> Option<Value> {
+        let ([], [source, at]) = (actuals, args) else {
+            self.error(
+                span,
+                "T001",
+                "`split_bytes_mut` requires a moved view and a position",
+            );
+            return None;
+        };
+        if !matches!(source.value.kind, ExprKind::Move(_)) || source.comptime {
+            self.error(
+                source.value.span,
+                "T001",
+                "split source must be a moved byte view",
+            );
+            return None;
+        }
+        let value = self.expr(env, &source.value, reachable)?;
+        if !matches!(value.ty, Type::ByteView { .. }) {
+            self.error(
+                source.value.span,
+                "T001",
+                "split source must be a moved byte view",
+            );
+            return None;
+        }
+        let enclosing_origins = env.argument_origins.clone();
+        env.argument_origins.extend(value.origins.iter().cloned());
+        let position = self.view_operand(env, at, &plain("u32"), reachable);
+        env.argument_origins = enclosing_origins;
+        position.map(|_| value)
+    }
+
+    fn view_operand(
+        &mut self,
+        env: &mut Env,
+        arg: &Arg,
+        ty: &Type,
+        reachable: bool,
+    ) -> Option<Value> {
+        if arg.comptime {
+            self.error(arg.value.span, "T002", "unexpected comptime marker");
+            return None;
+        }
+        let value = self.expr(env, &arg.value, reachable)?;
+        self.require(&value, ty, arg.value.span).then_some(value)
+    }
 }
 
 fn substitute(ty: &Type, types: &BTreeMap<&str, &str>, lifetimes: &BTreeMap<&str, &str>) -> Type {
@@ -1323,6 +1625,13 @@ fn substitute(ty: &Type, types: &BTreeMap<&str, &str>, lifetimes: &BTreeMap<&str
             target: apply(target),
         },
         Type::Own(target) => Type::Own(apply(target)),
+        Type::ByteView { lifetime } => Type::ByteView {
+            lifetime: lifetimes
+                .get(lifetime.as_str())
+                .copied()
+                .unwrap_or(lifetime)
+                .into(),
+        },
         Type::Enum { .. } => ty.clone(),
     }
 }

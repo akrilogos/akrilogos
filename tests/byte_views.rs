@@ -1,0 +1,183 @@
+#![cfg(all(target_os = "linux", target_arch = "x86_64"))]
+
+use std::{fs, path::PathBuf, process::Command};
+
+use akrilogos::Project;
+
+struct TestDir(PathBuf);
+
+impl TestDir {
+    fn new(name: &str) -> Self {
+        let path =
+            std::env::temp_dir().join(format!("ak-byte-views-{name}-{}", std::process::id()));
+        fs::create_dir(&path).unwrap();
+        Self(path)
+    }
+}
+
+impl Drop for TestDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+#[test]
+fn byte_view_loans_follow_evaluation_and_control_flow() {
+    let dir = TestDir::new("loans");
+    let root = dir.0.join("main.ak");
+    let cases = [
+        ("copy(left);", "B002", "copy(left)"),
+        ("let n: u32 = view_len(view);", "B002", "view"),
+        ("let ok: bool = both['r](move(left), move(left));", "B002", "move(left)"),
+        ("let n: u32 = view_len(left); left = move(right);", "T001", "left"),
+        ("let n: u32 = view_len(right); let ok: bool = store_byte(left, index['r](move(left)), 0u8);", "B002", "move(left)"),
+        ("let ok: bool = store_byte(left, 0u32, byte['r](move(left)));", "B002", "move(left)"),
+        ("let n: u32 = view_len(right); let ok: bool = store_byte(left, index_buffer['r](borrow_mut['r](buffer)), 0u8);", "B002", "borrow_mut['r](buffer)"),
+        ("let ok: bool = both_index['r](move(left), index_buffer['r](borrow_mut['r](buffer)));", "B002", "borrow_mut['r](buffer)"),
+        ("let descended: &'r mut [u8] = move(right); clear_bytes['r](borrow_mut['r](buffer)); let n: u32 = view_len(descended);", "B002", "borrow_mut['r](buffer)"),
+        ("release_byte_buffer(move(buffer)); let n: u32 = view_len(right);", "B002", "move(buffer)"),
+        ("region 's { let bytes: &'s mut [u8] = move(right); }", "B001", "move(right)"),
+        ("clear_bytes['r](borrow_mut['r](buffer)); if copy(flag) { let n: u32 = view_len(left); } else {}", "B002", "borrow_mut['r](buffer)"),
+        ("match split_bytes_mut(move(left), 4294967295u32) { Split(a, b) {} OutOfBounds { clear_bytes['r](borrow_mut['r](buffer)); let n: u32 = view_len(right); } }", "B002", "borrow_mut['r](buffer)"),
+        ("match split_bytes_mut(move(left), 0u32) { Split(a, b) {} }", "T004", "match split_bytes_mut(move(left), 0u32) { Split(a, b) {} }"),
+        ("match split_bytes_mut(move(left), 0u32) { Split(a, a) {} OutOfBounds {} }", "T004", "Split(a, a) {}"),
+        ("match split_bytes_mut(move(left), 0u32) { Split(a, b) {} OutOfBounds {} OutOfBounds {} }", "T004", "OutOfBounds {}"),
+        ("match split_bytes_mut(move(left), 0u32) {}", "T004", "match split_bytes_mut(move(left), 0u32) {}"),
+        ("loop { let n: u32 = view_len(left); clear_bytes['r](borrow_mut['r](buffer)); continue; }", "B002", "borrow_mut['r](buffer)"),
+        ("return move(left);", "B001", "move(left)"),
+        ("let ok: bool = both['r](move(left), move(right));", "", ""),
+        ("loop { let n: u32 = view_len(left); clear_bytes['r](borrow_mut['r](buffer)); break; }", "", ""),
+        ("match split_bytes_mut(move(left), 4294967295u32) { Split(a, b) {} OutOfBounds { let n: u32 = view_len(right); clear_bytes['r](borrow_mut['r](buffer)); } }", "", ""),
+    ];
+    let helpers = "
+use std::bytes::clear_bytes;
+use std::bytes::release_byte_buffer;
+fn index['r](v: &'r mut [u8]) -> u32 { return view_len(v); }
+fn byte['r](v: &'r mut [u8]) -> u8 { return 0u8; }
+fn index_buffer['r](v: &'r mut ByteBuffer) -> u32 { return 0u32; }
+fn both['r](a: &'r mut [u8], b: &'r mut [u8]) -> bool { return true; }
+fn both_index['r](a: &'r mut [u8], at: u32) -> bool { return true; }
+";
+    let check = |source: &str, rule: &str, snippet: &str| {
+        fs::write(&root, source).unwrap();
+        let diagnostics = Project::load(&root).unwrap().check();
+        if rule.is_empty() {
+            assert!(diagnostics.is_empty(), "{source}\n{:?}", diagnostics.items);
+        } else {
+            assert!(
+                diagnostics.items.iter().any(|diagnostic| {
+                    diagnostic.code == rule
+                        && &source[diagnostic.span.start..diagnostic.span.end] == snippet
+                }),
+                "{source}\n{:?}",
+                diagnostics.items
+            );
+        }
+    };
+    for (body, rule, snippet) in cases {
+        let source = format!(
+            "{helpers}
+fn exercise(input: own ByteBuffer, flag: bool) -> unit effects(foreign, release) {{
+    var buffer: own ByteBuffer = move(input);
+    region 'r {{
+        let view: &'r mut [u8] = view_bytes_mut['r](borrow_mut['r](buffer));
+        match split_bytes_mut(move(view), 0u32) {{
+            Split(left, right) {{ {body} }}
+            OutOfBounds {{}}
+        }}
+        release_byte_buffer(move(buffer));
+    }}
+    return unit;
+}}"
+        );
+        check(&source, rule, snippet);
+    }
+    let prefix = format!(
+        "{helpers}
+fn exercise(input: own ByteBuffer) -> unit effects(foreign, release) {{
+    var buffer: own ByteBuffer = move(input);
+    region 'r {{"
+    );
+    check(
+        &format!(
+            "{prefix}
+        let view: &'r mut [u8] = view_bytes_mut['r](borrow_mut['r](buffer));
+        match split_bytes_mut(move(view), index_buffer['r](borrow_mut['r](buffer))) {{
+            Split(left, right) {{}}
+            OutOfBounds {{}}
+        }}
+        release_byte_buffer(move(buffer));
+    }}
+    return unit;
+}}"
+        ),
+        "B002",
+        "borrow_mut['r](buffer)",
+    );
+    check(
+        &format!(
+            "{prefix}
+        loop {{
+            let view: &'r mut [u8] = view_bytes_mut['r](borrow_mut['r](buffer));
+            match split_bytes_mut(move(view), 0u32) {{
+                Split(left, right) {{ let ok: bool = both['r](move(left), move(right)); continue; }}
+                OutOfBounds {{ break; }}
+            }}
+        }}
+        release_byte_buffer(move(buffer));
+    }}
+    return unit;
+}}"
+        ),
+        "",
+        "",
+    );
+    check(
+        "fn f['r](v: &'r mut [u8]) -> &'r mut [u8] { return move(v); }",
+        "B001",
+        "fn f['r](v: &'r mut [u8]) -> &'r mut [u8] { return move(v); }",
+    );
+    check(
+        "extern \"c\" fn f['r](v: &'r mut [u8]) -> unit effects(foreign);",
+        "C002",
+        "v: &'r mut [u8]",
+    );
+}
+
+#[test]
+fn native_byte_views_use_initialized_ranges_across_modules() {
+    if Command::new("clang").arg("--version").output().is_err() {
+        return;
+    }
+    let dir = TestDir::new("native");
+    fs::write(dir.0.join("main.ak"), include_str!("byte_views/main.ak")).unwrap();
+    fs::write(
+        dir.0.join("kernel.ak"),
+        include_str!("byte_views/kernel.ak"),
+    )
+    .unwrap();
+    for flags in [&[][..], &["--release"][..]] {
+        let output = Command::new(env!("CARGO_BIN_EXE_ak"))
+            .current_dir(&dir.0)
+            .arg("run")
+            .args(flags)
+            .arg("main.ak")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{:?}: {}",
+            output.status,
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+    let ir = Project::load(&dir.0.join("main.ak"))
+        .unwrap()
+        .compile(akrilogos::CompileMode::Executable)
+        .unwrap();
+    assert!(ir.contains("call ccc { ptr, i32 } @ak_std_view_bytes_mut(ptr"));
+    assert!(ir.contains("icmp ule i32"));
+    assert!(ir.contains("getelementptr inbounds i8"));
+    assert!(ir.contains("load i8, ptr"));
+    assert!(ir.contains("store i8 "));
+}

@@ -7,7 +7,7 @@ use std::{
 use serde_json::Value;
 
 use crate::{
-    ast::{EnumDecl, Function, Import, Program, Type},
+    ast::{ByteViewOp, EnumDecl, Function, Import, Program, Type},
     checker::{check_functions, intrinsic, Intrinsic, ScalarBits},
     codegen::compile_functions,
     diagnostics::{Diagnostic, Diagnostics, Span},
@@ -142,6 +142,9 @@ impl Project {
     fn load_standard_modules(&mut self) {
         let mut requested = BTreeSet::new();
         for (file, source) in self.files.iter().enumerate() {
+            if source.program.needs_std_bytes {
+                requested.insert("bytes".into());
+            }
             for import in &source.program.imports {
                 if let [_, name, ..] = import.modules.as_slice() {
                     if self.is_standard_import(file, import) {
@@ -213,6 +216,9 @@ impl Project {
                 .map(|file| (&file.program, file.canonical.is_none())),
             &mut diagnostics,
         );
+        if let Some(&file) = self.standard_modules.get("bytes") {
+            functions.byte_load = functions.find_enum(file, "ByteLoad");
+        }
         let declaration_errors = diagnostics.items.len();
         // Resolve against declarations before adding any imports to the scopes.
         let mut imports = Vec::new();
@@ -232,9 +238,17 @@ impl Project {
         }
         if diagnostics.items.len() == declaration_errors {
             let mut options = CheckOptions::default();
-            if ["base64", "bytes", "collections", "fmt", "http", "io", "unicode"]
-                .iter()
-                .any(|name| self.standard_modules.contains_key(*name))
+            if [
+                "base64",
+                "bytes",
+                "collections",
+                "fmt",
+                "http",
+                "io",
+                "unicode",
+            ]
+            .iter()
+            .any(|name| self.standard_modules.contains_key(*name))
             {
                 options
                     .resource_types
@@ -388,6 +402,7 @@ pub(crate) struct Functions<'a> {
     pub enums: Vec<&'a EnumDecl>,
     enum_scopes: Vec<BTreeMap<&'a str, usize>>,
     standard_start: usize,
+    byte_load: Option<usize>,
 }
 
 impl<'a> Functions<'a> {
@@ -407,7 +422,10 @@ impl<'a> Functions<'a> {
             let mut scope = BTreeMap::new();
             for function in &program.functions {
                 let name = function.name.as_str();
-                if scope.contains_key(name) || intrinsic(name, standard).is_some() {
+                if scope.contains_key(name)
+                    || intrinsic(name, standard).is_some()
+                    || ByteViewOp::named(name).is_some()
+                {
                     diagnostics.push(Diagnostic::error(
                         function.span,
                         "N001",
@@ -440,6 +458,7 @@ impl<'a> Functions<'a> {
             enums,
             enum_scopes,
             standard_start,
+            byte_load: None,
         }
     }
 
@@ -456,7 +475,23 @@ impl<'a> Functions<'a> {
                 "modules require a project root file",
             ));
         }
-        Self::new([(program, false)], diagnostics)
+        let mut functions = Self::new([(program, false)], diagnostics);
+        if program.needs_std_bytes {
+            static BYTE_LOAD: std::sync::OnceLock<EnumDecl> = std::sync::OnceLock::new();
+            functions.byte_load = Some(functions.enums.len());
+            functions.enums.push(BYTE_LOAD.get_or_init(|| {
+                parse_source(
+                    standard_module("bytes").unwrap().source,
+                    0,
+                    &mut Diagnostics::default(),
+                )
+                .enums
+                .into_iter()
+                .find(|decl| decl.name == "ByteLoad")
+                .unwrap()
+            }));
+        }
+        functions
     }
 
     pub fn find(&self, file: usize, name: &str) -> Option<usize> {
@@ -481,7 +516,10 @@ impl<'a> Functions<'a> {
     fn import(&mut self, file: usize, name: &'a str, item: Export) -> Result<(), String> {
         match item {
             Export::Function(index) => {
-                if self.intrinsic(file, name).is_some() || self.find(file, name).is_some() {
+                if self.intrinsic(file, name).is_some()
+                    || ByteViewOp::named(name).is_some()
+                    || self.find(file, name).is_some()
+                {
                     return Err(format!("duplicate function name `{name}` in this module"));
                 }
                 self.scopes[file].insert(name, index);
@@ -498,6 +536,13 @@ impl<'a> Functions<'a> {
 
     pub fn find_enum(&self, file: usize, name: &str) -> Option<usize> {
         self.enum_scopes[file].get(name).copied()
+    }
+
+    pub fn byte_load(&self) -> (usize, &'a EnumDecl) {
+        let id = self
+            .byte_load
+            .expect("load_byte requires the standard enum");
+        (id, self.enums[id])
     }
 
     pub fn resolve_type(&self, file: usize, ty: &Type) -> Type {

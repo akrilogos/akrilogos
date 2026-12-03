@@ -82,7 +82,7 @@ pub fn answer() -> u32 {
 }
 ```
 
-The current backend supports core scalars, local variables, control flow, cross-file function calls, lexical borrows, and instantiation of generics and compile-time parameters. Linking separate compilation units, resource layouts, and a published C ABI are planned for later stages. [Source module rules](docs/syntax.md#source-modules)
+The current backend supports core scalars, local variables, control flow, cross-file function calls, borrows with explicit regions, and instantiation of generics and compile-time parameters. Linking separate compilation units, resource layouts, and a published C ABI are planned for later stages. [Source module rules](docs/syntax.md#source-modules)
 
 ### Calling C Libraries
 

@@ -57,7 +57,7 @@ The initial version reserves the following rule IDs. Each one identifies an acce
 | `O003` | Resource obligations are discharged before leaving scope | Moving a resource out of scope or explicitly consuming it | Leaving scope with a live resource |
 | `O004` | Resource states agree at control flow joins | Both branches retaining the same ownership state | Only one branch moving a resource out of a binding that remains in scope |
 | `B001` | Lifetimes and reference origins have explicit justification | Returning a reference from the shared parameter named in `from(value)` | Returning a reference from a parameter with the same lifetime that is absent from `from` |
-| `B002` | Active borrow permissions are compatible, and after moving an exclusive reference, only its current binding can be used | Overwriting the original value after the region exits | Overwriting the original value while a shared borrow is active |
+| `B002` | Active borrow permissions are compatible, and after moving an exclusive reference, only its current binding can be used | Overwriting the original value after the last use of the borrow | Overwriting the original value while a shared borrow is active |
 | `E001` | A function's external effects fit within its explicit upper bound | Declaring `effects(release)` and explicitly releasing a resource | Calling a release operation from an effect-free function |
 | `E002` | External operations access resources through validly granted permissions | Passing a file capability granted at entry to a file operation | Constructing a file capability from an integer or directly accessing mutable global state |
 

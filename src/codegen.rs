@@ -109,6 +109,9 @@ pub(crate) fn compile_functions(
         FunctionIr::new(&mut module, &instance).emit(index, &mut ir);
         index += 1;
     }
+    if module.uses_view_adapter {
+        writeln!(ir, "declare ccc {BYTE_VIEW} @{BYTE_VIEW_ADAPTER}(ptr)").unwrap();
+    }
     ir.push_str(&module.string_globals);
 
     if let Some((function, entry)) = entry {
@@ -164,6 +167,7 @@ struct Module<'a> {
     instances: Vec<Instance<'a>>,
     strings: BTreeMap<&'a str, usize>,
     string_globals: String,
+    uses_view_adapter: bool,
 }
 
 impl<'a> Module<'a> {
@@ -174,6 +178,7 @@ impl<'a> Module<'a> {
             instances: Vec::new(),
             strings: BTreeMap::new(),
             string_globals: String::new(),
+            uses_view_adapter: false,
         }
     }
 
@@ -215,6 +220,7 @@ impl<'a> Module<'a> {
 type IrType = &'static str;
 
 const TAGGED_VALUE: IrType = "{ i32, i64 }";
+const BYTE_VIEW: IrType = "{ ptr, i32 }";
 
 fn enum_type(decl: &EnumDecl) -> IrType {
     if decl
@@ -257,6 +263,7 @@ fn ir_type(types: &BTreeMap<&str, &str>, ty: &Type) -> IrType {
         Type::Plain(name) if name == "ThreadEntry" => "ptr",
         Type::Plain(name) => scalar_type(resolve_type(types, name)),
         Type::Ref { .. } | Type::Own(_) => "ptr",
+        Type::ByteView { .. } => BYTE_VIEW,
         Type::Enum { .. } => unreachable!("enum layout requires its declaration"),
     }
 }
@@ -290,6 +297,7 @@ fn type_arguments(function: &Function) -> impl Iterator<Item = &str> {
     })
 }
 
+#[derive(Clone)]
 struct Value {
     ty: IrType,
     operand: String,
@@ -582,6 +590,15 @@ impl<'a, 'm> FunctionIr<'a, 'm> {
         writeln!(self.body, "  br label %bb{label}").unwrap();
     }
 
+    fn branch(&mut self, condition: &Value, yes: usize, no: usize) {
+        writeln!(
+            self.body,
+            "  br i1 {}, label %bb{yes}, label %bb{no}",
+            condition.operand
+        )
+        .unwrap();
+    }
+
     /// Return whether control falls through to the next statement.
     fn block(&mut self, block: &'a Block) -> bool {
         self.scopes.push(BTreeMap::new());
@@ -629,12 +646,7 @@ impl<'a, 'm> FunctionIr<'a, 'm> {
                 let yes_label = self.fresh_label();
                 let no_label = self.fresh_label();
                 let join = self.fresh_label();
-                writeln!(
-                    self.body,
-                    "  br i1 {}, label %bb{yes_label}, label %bb{no_label}",
-                    condition.operand
-                )
-                .unwrap();
+                self.branch(&condition, yes_label, no_label);
                 self.label(yes_label);
                 let yes_falls_through = self.block(yes);
                 if yes_falls_through {
@@ -652,6 +664,11 @@ impl<'a, 'm> FunctionIr<'a, 'm> {
                 }
             }
             Stmt::Match { value, arms, .. } => {
+                if let ExprKind::Call { name, args, .. } = &value.kind {
+                    if matches!(ByteViewOp::named(name), Some(ByteViewOp::Split)) {
+                        return self.split_match(args, arms);
+                    }
+                }
                 let value = self.expr(value);
                 return self.match_arms(value, arms);
             }
@@ -692,7 +709,7 @@ impl<'a, 'm> FunctionIr<'a, 'm> {
     }
 
     fn match_arms(&mut self, value: Value, arms: &'a [MatchArm]) -> bool {
-        let decl = self.enum_decl(&arms[0].ty);
+        let decl = self.enum_decl(arms[0].ty.as_deref().unwrap());
         let tag = if value.ty == TAGGED_VALUE {
             self.instruction(
                 "i32",
@@ -719,7 +736,7 @@ impl<'a, 'm> FunctionIr<'a, 'm> {
         for (arm, variant, label) in branches {
             self.label(label);
             self.scopes.push(BTreeMap::new());
-            if let (Some(binding), Some(payload)) = (&arm.binding, &variant.payload) {
+            if let (Some([binding]), Some(payload)) = (arm.bindings.as_deref(), &variant.payload) {
                 let ty = scalar_type(payload);
                 let payload = self.instruction(
                     "i64",
@@ -738,6 +755,107 @@ impl<'a, 'm> FunctionIr<'a, 'm> {
             self.label(join);
         }
         falls_through
+    }
+
+    fn split_match(&mut self, args: &'a [Arg], arms: &'a [MatchArm]) -> bool {
+        let source = self.expr(&args[0].value);
+        let at = self.expr(&args[1].value);
+        let (data, length) = self.view_parts(&source);
+        let valid = self.instruction(
+            "i1",
+            format_args!("icmp ule i32 {}, {}", at.operand, length.operand),
+        );
+        let success = self.fresh_label();
+        let failure = self.fresh_label();
+        let join = self.fresh_label();
+        self.branch(&valid, success, failure);
+
+        self.label(success);
+        let right_length = self.instruction(
+            "i32",
+            format_args!("sub i32 {}, {}", length.operand, at.operand),
+        );
+        let nonempty = self.instruction(
+            "i1",
+            format_args!("icmp ne i32 {}, 0", right_length.operand),
+        );
+        let offset = self.fresh_label();
+        let ranges = self.fresh_label();
+        self.branch(&nonempty, offset, ranges);
+        self.label(offset);
+        let right_data = self.byte_address(&data, &at);
+        self.jump(ranges);
+        self.label(ranges);
+        let right_data = self.instruction(
+            "ptr",
+            format_args!("phi ptr [ null, %bb{success} ], [ {right_data}, %bb{offset} ]"),
+        );
+        let left = self.make_view(data, at);
+        let right = self.make_view(right_data, right_length);
+        let success_arm = arms.iter().find(|arm| arm.variant == "Split").unwrap();
+        let [left_name, right_name] = success_arm.bindings.as_deref().unwrap() else {
+            unreachable!()
+        };
+        self.scopes.push(BTreeMap::new());
+        self.bind_local(left_name, left, None, false);
+        self.bind_local(right_name, right, None, false);
+        let yes = self.block(&success_arm.body);
+        self.scopes.pop();
+        if yes {
+            self.jump(join);
+        }
+
+        self.label(failure);
+        let failure_arm = arms
+            .iter()
+            .find(|arm| arm.variant == "OutOfBounds")
+            .unwrap();
+        let no = self.block(&failure_arm.body);
+        if no {
+            self.jump(join);
+        }
+        if yes || no {
+            self.label(join);
+        }
+        yes || no
+    }
+
+    fn make_view(&mut self, data: Value, length: Value) -> Value {
+        let view = self.instruction(
+            BYTE_VIEW,
+            format_args!("insertvalue {BYTE_VIEW} poison, ptr {}, 0", data.operand),
+        );
+        self.instruction(
+            BYTE_VIEW,
+            format_args!(
+                "insertvalue {BYTE_VIEW} {}, i32 {}, 1",
+                view.operand, length.operand
+            ),
+        )
+    }
+
+    fn view_parts(&mut self, view: &Value) -> (Value, Value) {
+        let data = self.instruction(
+            "ptr",
+            format_args!("extractvalue {BYTE_VIEW} {}, 0", view.operand),
+        );
+        let length = self.instruction(
+            "i32",
+            format_args!("extractvalue {BYTE_VIEW} {}, 1", view.operand),
+        );
+        (data, length)
+    }
+
+    fn byte_address(&mut self, data: &Value, index: &Value) -> String {
+        let offset = self.cast(index.clone(), scalar_type("usize"), "zext");
+        self.instruction(
+            "ptr",
+            format_args!(
+                "getelementptr inbounds i8, ptr {}, {} {}",
+                data.operand, offset.ty, offset.operand
+            ),
+        )
+        .operand
     }
 
     fn enum_decl(&self, name: &str) -> &'a EnumDecl {
@@ -768,6 +886,7 @@ impl<'a, 'm> FunctionIr<'a, 'm> {
                 self.load(ty, &address)
             }
             ExprKind::Copy(Place { name, .. }) | ExprKind::Move(name) => self.read_local(name),
+            ExprKind::ViewPlace(_) => unreachable!("view places are lowered by their operation"),
             ExprKind::Borrow { name, .. } => Value {
                 ty: "ptr",
                 operand: self.binding(name).storage.address().to_owned(),
@@ -823,6 +942,9 @@ impl<'a, 'm> FunctionIr<'a, 'm> {
     }
 
     fn call(&mut self, name: &str, actuals: &'a [Actual], args: &'a [Arg]) -> Value {
+        if let Some(operation) = ByteViewOp::named(name) {
+            return self.byte_view_call(operation, args);
+        }
         if let Some(conversion) = self
             .module
             .functions
@@ -916,6 +1038,69 @@ impl<'a, 'm> FunctionIr<'a, 'm> {
             result,
             format_args!("call {result} @ak.{id}({})", runtime.join(", ")),
         )
+    }
+
+    fn byte_view_call(&mut self, operation: ByteViewOp, args: &'a [Arg]) -> Value {
+        if matches!(operation, ByteViewOp::Create) {
+            self.module.uses_view_adapter = true;
+            let buffer = self.expr(&args[0].value);
+            return self.instruction(
+                BYTE_VIEW,
+                format_args!(
+                    "call ccc {BYTE_VIEW} @{BYTE_VIEW_ADAPTER}(ptr {})",
+                    buffer.operand
+                ),
+            );
+        }
+        let ExprKind::ViewPlace(name) = &args[0].value.kind else {
+            unreachable!()
+        };
+        let view = self.read_local(name);
+        let (data, length) = self.view_parts(&view);
+        if matches!(operation, ByteViewOp::Len) {
+            return length;
+        }
+        let index = self.expr(&args[1].value);
+        let byte = args.get(2).map(|arg| self.expr(&arg.value));
+        let valid = self.instruction(
+            "i1",
+            format_args!("icmp ult i32 {}, {}", index.operand, length.operand),
+        );
+        let inside = self.fresh_label();
+        let outside = self.fresh_label();
+        let join = self.fresh_label();
+        self.branch(&valid, inside, outside);
+        self.label(inside);
+        let address = self.byte_address(&data, &index);
+        if let Some(byte) = byte {
+            self.store(&address, &byte);
+            self.jump(join);
+            self.label(outside);
+            self.jump(join);
+            self.label(join);
+            return valid;
+        }
+
+        let (_, decl) = self.module.functions.byte_load();
+        let byte_tag = variant_index(decl, "Byte");
+        let failure_tag = variant_index(decl, "OutOfBounds");
+        let byte = self.load("i8", &address);
+        let payload = self.pack_scalar(byte);
+        let loaded = self.instruction(
+            TAGGED_VALUE,
+            format_args!(
+                "insertvalue {TAGGED_VALUE} {{ i32 {byte_tag}, i64 0 }}, i64 {}, 1",
+                payload.operand
+            ),
+        );
+        self.jump(join);
+        self.label(outside);
+        self.jump(join);
+        self.label(join);
+        self.instruction(TAGGED_VALUE, format_args!(
+            "phi {TAGGED_VALUE} [ {}, %bb{inside} ], [ {{ i32 {failure_tag}, i64 0 }}, %bb{outside} ]",
+            loaded.operand
+        ))
     }
 }
 

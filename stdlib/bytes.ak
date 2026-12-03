@@ -1,4 +1,5 @@
 pub enum ByteAt { Byte(u32), OutOfBounds }
+pub enum ByteLoad { Byte(u8), OutOfBounds }
 
 extern "c" fn ak_std_system_allocator() -> own Allocator effects(foreign);
 extern "c" fn ak_std_release_allocator(allocator: own Allocator) -> unit effects(foreign);

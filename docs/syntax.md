@@ -30,7 +30,8 @@ formals     = "[" formal { "," formal } "]" ;
 formal      = lifetime | ident ":" ident ;
 params      = param { "," param } ;
 param       = [ "comptime" ] ident ":" type ;
-type        = plain_type | "own" ident | "&" lifetime [ "mut" ] plain_type ;
+type        = plain_type | "own" ident | "&" lifetime [ "mut" ] plain_type
+            | "&" lifetime "mut" "[" "u8" "]" ;
 plain_type  = ident | "unit" ;
 block       = "{" { statement } "}" ;
 statement   = ( "let" | "var" ) ident ":" type "=" expr ";"
@@ -38,12 +39,16 @@ statement   = ( "let" | "var" ) ident ":" type "=" expr ";"
             | "return" expr ";" | ( "break" | "continue" ) ";"
             | "if" expr block "else" block
             | "match" expr "{" match_arm { match_arm } "}"
+            | "match" "split_bytes_mut" "(" "move" "(" ident ")" "," expr ")" "{" split_arm split_arm "}"
             | "loop" block | "region" lifetime block ;
 match_arm   = ident "::" ident [ "(" ident ")" ] block ;
+split_arm   = "Split" "(" ident "," ident ")" block | "OutOfBounds" block ;
 expr        = "copy" "(" place ")" | "move" "(" ident ")"
             | ( "borrow" | "borrow_mut" ) "[" lifetime "]" "(" ident ")"
             | "&" ident
             | ident [ actuals ] "(" [ args ] ")"
+            | "view_len" "(" ident ")" | "load_byte" "(" ident "," expr ")"
+            | "store_byte" "(" ident "," expr "," expr ")"
             | ident "::" ident [ "(" expr ")" ]
             | typed_integer | typed_float | string_literal | "true" | "false" | "unit" ;
 place       = ident | "*" ident ;
@@ -90,9 +95,9 @@ fn forward(item: own Item) -> own Item {
 
 `Item` is a resource type supplied by the example environment. The caller and callee each have explicit obligations when receiving or transferring a resource. [Values, ownership, and release](language-core.md#values-ownership-and-release)
 
-### Lexical Borrowing and Explicit Arithmetic
+### Borrowing and Explicit Arithmetic
 
-The following case is rejected. The shared borrow lasts throughout the region, so assigning to `n` inside it triggers `B002`.
+The following case triggers `B002`. The assignment to `n` conflicts with the later read through `view` on the same path.
 
 ```ak
 fn read_count['r](value: &'r u32) -> u32 {
@@ -103,9 +108,11 @@ fn clamp_step(start: u32, limit: u32) -> u32 {
     var n: u32 = copy(start);
     loop {
         region 'read {
-            let current: u32 = read_count['read](borrow['read](n));
+            let view: &'read u32 = borrow['read](n);
+            let current: u32 = read_count['read](copy(view));
             if less_u32(copy(current), copy(limit)) {
                 n = add_wrapping_u32(copy(current), 1u32);
+                return read_count['read](copy(view));
             } else {
                 return copy(current);
             }
@@ -114,7 +121,7 @@ fn clamp_step(start: u32, limit: u32) -> u32 {
 }
 ```
 
-The corresponding accepted case updates `n` after the region exits. This section uses two named arithmetic operations. `less_u32(u32, u32) -> bool` performs an unsigned comparison, and `add_wrapping_u32(u32, u32) -> u32` computes modulo 2³².
+The following case updates `n` inside the region after the last use of `view`. This section uses two named arithmetic operations. `less_u32(u32, u32) -> bool` performs an unsigned comparison, and `add_wrapping_u32(u32, u32) -> u32` computes modulo 2³².
 
 ```ak
 fn read_count['r](value: &'r u32) -> u32 {
@@ -124,14 +131,14 @@ fn read_count['r](value: &'r u32) -> u32 {
 fn clamp_step(start: u32, limit: u32) -> u32 {
     var n: u32 = copy(start);
     loop {
-        var current: u32 = 0u32;
         region 'read {
-            current = read_count['read](borrow['read](n));
-        }
-        if less_u32(copy(current), copy(limit)) {
-            n = add_wrapping_u32(copy(current), 1u32);
-        } else {
-            return copy(current);
+            let view: &'read u32 = borrow['read](n);
+            let current: u32 = read_count['read](copy(view));
+            if less_u32(copy(current), copy(limit)) {
+                n = add_wrapping_u32(copy(current), 1u32);
+            } else {
+                return copy(current);
+            }
         }
     }
 }
@@ -162,6 +169,8 @@ The standard library's generic containers retain type arguments in owned and bor
 An enum has at least one variant, and variant names are unique within the enum. A variant can carry one `bool` or unsigned integer. Use `Type::Variant` to construct a value without a payload or `Type::Variant(expression)` to construct a value with a payload. Enum identity comes from its declaration, even when enums in different modules have identical names and variants. Constructing or matching a public enum from outside its module requires explicitly importing its type.
 
 `match` evaluates the expression once and executes one block based on the variant. Each variant must appear exactly once. An arm with a payload introduces a binding inside the block that cannot be reassigned. Every arm is subject to the usual control flow, borrowing, and resource checks. The prototype supports passing enums by value and explicitly copying them. Enum payloads are limited to scalars. Generic arguments, references, and C imports each retain their currently supported set of types.
+
+A `match split_bytes_mut(move(view), at)` has one `Split(left, right)` arm and one `OutOfBounds` arm in either order. `view_len`, `load_byte`, and `store_byte` take a binding name as their first argument. `view_bytes_mut['r]` uses ordinary call syntax. [Mutable byte views](mutable-byte-views.md)
 
 ```ak
 enum ReadStatus {

@@ -173,6 +173,8 @@ If standard output is connected to a pipe whose read end is closed, writes and f
 
 All functions require `foreign`. `append_byte` and `reserve_bytes` also require `allocate`, and `release_byte_buffer` also requires `release`. On first allocation, the buffer acquires the system allocator state it needs for later growth and release. The allocator handle can be released before the buffer.
 
+The built-in `view_bytes_mut['r]` consumes an exclusive buffer borrow and returns an `&'r mut [u8]` over the initialized bytes. Import `ByteLoad` from `std::bytes` to match the `Byte(u8)` and `OutOfBounds` results of `load_byte`. [Mutable byte views](../docs/mutable-byte-views.md)
+
 Range interfaces use `offset` and `count` to specify a byte range. An empty range is valid when its offset equals the buffer length.
 
 | Function | Result |

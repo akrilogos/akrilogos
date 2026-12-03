@@ -7,6 +7,7 @@ pub struct Program {
     pub enums: Vec<EnumDecl>,
     pub modules: Vec<ModuleDecl>,
     pub imports: Vec<Import>,
+    pub(crate) needs_std_bytes: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -74,6 +75,9 @@ pub enum Type {
         name: String,
     },
     Own(TypeName),
+    ByteView {
+        lifetime: String,
+    },
     Ref {
         lifetime: String,
         mutable: bool,
@@ -102,6 +106,7 @@ impl fmt::Display for Type {
         match self {
             Self::Plain(name) | Self::Enum { name, .. } => formatter.write_str(name),
             Self::Own(name) => write!(formatter, "own {name}"),
+            Self::ByteView { lifetime } => write!(formatter, "&'{lifetime} mut [u8]"),
             Self::Ref {
                 lifetime,
                 mutable,
@@ -111,6 +116,22 @@ impl fmt::Display for Type {
                 write!(formatter, "&'{lifetime} {qualifier}{target}")
             }
         }
+    }
+}
+
+impl Type {
+    pub(crate) fn lifetime(&self) -> Option<&str> {
+        match self {
+            Self::Ref { lifetime, .. } | Self::ByteView { lifetime } => Some(lifetime),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn is_exclusive(&self) -> bool {
+        matches!(
+            self,
+            Self::Ref { mutable: true, .. } | Self::ByteView { .. }
+        )
     }
 }
 
@@ -157,9 +178,9 @@ pub enum Stmt {
 
 #[derive(Clone, Debug)]
 pub struct MatchArm {
-    pub ty: String,
+    pub ty: Option<String>,
     pub variant: String,
-    pub binding: Option<String>,
+    pub bindings: Option<Vec<String>>,
     pub body: Block,
     pub span: Span,
 }
@@ -193,6 +214,7 @@ pub struct Expr {
 pub enum ExprKind {
     ThreadEntry(String),
     Copy(Place),
+    ViewPlace(String),
     Move(String),
     Borrow {
         mutable: bool,
@@ -220,6 +242,30 @@ pub enum ExprKind {
     StringLiteral(String),
     Bool(bool),
     Unit,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) enum ByteViewOp {
+    Create,
+    Len,
+    Load,
+    Store,
+    Split,
+}
+
+pub(crate) const BYTE_VIEW_ADAPTER: &str = "ak_std_view_bytes_mut";
+
+impl ByteViewOp {
+    pub(crate) fn named(name: &str) -> Option<Self> {
+        Some(match name {
+            "view_bytes_mut" => Self::Create,
+            "view_len" => Self::Len,
+            "load_byte" => Self::Load,
+            "store_byte" => Self::Store,
+            "split_bytes_mut" => Self::Split,
+            _ => return None,
+        })
+    }
 }
 
 pub(crate) fn finite_float_bits(number: &str, ty: &str) -> Option<u64> {

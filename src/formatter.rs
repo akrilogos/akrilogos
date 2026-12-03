@@ -63,6 +63,7 @@ pub fn format_source(source: &str) -> Result<String, Diagnostics> {
                     (_, Symbol('{'))
                     | (Arrow | Symbol(',' | ':' | '='), _)
                     | (_, Arrow | Symbol('=')) => output.push(' '),
+                    (Keyword("mut"), Symbol('[')) => output.push(' '),
                     (_, PathSeparator | Symbol('(' | '[' | ')' | ']' | ',' | ';' | ':'))
                     | (PathSeparator | Symbol('(' | '[' | '&' | '*'), _) => {}
                     _ => output.push(' '),

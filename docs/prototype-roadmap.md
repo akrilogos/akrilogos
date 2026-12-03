@@ -2,7 +2,7 @@
 
 ## Phase 1 Core Language and Verification Tools
 
-Use Rust to implement lexing, parsing, canonical formatting, and name and type checking. Implement explicit ownership, lexical borrows, return origins, effect upper bounds, capability origins, and block exit checks. Deliver structured diagnostics, rule IDs, and commands for replaying cases.
+Use Rust to implement lexing, parsing, canonical formatting, and name and type checking. Implement explicit ownership, region-bounded borrows that end at last use, return origins, effect upper bounds, capability origins, and block exit checks. Deliver structured diagnostics, rule IDs, and commands for replaying cases.
 
 This phase is complete when all core syntax cases for the initial version pass, each static rejection rule has both acceptance and rejection cases, and diagnostics are stable for fixed inputs. The verification tool must be able to produce results from a candidate snapshot and replay them. [Core syntax](syntax.md) · [Automated verification](verification.md)
 
