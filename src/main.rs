@@ -1,58 +1,156 @@
 use akrilogos::{
     check_source, check_source_with_options, format_source, CheckOptions, Project, UsizeWidth,
 };
+use clap::{Args, Parser, Subcommand};
 use serde_json::{json, Value};
 use std::{
-    env, fs,
-    path::{Component, Path},
-    process::ExitCode,
+    env,
+    ffi::OsString,
+    fs,
+    path::{Component, Path, PathBuf},
+    process,
 };
 
 mod build;
+mod manifest;
 mod native_adapter;
 
-const USAGE: &str = "usage: akrilogos check [--json] <file>\n       akrilogos build [--release] [--c-source <path>]... [--link-lib <name>]... [-o <output>] <file>\n       akrilogos build --emit-llvm [-o <output>] <file>\n       akrilogos fmt <file>\n       akrilogos snapshot <file>\n       akrilogos replay <snapshot.json>";
+#[derive(Parser)]
+#[command(
+    name = "ak",
+    version,
+    about = "Check, build, and run Akrilogos programs"
+)]
+struct Cli {
+    #[command(subcommand)]
+    command: Command,
+}
 
-fn main() -> ExitCode {
-    match run(env::args().skip(1).collect()) {
-        Ok(code) => ExitCode::from(code),
+#[derive(Subcommand)]
+enum Command {
+    /// Create a new Akrilogos package
+    New {
+        /// Directory to create
+        path: PathBuf,
+    },
+    /// Check a package or source file without building
+    #[command(visible_alias = "c")]
+    Check {
+        #[command(flatten)]
+        input: Input,
+
+        /// Print machine-readable diagnostics
+        #[arg(long)]
+        json: bool,
+    },
+    /// Build a package or source file
+    #[command(visible_alias = "b")]
+    Build {
+        #[command(flatten)]
+        options: BuildOptions,
+
+        /// Emit textual LLVM IR instead of an executable
+        #[arg(long, conflicts_with_all = ["release", "c_sources", "libraries"])]
+        emit_llvm: bool,
+    },
+    /// Build and run a package or source file
+    #[command(visible_alias = "r")]
+    Run {
+        #[command(flatten)]
+        options: BuildOptions,
+
+        /// Arguments for the program, after --
+        #[arg(last = true, value_name = "ARGS")]
+        args: Vec<OsString>,
+    },
+    /// Print canonically formatted source
+    Fmt { file: PathBuf },
+    /// Save a source file and its diagnostics as JSON
+    Snapshot { file: PathBuf },
+    /// Verify the diagnostics recorded in a snapshot
+    Replay { file: PathBuf },
+}
+
+#[derive(Args)]
+struct Input {
+    /// Build or check a standalone source file
+    #[arg(value_name = "FILE")]
+    file: Option<PathBuf>,
+
+    /// Use this manifest instead of looking for Ak.toml in parent directories
+    #[arg(long, value_name = "PATH", conflicts_with = "file")]
+    manifest_path: Option<PathBuf>,
+}
+
+impl Input {
+    fn resolve(self) -> Result<(PathBuf, Option<manifest::Package>), String> {
+        if let Some(file) = self.file {
+            return Ok((file, None));
+        }
+        let package = manifest::Package::load(self.manifest_path)?;
+        Ok((package.root().join("src/main.ak"), Some(package)))
+    }
+}
+
+#[derive(Args)]
+struct BuildOptions {
+    #[command(flatten)]
+    input: Input,
+
+    /// Build with optimizations
+    #[arg(long)]
+    release: bool,
+
+    /// Compile and link a C source file (repeatable)
+    #[arg(long = "c-source", value_name = "PATH")]
+    c_sources: Vec<PathBuf>,
+
+    /// Link a system C library (repeatable)
+    #[arg(long = "link-lib", value_name = "NAME", value_parser = parse_library)]
+    libraries: Vec<String>,
+
+    /// Write the build artifact to this path
+    #[arg(short = 'o', long, value_name = "PATH")]
+    output: Option<PathBuf>,
+}
+
+fn parse_library(name: &str) -> Result<String, String> {
+    if name.is_empty()
+        || !name
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || b"_+-".contains(&byte))
+    {
+        return Err(format!("invalid C library name `{name}`"));
+    }
+    Ok(name.into())
+}
+
+fn main() {
+    match run(Cli::parse().command) {
+        Ok(code) => process::exit(code),
         Err(error) => {
-            eprintln!("akrilogos: {error}");
-            ExitCode::from(2)
+            eprintln!("ak: {error}");
+            process::exit(2)
         }
     }
 }
 
-fn run(args: Vec<String>) -> Result<u8, String> {
-    match args.as_slice() {
-        [command, args @ ..] if command == "build" => build::run(args),
-        [command, flag, file] if command == "check" && flag == "--json" => {
-            report_path(file)?;
-            let project = load_project(file)?;
-            let diagnostics = project.check();
-            print_json(&project.report(&diagnostics, |path| report_path(path))?)?;
-            Ok(u8::from(!diagnostics.is_empty()))
+fn run(command: Command) -> Result<i32, String> {
+    match command {
+        Command::New { path } => {
+            manifest::create(&path)?;
+            Ok(0)
         }
-        [command, file] if command == "check" => {
-            let project = load_project(file)?;
-            let diagnostics = project.check();
-            if diagnostics.is_empty() {
-                println!("checked {file}");
-                return Ok(0);
-            }
-            for diagnostic in diagnostics.items {
-                if project.has_modules() {
-                    println!(
-                        "{}:{diagnostic}",
-                        project.path_for(diagnostic.span).display()
-                    );
-                } else {
-                    println!("{diagnostic}");
-                }
-            }
-            Ok(1)
+        Command::Check { input, json } => {
+            let (file, package) = input.resolve()?;
+            check(&file, package.as_ref(), json)
         }
-        [command, file] if command == "fmt" => match format_source(&read(file)?) {
+        Command::Build { options, emit_llvm } => {
+            let artifact = build::build(options, emit_llvm)?;
+            Ok(i32::from(artifact.is_none()))
+        }
+        Command::Run { options, args } => build::run(options, args),
+        Command::Fmt { file } => match format_source(&read(&file)?) {
             Ok(formatted) => {
                 print!("{formatted}");
                 Ok(0)
@@ -64,26 +162,61 @@ fn run(args: Vec<String>) -> Result<u8, String> {
                 Ok(1)
             }
         },
-        [command, file] if command == "snapshot" => {
-            let path = report_path(file)?;
-            let source = read(file)?;
+        Command::Snapshot { file } => {
+            let path = report_path(&file)?;
+            let source = read(&file)?;
             let report = check_source(&source).report(&path, &source);
             print_json(
                 &json!({"snapshot_version": 1, "path": path, "source": source, "usize_bits": usize::BITS, "expected": report}),
             )?;
             Ok(0)
         }
-        [command, file] if command == "replay" => replay(&read(file)?),
-        _ => Err(USAGE.into()),
+        Command::Replay { file } => replay(&read(&file)?),
     }
 }
 
-fn read(file: &str) -> Result<String, String> {
-    fs::read_to_string(file).map_err(|error| format!("{file}: {error}"))
+fn check(file: &Path, package: Option<&manifest::Package>, json: bool) -> Result<i32, String> {
+    if json {
+        let root = match package {
+            Some(package) => package.root().to_owned(),
+            None => env::current_dir().map_err(|error| error.to_string())?,
+        };
+        report_path_from(file, &root)?;
+        let project = load_project(file)?;
+        let diagnostics = project.check();
+        print_json(&project.report(&diagnostics, |path| report_path_from(path, &root))?)?;
+        return Ok(i32::from(!diagnostics.is_empty()));
+    }
+
+    let project = load_project(file)?;
+    let diagnostics = project.check();
+    if diagnostics.is_empty() {
+        if let Some(package) = package {
+            eprintln!("    Checked {}", package.name);
+        } else {
+            println!("checked {}", file.display());
+        }
+        return Ok(0);
+    }
+    for diagnostic in diagnostics.items {
+        if package.is_some() || project.has_modules() {
+            println!(
+                "{}:{diagnostic}",
+                project.path_for(diagnostic.span).display()
+            );
+        } else {
+            println!("{diagnostic}");
+        }
+    }
+    Ok(1)
 }
 
-fn load_project(file: &str) -> Result<Project, String> {
-    Project::load(Path::new(file)).map_err(|error| format!("{file}: {error}"))
+fn read(file: &Path) -> Result<String, String> {
+    fs::read_to_string(file).map_err(|error| format!("{}: {error}", file.display()))
+}
+
+fn load_project(file: &Path) -> Result<Project, String> {
+    Project::load(file).map_err(|error| format!("{}: {error}", file.display()))
 }
 
 fn print_json(value: &Value) -> Result<(), String> {
@@ -96,9 +229,12 @@ fn print_json(value: &Value) -> Result<(), String> {
 
 fn report_path(file: impl AsRef<Path>) -> Result<String, String> {
     let cwd = env::current_dir().map_err(|error| error.to_string())?;
-    let path = file.as_ref();
+    report_path_from(file.as_ref(), &cwd)
+}
+
+fn report_path_from(path: &Path, root: &Path) -> Result<String, String> {
     let relative = if path.is_absolute() {
-        path.strip_prefix(cwd)
+        path.strip_prefix(root)
             .map_err(|_| "path is outside the current workspace")?
     } else {
         path
@@ -118,7 +254,7 @@ fn report_path(file: impl AsRef<Path>) -> Result<String, String> {
     Ok(parts.join("/"))
 }
 
-fn replay(snapshot: &str) -> Result<u8, String> {
+fn replay(snapshot: &str) -> Result<i32, String> {
     let snapshot: Value = serde_json::from_str(snapshot).map_err(|error| error.to_string())?;
     if snapshot["snapshot_version"].as_u64() != Some(1) {
         return Err("unsupported snapshot version".into());
@@ -150,7 +286,7 @@ fn replay(snapshot: &str) -> Result<u8, String> {
         println!("replayed {path}");
         Ok(0)
     } else {
-        eprintln!("akrilogos: replay differs from the expected report");
+        eprintln!("ak: replay differs from the expected report");
         print_json(&actual)?;
         Ok(1)
     }

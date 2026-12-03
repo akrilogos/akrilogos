@@ -1,5 +1,7 @@
 use std::{
-    env, fs,
+    env,
+    ffi::OsString,
+    fs,
     io::ErrorKind,
     path::{Path, PathBuf},
     process::{self, Command},
@@ -11,52 +13,49 @@ use akrilogos::CompileMode;
 use crate::{
     load_project,
     native_adapter::{fingerprint, optimization_flag, Fingerprint},
-    USAGE,
+    BuildOptions,
 };
 
 type NativeAdapter = (&'static str, bool, bool, Fingerprint, &'static [u8]);
 
 const NATIVE_ADAPTERS: &[NativeAdapter] = include!(concat!(env!("OUT_DIR"), "/native_adapters.rs"));
 
-pub(super) fn run(args: &[String]) -> Result<u8, String> {
-    let mut mode = CompileMode::Executable;
-    let mut release = false;
-    let mut c_sources = Vec::new();
-    let mut libraries = Vec::new();
-    let mut output = None;
-    let mut source = None;
-    let mut flags = true;
-    let mut args = args.iter().map(String::as_str);
-    while let Some(arg) = args.next() {
-        match arg {
-            "--" if flags => flags = false,
-            "--emit-llvm" if flags => mode = CompileMode::Module,
-            "--release" if flags => release = true,
-            "--c-source" if flags => c_sources.push(PathBuf::from(args.next().ok_or(USAGE)?)),
-            "--link-lib" if flags => {
-                let library = args.next().ok_or(USAGE)?;
-                if library.is_empty()
-                    || !library
-                        .bytes()
-                        .all(|byte| byte.is_ascii_alphanumeric() || b"_+-".contains(&byte))
-                {
-                    return Err(format!("invalid C library name `{library}`"));
-                }
-                libraries.push(library);
-            }
-            "-o" if flags && output.is_none() => {
-                output = Some(PathBuf::from(args.next().ok_or(USAGE)?));
-            }
-            _ if flags && arg.starts_with('-') => return Err(USAGE.into()),
-            _ if source.is_none() => source = Some(arg),
-            _ => return Err(USAGE.into()),
+pub(super) fn run(options: BuildOptions, args: Vec<OsString>) -> Result<i32, String> {
+    let Some(output) = build(options, false)? else {
+        return Ok(1);
+    };
+    let executable =
+        std::path::absolute(&output).map_err(|error| format!("{}: {error}", output.display()))?;
+    eprintln!("     Running {}", output.display());
+    let status = Command::new(&executable)
+        .args(args)
+        .status()
+        .map_err(|error| format!("could not run {}: {error}", output.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::process::ExitStatusExt;
+        if let Some(signal) = status.signal() {
+            return Ok(128 + signal);
         }
     }
-    if mode == CompileMode::Module && (release || !c_sources.is_empty() || !libraries.is_empty()) {
-        return Err(USAGE.into());
-    }
-    let source = source.ok_or(USAGE)?;
-    let project = load_project(source)?;
+    Ok(status.code().unwrap_or(1))
+}
+
+pub(super) fn build(options: BuildOptions, emit_llvm: bool) -> Result<Option<PathBuf>, String> {
+    let BuildOptions {
+        input,
+        release,
+        c_sources,
+        libraries,
+        output,
+    } = options;
+    let mode = if emit_llvm {
+        CompileMode::Module
+    } else {
+        CompileMode::Executable
+    };
+    let (source, package) = input.resolve()?;
+    let project = load_project(&source)?;
     let ir = match project.compile(mode) {
         Ok(ir) => ir,
         Err(diagnostics) => {
@@ -66,12 +65,21 @@ pub(super) fn run(args: &[String]) -> Result<u8, String> {
                     project.path_for(diagnostic.span).display()
                 );
             }
-            return Ok(1);
+            return Ok(None);
         }
     };
 
-    let source_path = Path::new(source);
-    let output = output.unwrap_or_else(|| default_output(source_path, mode));
+    let output = match (output, &package) {
+        (Some(path), _) => path,
+        (None, Some(package)) => {
+            let profile = if release { "release" } else { "debug" };
+            let directory = package.root().join("target").join(profile);
+            fs::create_dir_all(&directory)
+                .map_err(|error| format!("{}: {error}", directory.display()))?;
+            directory.join(format!("{}{}", package.name, output_suffix(mode)))
+        }
+        (None, None) => default_output(&source, mode),
+    };
     let c_sources = c_sources
         .iter()
         .map(|path| resolve(path))
@@ -81,6 +89,16 @@ pub(super) fn run(args: &[String]) -> Result<u8, String> {
         .is_ok_and(|path| project.contains_source(&path) || c_sources.contains(&path))
     {
         return Err("output path refers to the source file".into());
+    }
+    if let Some(package) = &package {
+        if output.canonicalize().is_ok_and(|path| {
+            package
+                .manifest
+                .canonicalize()
+                .is_ok_and(|manifest| path == manifest)
+        }) {
+            return Err("output path refers to the package manifest".into());
+        }
     }
     match fs::metadata(&output) {
         Ok(metadata) if !metadata.is_file() => {
@@ -135,7 +153,7 @@ pub(super) fn run(args: &[String]) -> Result<u8, String> {
                     .args(adapters.iter().map(|(name, _)| scratch.0.join(name)));
             }
             clang.args(libraries.iter().map(|library| format!("-l{library}")));
-            if project.needs_libm() && !libraries.contains(&"m") {
+            if project.needs_libm() && !libraries.iter().any(|library| library == "m") {
                 clang.arg("-lm");
             }
             let status = clang
@@ -152,7 +170,10 @@ pub(super) fn run(args: &[String]) -> Result<u8, String> {
 
     // Publish only after the entire build has succeeded.
     fs::rename(artifact, &output).map_err(|error| format!("{}: {error}", output.display()))?;
-    Ok(0)
+    if let Some(package) = package {
+        eprintln!("       Built {} ({})", package.name, output.display());
+    }
+    Ok(Some(output))
 }
 
 fn precompiled_adapters(
@@ -201,11 +222,15 @@ fn precompiled_adapters(
         .collect()
 }
 
+fn output_suffix(mode: CompileMode) -> &'static str {
+    match mode {
+        CompileMode::Module => ".ll",
+        CompileMode::Executable => env::consts::EXE_SUFFIX,
+    }
+}
+
 fn default_output(source: &Path, mode: CompileMode) -> PathBuf {
-    let extension = match mode {
-        CompileMode::Module => "ll",
-        CompileMode::Executable => env::consts::EXE_EXTENSION,
-    };
+    let extension = output_suffix(mode).trim_start_matches('.');
     let output = source.with_extension(extension);
     if output == source {
         let mut file_name = source.file_name().unwrap().to_os_string();
@@ -250,6 +275,17 @@ impl Drop for BuildDir {
 mod tests {
     use super::*;
     use akrilogos::compile_source;
+    use clap::Parser;
+
+    fn run(args: &[String]) -> Result<i32, String> {
+        let cli = crate::Cli::try_parse_from(
+            ["ak", "build"]
+                .into_iter()
+                .chain(args.iter().map(String::as_str)),
+        )
+        .map_err(|error| error.to_string())?;
+        crate::run(cli.command)
+    }
 
     const PROGRAM: &str = r#"
 fn main() -> u32 {
@@ -702,7 +738,14 @@ fn main(output: own Stdout, error: own Stderr) -> u32 effects(block, foreign, io
         fs::write(dir.0.join("math/double.ak"), "use crate::helper; pub fn answer() -> u32 { return add_wrapping_u32(local(), helper()); } fn local() -> u32 { return 21u32; }").unwrap();
         let file = root.to_str().unwrap().to_owned();
 
-        assert_eq!(crate::run(vec!["check".into(), file.clone()]), Ok(0));
+        assert_eq!(
+            crate::run(
+                crate::Cli::try_parse_from(["ak", "check", &file])
+                    .unwrap()
+                    .command
+            ),
+            Ok(0)
+        );
         assert_eq!(run(&["--emit-llvm".into(), file.clone()]), Ok(0));
         let ir = fs::read_to_string(root.with_extension("ll")).unwrap();
         assert_eq!(ir.matches("define i32 @main()").count(), 1);
@@ -727,7 +770,7 @@ fn main(output: own Stdout, error: own Stderr) -> u32 effects(block, foreign, io
         }
 
         fs::write(&root, "mod math; pub fn helper() -> u32 { return 21u32; }").unwrap();
-        let project = load_project(root.to_str().unwrap()).unwrap();
+        let project = load_project(&root).unwrap();
         assert_eq!(
             project.compile(CompileMode::Executable).unwrap_err().items[0].code,
             "C001"
@@ -757,7 +800,7 @@ fn main(output: own Stdout, error: own Stderr) -> u32 effects(block, foreign, io
             ("mod absent;", "mod absent;", "cannot load module"),
         ] {
             fs::write(&root, source).unwrap();
-            let project = load_project(root.to_str().unwrap()).unwrap();
+            let project = load_project(&root).unwrap();
             let diagnostics = project.check();
             let [diagnostic] = diagnostics.items.as_slice() else {
                 panic!("{diagnostics:?}")
@@ -786,7 +829,7 @@ fn main(output: own Stdout, error: own Stderr) -> u32 effects(block, foreign, io
         fs::write(&caller, caller_source).unwrap();
 
         let report = || {
-            let project = load_project(root.to_str().unwrap()).unwrap();
+            let project = load_project(&root).unwrap();
             let diagnostics = project.check();
             project
                 .report(&diagnostics, |path| {

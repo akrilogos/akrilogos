@@ -5,7 +5,7 @@ use std::{
     process::{Command, Stdio},
 };
 
-const COMPILER: &str = env!("CARGO_BIN_EXE_akrilogos");
+const COMPILER: &str = env!("CARGO_BIN_EXE_ak");
 
 fn compiler(directory: &Path) -> Command {
     let mut command = Command::new(COMPILER);

@@ -100,7 +100,7 @@ fn main(input: own Stdin, output: own Stdout) -> u32 effects(allocate, block, fo
     )
     .unwrap();
 
-    let built = Command::new(env!("CARGO_BIN_EXE_akrilogos"))
+    let built = Command::new(env!("CARGO_BIN_EXE_ak"))
         .current_dir(&directory)
         .args(["build", "main.ak", "-o", "program"])
         .output()
@@ -155,7 +155,7 @@ fn main(input: own Stdin, output: own Stdout) -> u32 effects(allocate, block, fo
     }
     run("program", b'!', b"x", 1, b"");
 
-    let emitted = Command::new(env!("CARGO_BIN_EXE_akrilogos"))
+    let emitted = Command::new(env!("CARGO_BIN_EXE_ak"))
         .current_dir(&directory)
         .args(["build", "--emit-llvm", "main.ak", "-o", "program.ll"])
         .output()

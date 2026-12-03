@@ -204,7 +204,7 @@ fn main() -> u32 effects(allocate, block, foreign, io, nondeterministic, release
     )
     .unwrap();
     for flags in [&[][..], &["--release"][..]] {
-        let built = Command::new(env!("CARGO_BIN_EXE_akrilogos"))
+        let built = Command::new(env!("CARGO_BIN_EXE_ak"))
             .current_dir(&directory)
             .arg("build")
             .args(flags)

@@ -27,7 +27,7 @@ jobs:
 
       - name: Run Hello World
         run: |
-          target/release/akrilogos build --release examples/hello.ak -o target/release/hello
+          target/release/ak build --release examples/hello.ak -o target/release/hello
           test "$(target/release/hello)" = 'Hello, World!'
 
       - name: Package tagged compiler
@@ -42,7 +42,7 @@ jobs:
           fi
 
           package="akrilogos-$GITHUB_REF_NAME-x86_64-unknown-linux-gnu"
-          install -Dm755 target/release/akrilogos "dist/$package/akrilogos"
+          install -Dm755 target/release/ak "dist/$package/ak"
           install -m644 LICENSE README.md "dist/$package/"
           cd dist
           tar -czf "$package.tar.gz" "$package"

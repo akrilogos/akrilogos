@@ -289,7 +289,7 @@ fn run_math_program(name: &str, source: &str) {
     fs::write(directory.join("main.ak"), source).unwrap();
 
     for flags in [&[][..], &["--release"][..]] {
-        let built = Command::new(env!("CARGO_BIN_EXE_akrilogos"))
+        let built = Command::new(env!("CARGO_BIN_EXE_ak"))
             .current_dir(&directory)
             .args(["build", "main.ak", "-o", "program"])
             .args(flags)

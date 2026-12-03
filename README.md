@@ -14,40 +14,55 @@ Akrilogos is a systems programming language designed from the ground up for AI-a
 
 The language specification serves as the design baseline. [Design documents](docs/README.md) · [Core syntax](docs/syntax.md) · [Automated verification](docs/verification.md)
 
-## Prototype Commands
+## Command Line
 
-The compiler prototype in this repository provides the following commands.
+The compiler executable is named `ak`. To install it from this repository, run `cargo install --path . --locked` and make sure Cargo's binary directory is on PATH.
 
 ```bash
-cargo test
-cargo run -- check path/to/file.ak
-cargo run -- check --json path/to/file.ak
-cargo run -- build path/to/file.ak -o ./program
-cargo run -- build --release path/to/file.ak -o ./program
-cargo run -- build --emit-llvm path/to/file.ak -o ./program.ll
-cargo run -- fmt path/to/file.ak
-cargo run -- snapshot path/to/file.ak > case.json
-cargo run -- replay case.json
+ak new hello
+cd hello
+ak check
+ak run
+ak build --release
 ```
 
-`fmt` writes canonically formatted source to standard output and preserves comments. Paths in JSON diagnostics are relative to the working directory where the command runs. `snapshot` saves a single source file, the target `usize` width, and the expected diagnostic report. `replay` can check the saved source directly.
+`ak new` creates an `Ak.toml` manifest, a `src/main.ak` entry point, and a `.gitignore` for `target/`. By default, `ak check`, `ak build`, and `ak run` use the nearest `Ak.toml` in the current directory or its parents. Pass `--manifest-path <path>` to select a manifest explicitly. Package artifacts go under `target/debug/` or `target/release/` and use the name from `[package].name` in the manifest.
+
+`ak run -- <args>` passes arguments to the program and runs it in the current working directory. Use `ak help <command>` for command options. The aliases `c`, `b`, and `r` stand for `check`, `build`, and `run`.
+
+The CLI also accepts standalone source files.
+
+```bash
+ak check path/to/file.ak
+ak check --json path/to/file.ak
+ak build path/to/file.ak -o ./program
+ak build --release path/to/file.ak -o ./program
+ak build --emit-llvm path/to/file.ak -o ./program.ll
+ak run path/to/file.ak
+ak fmt path/to/file.ak
+ak snapshot path/to/file.ak > case.json
+ak replay case.json
+```
+
+`fmt` writes canonically formatted source to standard output and preserves comments. Paths in JSON diagnostics are relative to the package root for manifest-based checks and to the working directory for standalone files. `snapshot` saves a single source file, the target `usize` width, and the expected diagnostic report. `replay` can check the saved source directly.
 
 The command line uses the host's `usize` width. When embedding the frontend, use `check_source_with_options` to specify the target width and resource types supplied by the example environment, such as `Item` in the core syntax examples. Capability grants and foreign primitive interfaces with consumption contracts are still pending.
 
 ## Building and Running
 
-`check` and `build` take a root file and load its explicitly declared source modules. `build` first runs static checks, then compiles the source modules together into an executable for the host platform. Native builds require Clang 15 or later on PATH and system linking tools. `--release` enables LLVM's `-O2` optimization level. `--emit-llvm` emits the whole program as a single textual LLVM IR file. Use this mode to inspect a program without an entry point or pass the IR to Clang for linking when a compatible entry point exists. This mode runs without Clang installed. When `-o` is omitted, the output goes in the root file's directory, using its base name and the extension for the selected output type.
+`check` and `build` load the root file and its explicitly declared source modules. `build` first runs static checks, then compiles the source modules together into an executable for the host platform. Native builds require Clang 15 or later on PATH and system linking tools. `--release` enables LLVM's `-O2` optimization level. `--emit-llvm` emits the whole program as a single textual LLVM IR file. Use this mode to inspect a program without an entry point or pass the IR to Clang for linking when a compatible entry point exists. This mode runs without Clang installed. For standalone files, the default output goes beside the root file and uses its base name and the extension for the selected output type. Pass `-o` to choose an output path.
 
 The `main` entry point in the root file returns `unit` or `u32`. A `unit` result maps to exit status 0. The host system interprets a `u32` result as the process exit status. Programs that import `std::io` may also declare `own Stdin`, `own Stdout`, and `own Stderr` parameters on the entry point, with at most one of each. [Standard stream interfaces](stdlib/README.md#stdio)
 
 Build and run the [Hello World example](examples/hello.ak) from the repository root.
 
 ```bash
-cargo run -- build examples/hello.ak -o target/hello
+mkdir -p target
+ak build examples/hello.ak -o target/hello
 target/hello
 ```
 
-The following example uses a second source module. Save both files in the same directory, then run `cargo run -- build main.ak -o ./program`. Running `./program` produces exit status 42.
+The following example uses a second source module. Save both files in the same directory, then run `ak build main.ak -o ./program`. Running `./program` produces exit status 42.
 
 `main.ak`
 
@@ -76,7 +91,7 @@ The Linux x86-64 prototype supports C function declarations using `extern "c" fn
 After installing the zlib development headers and library, build and run the CRC-32 example from the repository root. The program checks the results for empty input and for the byte `a` and exits with status 0 on success.
 
 ```bash
-cargo run -- build --c-source examples/zlib/crc32.c --link-lib z -o /tmp/akrilogos-crc32 examples/zlib/main.ak
+ak build --c-source examples/zlib/crc32.c --link-lib z -o /tmp/akrilogos-crc32 examples/zlib/main.ak
 /tmp/akrilogos-crc32
 ```
 
@@ -111,7 +126,7 @@ Bootstrapping starts with a lexer written in Akrilogos. The Rust compiler implem
 
 ```bash
 cargo build
-cargo run -- build bootstrap/lexer.ak -o target/bootstrap-lexer
+ak build bootstrap/lexer.ak -o target/bootstrap-lexer
 target/bootstrap-lexer < bootstrap/lexer.ak
 cargo test bootstrap_lexer_matches_the_rust_lexer
 ```

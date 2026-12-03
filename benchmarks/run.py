@@ -41,7 +41,7 @@ entry:
 
 def emit_kernel_ir(directory):
     build = subprocess.run(
-        ["cargo", "build", "--release", "--locked", "--bin", "akrilogos", "--message-format=json"],
+        ["cargo", "build", "--release", "--locked", "--bin", "ak", "--message-format=json"],
         cwd=ROOT, stdout=subprocess.PIPE, text=True,
     )
     compiler = None
@@ -49,7 +49,7 @@ def emit_kernel_ir(directory):
         message = json.loads(line)
         if message["reason"] == "compiler-message":
             print(message["message"]["rendered"] or "", end="")
-        if message["reason"] == "compiler-artifact" and message["target"]["name"] == "akrilogos":
+        if message["reason"] == "compiler-artifact" and message["target"]["name"] == "ak":
             compiler = message["executable"] or compiler
     build.check_returncode()
     if compiler is None:

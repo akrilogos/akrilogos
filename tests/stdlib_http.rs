@@ -25,7 +25,7 @@ fn parses_and_exchanges_http_messages() {
         ),
     )
     .unwrap();
-    let built = Command::new(env!("CARGO_BIN_EXE_akrilogos"))
+    let built = Command::new(env!("CARGO_BIN_EXE_ak"))
         .current_dir(&directory)
         .args(["build", "main.ak", "-o", "program"])
         .output()
