@@ -1,45 +1,45 @@
-# 核心语言模型
+# Core Language Model
 
-## 类型和值
+## Types and Values
 
-函数、类型、值绑定与生命周期按各自的命名空间解析。局部绑定声明从初始化结束后生效，生命周期名在其声明范围内有效。同一命名空间内可见的声明禁止重名。
+Functions, types, value bindings, and lifetimes resolve in their respective namespaces. A local binding comes into scope after its initializer finishes. A lifetime name is valid within its declared scope. Visible declarations in the same namespace must have distinct names.
 
-表达式的类型必须与声明、赋值目标、形参或返回类型一致。字面量自带类型。局部声明都写出类型。函数参数和 `let` 绑定固定，`var` 绑定可重赋值。函数实参从左到右求值。赋值先求值右侧，再写入左侧。每条可退出函数的路径都必须显式返回符合签名的值。静态类型或流程不匹配时拒绝程序。 [核心语法](syntax.md) · [规则编号](verification.md#诊断契约)
+An expression's type must match the type of its declaration, assignment target, parameter, or return value, as applicable. Literals carry their own types. All local declarations specify a type. Function parameters and `let` bindings cannot be reassigned, while `var` bindings can. Arguments are evaluated from left to right. Assignment evaluates the right-hand side before writing to the left-hand side. Every path that can exit a function must explicitly return a value matching its signature. Static type or control flow mismatches cause rejection. [Core syntax](syntax.md) · [Rule IDs](verification.md#diagnostic-contract)
 
-首版普通类型包括 `unit`、`bool` 和语法列出的无符号整数。编译环境可提供固定版本的原语和具名类型。资源类型及其消费契约由库接口声明。普通标量和满足 `Copy` 约束的类型通过 `copy(place)` 读取。共享引用也支持显式复制，复制后权限和生命周期保持一致。算术、转换和比较通过具名操作实现，每个操作定义输入、输出和失败语义。
+Plain types in the initial version include `unit`, `bool`, and the unsigned integers listed in the syntax. The compilation environment can supply fixed versions of primitives and named types. Library interfaces declare resource types and their consumption contracts. Plain scalars and types satisfying `Copy` are read with `copy(place)`. Shared references also support explicit copying, with permissions and lifetime preserved. Named operations implement arithmetic, conversions, and comparisons. Each operation defines its inputs, outputs, and failure semantics.
 
-## 局部状态与效果
+## Local State and Effects
 
-函数能访问的状态来自参数、当前调用创建的局部状态和可见的不可变常量。通过共享借用只能读可达的普通内存，通过独占借用可以修改其目标，通过拥有值可以控制该值的资源。状态的访问受这些权限约束。安全函数不能直接访问可变全局状态、线程局部状态、进程环境或隐藏的共享缓存。需要在调用间保存状态时，由调用者持有并显式传入。直接访问全局可变状态或环境输入触发 `E002`。
+A function can access state from its parameters, local state created by the current call, and visible immutable constants. A shared borrow permits reads of reachable ordinary memory only. An exclusive borrow permits modification of its target, and an owned value gives control over its resource. These permissions govern state access. Safe functions cannot directly access mutable global state, thread-local state, the process environment, or hidden shared caches. To preserve state across calls, the caller holds it and passes it explicitly. Direct access to mutable global state or environment inputs triggers `E002`.
 
-`effects(…)` 声明函数可能产生的外部效果上界。函数体中的原语效果和每个被调用函数的已声明效果都必须包含在当前函数的声明中。检查调用时读取直接被调用方的签名。递归调用沿用已声明的上界，泛型实例采用其声明的固定上界。对普通局部内存和借用目标的访问由类型权限表达，效果表另记录下列边界行为。
+`effects(…)` declares an upper bound on the external effects a function may produce. Effects of primitives in the body and all declared effects of each callee must be included in the current function's declaration. Checking a call reads the direct callee's signature. Recursive calls use the declared upper bound, and generic instances use the fixed upper bound of their declaration. Type permissions express access to ordinary local memory and borrowed targets. The effect list records the following boundary operations.
 
-| 效果 | 涵盖的操作 |
+| Effect | Operations covered |
 | --- | --- |
-| `allocate` | 从显式提供的分配器取得动态存储 |
-| `block` | 等待外部操作、同步事件或任务 |
-| `foreign` | 进入编译器无法检查其函数体的外部代码 |
-| `io` | 与文件、网络、设备等外部资源交互 |
-| `nondeterministic` | 读取时钟、外部随机源或其他不能从参数及显式传入状态重放的输入 |
-| `release` | 释放资源或归还动态存储 |
-| `spawn`、`sync` | 创建原生线程或子进程，以及等待这些资源完成 |
+| `allocate` | Obtain dynamic storage from an explicitly supplied allocator |
+| `block` | Wait for external operations, synchronization events, or tasks |
+| `foreign` | Enter external code whose function body the compiler cannot check |
+| `io` | Interact with external resources such as files, networks, and devices |
+| `nondeterministic` | Read a clock, an external random source, or other inputs that cannot be replayed from parameters and explicitly passed state |
+| `release` | Release a resource or return dynamic storage |
+| `spawn`, `sync` | Create native threads or child processes and wait for them to complete |
 
-同一操作可以具有多个效果。例如，通过外部接口等待读取文件可以同时声明 `block`、`foreign`、`io` 和 `nondeterministic`。扩展的并发操作适用同一套上界检查。
+An operation can have multiple effects. For example, waiting to read a file through a foreign interface can declare `block`, `foreign`, `io`, and `nondeterministic` together. Concurrent operations in extensions are subject to the same upper-bound checks.
 
-效果声明约束调用可能发生的行为。执行外部操作还必须持有所需的具名能力或资源，类型不可由整数、地址或普通值构造。能力由运行入口显式授予，或由调用者传入，或沿受约束的原语派生。原语接口写明所需能力的参数和访问权限。效果缺失、声明项未知或不合规范触发 `E001`，缺少符合契约的能力或能力来源违规触发 `E002`。 [诊断契约](verification.md#诊断契约) · [发布 ABI](modules-and-abi.md#发布-abi)
+Effect declarations constrain what a call may do. Performing an external operation also requires holding the necessary named capability or resource. Integers, addresses, and ordinary values cannot construct these types. Capabilities are granted explicitly at the runtime entry point, passed by the caller, or derived through constrained primitives. A primitive's interface specifies the parameters that carry its required capabilities and the associated access permissions. Missing effects, unknown entries, or noncanonical declarations trigger `E001`. Failure to provide a capability that satisfies the contract, or use of a capability with an invalid origin, triggers `E002`. [Diagnostic contract](verification.md#diagnostic-contract) · [Published ABI](modules-and-abi.md#published-abi)
 
-## 值、所有权与释放
+## Values, Ownership, and Release
 
-`own T` 表示拥有一个类型为 `T` 的资源，携带唯一的释放责任。`move(binding)` 取出完整的拥有值，清空原绑定。初始化、赋值、按值传参和返回都只能用产生拥有值的表达式，例如 `move(binding)` 或返回 `own T` 的工厂调用。资源载荷的类型与它的释放契约由库接口声明。
+`own T` denotes ownership of a resource of type `T` and carries sole responsibility for releasing it. `move(binding)` takes the entire owned value and clears the original binding. Initialization, assignment, passing by value, and returning can only use expressions that produce owned values, such as `move(binding)` or a factory call that returns `own T`. A library interface declares the type of a resource's payload and its release contract.
 
-- 读取已经移出的值或尝试复制拥有值触发 `O001`。
-- 重赋值拥有资源的 `var` 之前，必须先显式移走或释放旧资源。写入仍持有资源的绑定触发 `O002`。赋值资格以写入时的绑定状态判断。
-- 释放由接收 `own T` 且声明消费契约的函数完成，例如调用 `dispose_buffer(move(buffer))` 归还缓冲区。普通函数接收资源后同样承担资源义务。最终释放由具备该资源契约的库原语执行。需要分配的库操作通过参数接收分配器。若返回的资源依赖分配器的存储期，接口必须表达该依赖。首版只允许返回能独立持有释放所需状态的拥有资源。
-- 在 `return`、`break`、`continue` 和正常落出区块的每条边上，检查实际离开作用域的拥有值。循环回到下一轮时也先退出上一轮循环体。仍持有资源触发 `O003`。分支汇合和循环回边必须对仍在作用域内的拥有绑定达成相同的持有状态，否则触发 `O004`。检查依据控制流图中从入口可达的边。条件的真、假分支均参与检查。循环使用有限的数据流状态。
+- Reading a moved-out value or trying to copy an owned value triggers `O001`.
+- Before reassigning a `var` that owns a resource, explicitly move out or release the old resource. Writing to a binding that still holds a resource triggers `O002`. Whether the assignment is permitted depends on the binding's state at the time of the write.
+- Release is performed by a function that takes `own T` and declares a consumption contract. For example, call `dispose_buffer(move(buffer))` to return a buffer. An ordinary function that receives a resource assumes responsibility for it as well. A library primitive with the resource's contract performs the final release. Library operations that allocate take an allocator as a parameter. If a returned resource depends on the allocator's storage lifetime, the interface must express that dependency. The initial version allows returning only owned resources that can independently hold the state needed for release.
+- For every `return`, `break`, `continue`, and normal block exit, check the owned values that actually go out of scope on that edge. A loop also exits the previous iteration's body before starting the next one. Still holding a resource triggers `O003`. At branch joins and loop back edges, owned bindings that remain in scope must agree on whether they hold a resource. A mismatch triggers `O004`. Checks use the edges reachable from the control flow graph's entry. Both the true and false branches of a condition are checked. Loops use a finite dataflow state.
 
-首版资源失败路径遵守显式控制流，隐藏的异常展开也属于禁止的控制转移。作用域结束只归还局部存储和借用权限。资源只在显式的消费操作中释放。若扩展的释放接口允许失败且资源仍然有效，失败分支必须返回该拥有值，调用者继续承担释放责任。错误分支与正常分支遵循同一套资源规则。简单失败路径可用 `bool` 和显式分支表达。枚举变体可携带一个标量，并通过穷尽分支处理。
+Resource failure paths in the initial version follow explicit control flow, and hidden exception unwinding is a forbidden control transfer. Scope exit only relinquishes local storage and borrow permissions. Explicit consumption operations release resources. If an extended release interface can fail while leaving the resource valid, the failure branch must return the owned value, and the caller remains responsible for releasing it. Error and success branches follow the same resource rules. Simple failure paths can use `bool` and explicit branching. Enum variants can carry one scalar and be handled by exhaustive branching.
 
-以下用例使用库接口 `dispose_buffer(buffer: own Buffer) -> unit effects(release)`。缓冲区通过拥有值携带归还存储所需的分配器状态。删去归还操作会在赋值处触发 `O002`。保留归还操作但省略函数效果声明会在调用处触发 `E001`。
+This example uses the library interface `dispose_buffer(buffer: own Buffer) -> unit effects(release)`. The owned buffer carries the allocator state needed to return its storage. Removing the release operation triggers `O002` at the assignment. Keeping the operation while omitting the function's effect declaration triggers `E001` at the call.
 
 ```ak
 fn replace_buffer(old: own Buffer, replacement: own Buffer) -> own Buffer effects(release) {
@@ -50,16 +50,16 @@ fn replace_buffer(old: own Buffer, replacement: own Buffer) -> own Buffer effect
 }
 ```
 
-## 借用与生命周期
+## Borrowing and Lifetimes
 
-`&'r T` 是只读借用，`&'r mut T` 是独占可变借用。`region 'r { … }` 引入一个显式的词法生命周期。创建借用时写出 `borrow['r](binding)` 或 `borrow_mut['r](binding)`。`binding` 必须已初始化，其存储覆盖整个 region，且在进入 region 前已声明。允许对普通值或拥有资源的载荷取借用，生命周期和目标类型写在引用类型中。可变借用要求源绑定由 `var` 声明。参照参数或其他引用创建二次借用属于扩展。
+`&'r T` is a read-only borrow, and `&'r mut T` is an exclusive mutable borrow. `region 'r { … }` introduces an explicit lexical lifetime. Use `borrow['r](binding)` or `borrow_mut['r](binding)` to create a borrow. The `binding` must be initialized when borrowed, must be declared before entering the region, and must have storage that spans the entire region. Plain values and the payloads of owned resources can be borrowed. The reference type specifies the lifetime and target type. Mutable borrowing requires the source binding to be declared with `var`. Reborrowing from reference parameters or other references is an extension.
 
-- 同一对象可同时有多个共享借用，或至多一个独占借用。共享借用存续时允许运用共享权限读取，禁止经其他路径覆盖、移动或释放对象。独占借用存续时只有独占引用能访问目标。冲突触发 `B002`。
-- `copy(*ref)` 和 `*ref = expr` 分别显式读写借用目标。读出和写入均要求目标是普通可复制类型，写入另要求独占权限。`*ref` 不转移资源载荷。独占引用可用 `move(ref)` 转移到同一生命周期内，原绑定随即清空。再次使用被清空的独占引用触发 `B002`。首版独占引用的绑定只初始化一次。移走借用句柄之后，借用权限持续到 region 退出。
-- 本地 region 内产生的引用只能保存到在该 region 中声明的绑定，或传入接受相同生命周期实参的函数。形参生命周期的引用可以保存到本次调用的局部绑定。引用来源和生命周期必须可验证。生命周期缺失、引用超出作用域或出现未经支持的逃逸时触发 `B001`。
-- 借用从执行创建操作开始，持续到离开 region 的控制流边。汇合处保留任一传入边上仍可能存在的借用。循环内每次重新进入的 region 都有独立的借用状态。生命周期缩短和借用进入并发边界属于扩展。
+- An object can have multiple simultaneous shared borrows or at most one exclusive borrow. While a shared borrow is active, shared permissions allow reads. Overwriting, moving, or releasing the object through another path is forbidden. While an exclusive borrow is active, only the exclusive reference can access the target. Conflicts trigger `B002`.
+- `copy(*ref)` explicitly reads the borrowed target, and `*ref = expr` explicitly writes it. Both operations require a plain, copyable target type. Writing also requires exclusive permission. `*ref` cannot transfer a resource payload. An exclusive reference can be transferred within the same lifetime with `move(ref)`, which clears the original binding. Using the cleared exclusive reference again triggers `B002`. In the initial version, an exclusive reference binding is initialized only once. Moving out the borrow handle leaves the borrow permissions in effect until the region exits.
+- A reference created in a local region can only be stored in a binding declared in that region or passed to a function that accepts the same lifetime argument. References with a parameter lifetime can be stored in bindings local to the current call. Reference origins and lifetimes must be verifiable. Missing lifetimes, references that outlive their scope, and unsupported escapes trigger `B001`.
+- A borrow starts when the creation operation runs and lasts until a control flow edge exits the region. A join preserves borrows that may remain active on any incoming edge. Each reentry into a region inside a loop has independent borrow state. Lifetime shortening and borrowing across concurrency boundaries are extensions.
 
-函数签名中的每个引用都写明已声明的生命周期参数。调用以一个可见的本地区域或调用者自身的生命周期参数填充每个生命周期形参。同名生命周期实参必须在各参数和结果处精确匹配。两个存储位置需要共享调用生命周期时，应在同一个覆盖它们的显式 region 内创建两个借用。
+Every reference in a function signature specifies a declared lifetime parameter. A call supplies a visible local region or one of the caller's own lifetime parameters for each lifetime parameter. A given lifetime argument must match exactly at all corresponding parameter and result positions. When two storage locations need to share a call lifetime, create both borrows in the same explicit region that spans both locations.
 
 ```ak
 fn retain['r](value: &'r u32) -> &'r u32 from(value) {
@@ -74,12 +74,12 @@ fn read_retained(value: u32) -> u32 {
 }
 ```
 
-首版支持返回来自同生命周期共享形参的共享引用。`from` 列出允许的来源。每条返回路径上的来源都须包含在这份列表内。调用结果的来源按被调用方的 `from` 映射到实际参数来源，局部复制保留来源，分支汇合取可能来源的并集。来源或列表不符合声明触发 `B001`。即使两个参数使用同一个生命周期，声明只允许 `from(left)` 的函数也不能返回来自 `right` 的引用。返回独占引用、在聚合类型中保存引用及跨线程和异步任务借用属于扩展。
+The initial version supports returning shared references from shared parameters with the same lifetime. `from` lists the allowed origins. The list must cover the origins on every return path. The callee's `from` maps a call result's origins to the origins of the actual arguments. Local copies preserve origins, and branch joins take the union of possible origins. An invalid origin or origin list triggers `B001`. Even when both parameters use the same lifetime, a function that declares only `from(left)` cannot return a reference from `right`. Returning exclusive references, storing references in aggregate types, and borrowing across threads or asynchronous tasks are extensions.
 
-`&worker` 生成可按值传递和显式复制的 `ThreadEntry`。它引用一个有函数体、无泛型和编译期参数、无声明效果的 Akrilogos 函数。该函数接收并返回一个 `u32`。线程调用只传递这个标量值。 [线程接口](../stdlib/README.md#stdthread)
+`&worker` produces a `ThreadEntry` that can be passed by value and explicitly copied. It refers to an Akrilogos function with a body, no generic or compile-time parameters, and no declared effects. The function takes and returns one `u32`. The thread call passes only that scalar value. [Thread interface](../stdlib/README.md#stdthread)
 
-## 泛型与编译期参数
+## Generics and Compile-Time Parameters
 
-调用显式写出类型与生命周期实参。首版支持 `T: Copy`，类型实参须是满足约束的普通类型。泛型体在声明的约束下检查一次，实例化时检查实参是否满足约束。泛型函数按运行时类型和编译期值单态化，生命周期在静态检查后擦除。跨模块实例依赖可实例化定义及它使用的接口和布局信息。 [模块与 ABI](modules-and-abi.md) · [构建与缓存](build-and-cache.md)
+Calls explicitly specify type and lifetime arguments. The initial version supports `T: Copy`, and type arguments must be plain types that satisfy the constraint. The generic body is checked once under its declared constraints. Instantiation checks whether the arguments satisfy those constraints. Generic functions are monomorphized by runtime type and compile-time value, and lifetimes are erased after static checking. Cross-module instances depend on the instantiable definition and the interface and layout information it uses. [Modules and ABI](modules-and-abi.md) · [Builds and caching](build-and-cache.md)
 
-函数参数和对应实参都用 `comptime` 标记。首版允许标量字面量，以及显式 `copy` 当前函数同类型的编译期参数。参数类型限 `bool` 和无符号整数。编译期实参在实例化前求值，之后可在函数体内以普通标量读取。标记或实参不符合要求时触发 `T002`。通用编译期求值和显式字典传递留待扩展，并分别定义终止条件、实例依赖及调用约定。
+Both a function parameter and its corresponding argument are marked with `comptime`. The initial version permits scalar literals and an explicit `copy` of a compile-time parameter of the same type in the current function. Parameter types are limited to `bool` and unsigned integers. Compile-time arguments are evaluated before instantiation and can then be read as ordinary scalars inside the body. An invalid marker or argument triggers `T002`. General compile-time evaluation and explicit dictionary passing are left to extensions, with termination conditions, instance dependencies, and calling conventions defined separately.

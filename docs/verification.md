@@ -1,26 +1,26 @@
-# 自动化验证
+# Automated Verification
 
-自动化验证以一次候选修改为单位。生成工具、编辑器和 CI 使用相同的输入描述、诊断和验证结果。结果中的源码摘要必须与候选修改一致，才能作为该修改的接受依据。
+Automated verification runs for each candidate change. Generation tools, editors, and CI use the same input description, diagnostics, and verification results. A result can serve as evidence for accepting a change only if its source digest matches the candidate.
 
-## 验证流程
+## Verification Workflow
 
-1. 固定候选源码快照、依赖锁定、工具链版本、构建与测试目标。明确本次修改要保持的行为和预期的新行为。
-2. 校验规范格式和核心静态规则。通过名称解析后，根据依赖图确定语义检查、构建和测试的范围。依赖信息缺失时运行可能受影响的完整检查集。
-3. 运行受影响的规范用例、行为测试和构建。公开接口、布局或发布 ABI 变化时，执行对应的兼容和边界检查。修改代码生成或默认优化配置时，运行对应的优化等价性和性能回归用例。对测试及构建结果分别记录通过、失败和受阻。
-4. 失败结果携带可定位的诊断、失败用例和可重放的输入。修订形成新快照，并重新执行适用检查。接受条件由固定的验证配置和行为断言给出。修改验收断言本身时，验证记录必须包含断言差异和对应的预期行为，供审查。
-5. 所有必需检查通过后发布验证记录。记录包含源码与依赖摘要、验证配置及其摘要、工具链版本、目标、执行的检查及各自状态、测试输入或随机种子和产物摘要。必需步骤受阻时给出可重放的受阻结果。
+1. Pin the candidate source snapshot, locked dependencies, toolchain version, and build and test targets. Specify the behaviors the change must preserve and the new behaviors expected.
+2. Check canonical formatting and core static rules. After name resolution, use the dependency graph to determine the scope of semantic checks, builds, and tests. When dependency information is missing, run the full set of potentially affected checks.
+3. Run the affected conformance cases, behavior tests, and builds. Run the relevant compatibility and boundary checks when public interfaces, layouts, or the published ABI change. For changes to code generation or default optimization settings, run corresponding optimization equivalence and performance regression cases. Record passing, failing, and blocked statuses separately for tests and builds.
+4. Failed results include diagnostics with identifiable locations, failing cases, and replayable inputs. Each revision creates a new snapshot and reruns the applicable checks. A fixed verification configuration and behavior assertions define acceptance. If the acceptance assertions themselves change, the verification record must include the assertion diff and corresponding expected behavior for review.
+5. Publish the verification record after all required checks pass. Include source and dependency digests, the verification configuration and its digest, the toolchain version, targets, checks run and their individual statuses, test inputs or random seeds, and artifact digests. When a required step is blocked, report it with enough information to replay the blocked result.
 
-规范格式检查采用同一语法版本的词法器和格式化器。格式化器只规范空白、换行与缩进，保留记号与注释相对顺序。验收检查格式化的幂等性和格式化前后的语法树等价性。
+Canonical formatting checks use a lexer and formatter for the same syntax version. The formatter normalizes only whitespace, line breaks, and indentation and preserves the relative order of tokens and comments. Acceptance checks verify that formatting is idempotent and that syntax trees before and after formatting are equivalent.
 
-## 诊断契约
+## Diagnostic Contract
 
-工具输出带版本的结构化诊断。每条诊断包含持久规则编号、严重级别、面向人的消息和主范围。范围使用工作区相对路径和当前 UTF-8 文件的半开字节区间 `[start, end)`，关联范围可标明声明、首次移动或借用起点。报告封装记录诊断契约版本和源码快照摘要，工具据此定位当前文件。诊断按路径、起始偏移、结束偏移和规则编号排序。消息措辞允许更新。
+Tools emit versioned structured diagnostics. Each diagnostic includes a persistent rule ID, severity, a human-readable message, and a primary span. Spans use workspace-relative paths and half-open byte ranges `[start, end)` in the current UTF-8 file. Related spans can indicate a declaration, the first move, or where a borrow started. The report envelope records the diagnostic contract version and source snapshot digest so tools can locate the current file. Diagnostics are sorted by path, start offset, end offset, and rule ID. Message wording may change.
 
-`check --json` 的单文件摘要为该文件内容的 SHA-256。加载多个文件时，摘要绑定根文件路径以及所有已加载文件的相对路径和内容。
+For a single file, `check --json` reports the SHA-256 digest of the file contents. When multiple files are loaded, the digest binds the root file path and the relative paths and contents of all loaded files.
 
-修复编辑是可选字段。每条编辑绑定文件摘要、替换范围和内容。工具在相同快照的副本上应用并重检后，才能将修复标记为已验证。修复验证至少消除目标诊断且不引入新静态错误。行为验收仍依赖该改动适用的测试。 [验证流程](#验证流程)
+Fix edits are an optional field. Each edit is tied to the file digest, the replacement span, and the replacement text. Tools may mark a fix as verified only after applying it to a copy of the same snapshot and rechecking it. At a minimum, verification must eliminate the target diagnostic without introducing new static errors. Behavioral acceptance still depends on the tests applicable to the change. [Verification workflow](#verification-workflow)
 
-以下 JSON 展示借用期间赋值的诊断。示例范围对应本次快照中的字节位置。
+The following JSON shows a diagnostic for an assignment during a borrow. The example spans are byte positions in the current snapshot.
 
 ```json
 {
@@ -30,48 +30,48 @@
     {
       "rule_id": "B002",
       "severity": "error",
-      "message": "共享借用存续期间不能覆盖 n",
+      "message": "Cannot overwrite n while a shared borrow is active",
       "primary": {"path": "src/main.ak", "start": 120, "end": 121},
       "related": [
-        {"path": "src/main.ak", "start": 80, "end": 96, "message": "共享借用从这里开始"}
+        {"path": "src/main.ak", "start": 80, "end": 96, "message": "The shared borrow starts here"}
       ]
     }
   ]
 }
 ```
 
-首版保留以下规则编号。每个编号对应规范用例的接受与拒绝边界。
+The initial version reserves the following rule IDs. Each one identifies an acceptance and rejection boundary for conformance cases.
 
-| 编号 | 判定规则 | 接受用例 | 拒绝用例 |
+| ID | Rule | Acceptance case | Rejection case |
 | --- | --- | --- | --- |
-| `S001` | 源码满足核心词法及 EBNF | 显式 `copy(x)` | 把裸绑定名 `x` 当成值 |
-| `N001` | 名称唯一可解析且可见 | 引用已声明的局部绑定 | 引用当前作用域不可见的绑定 |
-| `T001` | 类型、字面量范围、泛型实参和写入权限符合声明 | 用 `1u32` 初始化 `u32` | 用 `1u8` 初始化 `u32` |
-| `T002` | 编译期标记和值符合形参定义 | 向 `comptime n: usize` 传入 `comptime 16usize` | 用运行时绑定满足 `comptime` 形参 |
-| `T003` | 控制流满足返回与跳转规则 | `unit` 函数的可退出路径均显式返回 | 函数落出或在循环外使用 `break` |
-| `T004` | `match` 的变体匹配被检查的枚举，每个变体恰好出现一次，载荷绑定符合变体定义 | 处理 `Byte(value)` 和 `Eof` | 遗漏 `Eof`，重复分支或漏写载荷绑定 |
-| `C001` | 原生可执行文件具有合法入口 | `fn main() -> unit` 或 `fn main() -> u32` | 缺少 `main` 或其签名不符合入口契约 |
-| `C002` | 导入使用受支持的 C 签名、符号和目标 | 在 Linux x86-64 build 中导入返回 `u32` 的 C 函数 | C 声明使用可变引用形参或重复声明 C 符号 |
-| `O001` | 拥有值只转移一次，绑定须可读 | 从参数移动后返回拥有值 | 二次移动同一绑定或复制拥有值 |
-| `O002` | 拥有绑定写入时无旧资源 | 移出旧值后显式填充 `var` | 覆盖仍持有资源的 `var` |
-| `O003` | 离开作用域前交清资源责任 | 从作用域移出或显式消费资源 | 带着活跃资源离开作用域 |
-| `O004` | 汇合的资源状态一致 | 两个分支均保持同样的拥有状态 | 仅一个分支移出仍在作用域内的资源 |
-| `B001` | 生命周期和引用来源有显式依据 | 从 `from(value)` 声明的共享参数取得返回引用 | 从同生命周期但未列入 `from` 的参数返回引用 |
-| `B002` | 存续的借用权限互相兼容，独占引用仅使用一次转移后的活动绑定 | region 退出后再覆盖原值 | 共享借用存续期间覆盖原值 |
-| `E001` | 函数的外部效果包含在显式上界内 | 声明 `effects(release)` 并显式释放资源 | 在空效果的函数中调用释放操作 |
-| `E002` | 外部操作经合法授予的权限访问资源 | 将入口授予的文件能力传给文件操作 | 从整数构造文件能力，或直接访问可变全局状态 |
+| `S001` | Source code conforms to the core lexical rules and EBNF | Explicit `copy(x)` | Using a bare binding name `x` as a value |
+| `N001` | Names resolve unambiguously and are visible | Referring to a declared local binding | Referring to a binding outside its visible scope |
+| `T001` | Types, literal ranges, generic arguments, and write permissions match their declarations | Initializing a `u32` with `1u32` | Initializing a `u32` with `1u8` |
+| `T002` | The compile-time marker and value match the parameter definition | Passing `comptime 16usize` to `comptime n: usize` | Passing a runtime binding to a `comptime` parameter |
+| `T003` | Control flow follows return and jump rules | Explicit returns on all paths that can exit a `unit` function | Falling through the end of a function or using `break` outside a loop |
+| `T004` | Each `match` variant belongs to the enum being matched and appears exactly once, with a payload binding that matches its definition | Handling both `Byte(value)` and `Eof` | Omitting `Eof`, duplicating an arm, or omitting a payload binding |
+| `C001` | A native executable has a valid entry point | `fn main() -> unit` or `fn main() -> u32` | Missing `main` or using a signature that violates the entry point contract |
+| `C002` | Imports use supported C signatures, symbols, and targets | Importing a C function returning `u32` in a Linux x86-64 build | Using a mutable reference parameter in a C declaration or declaring the same C symbol twice |
+| `O001` | An owned value can be moved out only once, and its binding must be readable | Moving an owned value out of a parameter and returning it | Moving from the same binding twice or copying an owned value |
+| `O002` | An owned binding holds no old resource when written | Explicitly filling a `var` after moving out its old value | Overwriting a `var` that still holds a resource |
+| `O003` | Resource obligations are discharged before leaving scope | Moving a resource out of scope or explicitly consuming it | Leaving scope with a live resource |
+| `O004` | Resource states agree at control flow joins | Both branches retaining the same ownership state | Only one branch moving a resource out of a binding that remains in scope |
+| `B001` | Lifetimes and reference origins have explicit justification | Returning a reference from the shared parameter named in `from(value)` | Returning a reference from a parameter with the same lifetime that is absent from `from` |
+| `B002` | Active borrow permissions are compatible, and after moving an exclusive reference, only its current binding can be used | Overwriting the original value after the region exits | Overwriting the original value while a shared borrow is active |
+| `E001` | A function's external effects fit within its explicit upper bound | Declaring `effects(release)` and explicitly releasing a resource | Calling a release operation from an effect-free function |
+| `E002` | External operations access resources through validly granted permissions | Passing a file capability granted at entry to a file operation | Constructing a file capability from an integer or directly accessing mutable global state |
 
-语法或名称错误导致后续检查缺少必要信息时，抑制由同一根因产生的派生诊断。可在同一范围上独立成立的错误各用自己的规则编号。
+When a syntax or name error leaves later checks without required information, suppress derivative diagnostics from the same root cause. Errors that independently apply to the same span each use their own rule ID.
 
-## 规范用例与可重放验收
+## Conformance Cases and Replayable Acceptance
 
-规范用例记录规则编号、源码、目标配置与预期结果。拒绝用例指定首要诊断及其范围，接受用例要求静态通过。涉及运行时行为的用例另给可观察的输入与断言。语法用例另行验证解析树和规范格式。增量用例执行一次最小改动，检查实际重新计算的任务集合及增量、全量结果的一致性。ABI 用例保留发布基线与同目标上按该基线构建的调用方。
+Conformance cases record rule IDs, source code, target configuration, and expected results. Rejection cases specify the primary diagnostic and its span. Acceptance cases require static checks to pass. Cases involving runtime behavior also supply observable inputs and assertions. Syntax cases additionally verify parse trees and canonical formatting. Incremental cases make a minimal change and verify which tasks are actually recomputed and whether incremental and full results agree. ABI cases retain the release baseline and callers built against it for the same target.
 
-## 局部性与优化验证
+## Locality and Optimization Verification
 
-- **接口替换。** 固定调用方源码和直接依赖接口，替换符合契约的依赖实现。调用方的静态接受条件和诊断应一致。将依赖内部源码从调用方检查输入中移除后重复该检查。
-- **接口变化。** 分别扩大外部效果上界、改变返回引用来源和改变能力权限。断言公开指纹发生变化，依赖边触发正确的重检，并提供因契约变化而被拒绝的调用方用例。
-- **状态隔离。** 用两份独立实例重放交错调用，检查只修改被授权的目标。用拒绝用例覆盖隐藏全局状态、未持有能力、借用越权和漏报下游效果。
-- **优化等价性。** 对同一程序和固定输入比较普通和发布构建，比较返回值、可观察状态、失败路径、资源交接和显式效果事件。对时钟、I/O 等外部输入使用可重放的测试提供方。静态约束擦除用例另检查无隐式运行时检查的核心路径，确认生成的 IR 无仅用于所有权、生命周期或效果追踪的运行时操作。 [运行性能验收](prototype-roadmap.md#运行性能验收)
+- **Interface substitution.** Keep the caller's source and direct dependency interfaces fixed while replacing a dependency with a contract-compliant implementation. The caller's static acceptance criteria and diagnostics should agree. Repeat the check after removing the dependency's internal source from the caller's check inputs.
+- **Interface changes.** Independently expand the upper bound on external effects, change the origin of a returned reference, and change capability permissions. Assert that public fingerprints change and dependency edges trigger the correct rechecks. Include caller cases rejected because of the contract changes.
+- **State isolation.** Replay interleaved calls with two independent instances and check that only authorized targets change. Use rejection cases for hidden global state, missing capabilities, unauthorized access through borrows, and undeclared downstream effects.
+- **Optimization equivalence.** Compare regular and release builds of the same program with fixed inputs. Compare return values, observable state, failure paths, resource handoffs, and explicit effect events. Use replayable test providers for external inputs such as clocks and I/O. Cases for erasing static constraints also examine core paths without implicit runtime checks and verify that the generated IR contains no runtime operations solely for tracking ownership, lifetimes, or effects. [Runtime performance acceptance](prototype-roadmap.md#runtime-performance-acceptance)
 
-语言规则变更应同时更新规范、诊断和用例。每次版本发布重放规范用例，保持依赖锁定，并对规范 IR、目标文件和最终二进制执行可重复性检查。 [构建与缓存](build-and-cache.md#可重复构建)
+Language rule changes should update the specification, diagnostics, and cases together. For each release, replay conformance cases, keep dependencies locked, and check reproducibility for canonical IR, object files, and final binaries. [Builds and caching](build-and-cache.md#reproducible-builds)

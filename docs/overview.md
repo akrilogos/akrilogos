@@ -1,30 +1,30 @@
-# 设计总览
+# Design Overview
 
-## 原生面向 AI
+## Designed for AI
 
-编译器、格式化器和验证工具共享版本化的源码语法和诊断契约。生成工具从函数签名、类型定义、直接依赖接口和当前位置的源码获取上下文。诊断给出规则编号、精确的源码范围、关联位置和经过验证的可用修复。相同输入应产生可比较的检查结果。人工维护者使用同一套规则和工具。 [自动化验证](verification.md)
+The compiler, formatter, and verification tools share versioned source syntax and a versioned diagnostic contract. AI code generation tools obtain context from function signatures, type definitions, direct dependency interfaces, and the source at the current location. Diagnostics provide rule IDs, exact source spans, related locations, and available fixes that have been verified. Identical inputs should produce comparable check results. Human maintainers use the same rules and tools. [Automated verification](verification.md)
 
-## 强局部隔离
+## Strong Local Isolation
 
-给定函数体、直接依赖的版本化接口和显式构建输入，调用者、编译器和生成工具应能分别判断以下边界。 [核心语言模型](language-core.md) · [模块与 ABI](modules-and-abi.md)
+Given a function body, the versioned interfaces of its direct dependencies, and explicit build inputs, callers, compilers, and generation tools should be able to determine the following boundaries independently. [Core language model](language-core.md) · [Modules and ABI](modules-and-abi.md)
 
-| 边界 | 可局部判断的信息 |
+| Boundary | Locally available information |
 | --- | --- |
-| 函数 | 参数能读取、修改或消费的状态，结果类型，返回借用的来源，以及包含下游调用在内的外部效果上界 |
-| 模块 | 可引用的显式导入和导出，公开契约，跨模块生成机器码需要的表示 |
-| 外部运行环境 | 平台能力的授予入口及其范围，外部 ABI 和每个包装函数承诺的行为 |
+| Function | State the parameters allow the function to read, modify, or consume, its result type, the origins of returned borrows, and the upper bound on external effects, including downstream calls |
+| Module | Explicit imports and exports that can be referenced, public contracts, and representations required to generate machine code across modules |
+| External runtime environment | Where platform capabilities are granted and their scope, the external ABI, and the behavior each wrapper function promises |
 
-安全代码无可变全局状态、线程局部单例或默认运行时能力。进程输入、分配、文件访问等能力通过参数传入，组件实例通过各自的所有者持有私有状态。首版隔离保证覆盖语言可观察的状态、资源和效果。确切的结果、终止性和耗时取决于契约、输入与运行环境。
+Safe code has no mutable global state, thread-local singletons, or default runtime capabilities. Capabilities such as process input, allocation, and file access are passed as parameters. Component instances hold private state through their respective owners. The initial isolation guarantees cover state, resources, and effects observable in the language. Exact results, termination, and execution time depend on the contracts, inputs, and runtime environment.
 
-## 核心约束
+## Core Constraints
 
-- **无隐式语义。** 声明写明类型，调用写明类型和生命周期实参。读取绑定中的值使用显式复制或移动，取借用和解引用各自使用明确的构造。分配器、资源释放、溢出策略和错误传播通过操作或接口表达。
-- **无语法糖。** 源码为同一操作提供一种规范写法。核心控制流使用 `if`、`loop` 和显式跳转。算术与比较使用有明确类型和溢出语义的操作。编译器提供规范格式，用于生成、检查和交换源码。
-- **无 GC。** 核心运行时采用静态所有权和显式释放。堆分配由调用者提供明确的分配接口。共享资源作为扩展，获取和归还共享句柄都需要显式操作。
-- **强静态约束。** 类型、初始化、资源转移、释放、借用和边界权限在编译期检查。普通运行时失败通过类型和控制流表达。外部代码和运行时效果由接口与验证用例覆盖。
-- **编译快。** 常规检查依赖局部控制流和接口，函数是增量检查与代码生成的粒度。默认关闭跨模块全局优化。冷构建、空构建和单函数修改均有独立基准。 [构建与缓存](build-and-cache.md) · [原型路线](prototype-roadmap.md)
-- **自动化验证闭环。** 每次候选修改生成稳定的检查结果，用结果驱动修订并重新验证。接受条件涵盖规范、受影响的行为，以及必要的构建和 ABI 兼容检查。 [自动化验证](verification.md)
+- **No implicit semantics.** Declarations specify types, and calls specify type and lifetime arguments. Reading a value from a binding requires an explicit copy or move, and borrows and dereferences have their own constructs. Allocators, resource release, overflow policies, and error propagation are expressed through operations or interfaces.
+- **No syntactic sugar.** Source code provides one canonical form for each operation. Core control flow uses `if`, `loop`, and explicit jumps. Arithmetic and comparisons use operations with explicit types and overflow semantics. The compiler provides a canonical format for generating, checking, and exchanging source code.
+- **No garbage collection.** The core runtime uses static ownership and explicit release. The caller supplies an explicit allocation interface for heap allocation. Shared resources are an extension, with explicit operations to acquire and relinquish shared handles.
+- **Strong static constraints.** The compiler checks types, initialization, resource transfer, release, borrowing, and boundary permissions at compile time. Types and control flow express ordinary runtime failures. Interfaces and verification cases cover external code and runtime effects.
+- **Fast compilation.** Routine checks depend on local control flow and interfaces. Functions are the unit of incremental checking and code generation. Global cross-module optimization is off by default. Cold builds, no-op builds, and edits to a single function each have their own benchmarks. [Builds and caching](build-and-cache.md) · [Prototype roadmap](prototype-roadmap.md)
+- **Automated verification and revision.** Each candidate change produces stable check results that drive revision and subsequent verification. Acceptance covers conformance, affected behavior, and required build and ABI compatibility checks. [Automated verification](verification.md)
 
-## 运行性能不输 C
+## Runtime Performance at Least as Good as C
 
-在预先固定的发布基准上逐项对照语义等价的 C 程序。静态所有权、生命周期、借用权限和效果检查在代码生成前完成，运行时表示只保留程序所需的数据和资源。借用规则为局部别名分析提供直接事实。内联、向量化等优化可改变执行方式，必须保留效果顺序、失败、资源交接和返回来源的可观察语义。高成本优化通过显式构建选项打开，常规构建保持局部增量。 [运行性能验收](prototype-roadmap.md#运行性能验收) · [构建与缓存](build-and-cache.md)
+Each benchmark in a predefined release suite compares against a semantically equivalent C program. Static ownership, lifetimes, borrow permissions, and effects are checked before code generation. The runtime representation retains only the data and resources the program needs. Borrowing rules provide direct facts for local alias analysis. Optimizations such as inlining and vectorization may change how code executes, provided they preserve the observable semantics of effect ordering, failures, resource handoffs, and return origins. Explicit build options enable expensive optimizations, while routine builds remain local and incremental. [Runtime performance acceptance](prototype-roadmap.md#runtime-performance-acceptance) · [Builds and caching](build-and-cache.md)

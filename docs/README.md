@@ -1,13 +1,13 @@
-# 设计文档
+# Design Documents
 
-- [设计总览](overview.md)定义核心原则和取舍。
-- [核心语法](syntax.md)定义首版目标子集的词法、EBNF 和示例。
-- [核心语言模型](language-core.md)定义值、资源、借用、效果、泛型和编译期实参。
-- [模块与 ABI](modules-and-abi.md)定义模块接口、跨模块泛型定义和发布 ABI。
-- [构建与缓存](build-and-cache.md)定义增量依赖、缓存产物和可重复构建。
-- [自动化验证](verification.md)定义机器可读诊断、规范用例和改动验证流程。
-- [原型路线](prototype-roadmap.md)定义阶段交付条件、编译反馈基准和与 C 的运行性能验收。
+- [Design overview](overview.md) defines the core principles and trade-offs.
+- [Core syntax](syntax.md) defines the lexical rules, EBNF, and examples for the initial target subset.
+- [Core language model](language-core.md) defines values, resources, borrowing, effects, generics, and compile-time arguments.
+- [Modules and ABI](modules-and-abi.md) defines module interfaces, cross-module generic definitions, and the published ABI.
+- [Builds and caching](build-and-cache.md) defines incremental dependencies, cached artifacts, and reproducible builds.
+- [Automated verification](verification.md) defines machine-readable diagnostics, conformance cases, and the workflow for verifying changes.
+- [Prototype roadmap](prototype-roadmap.md) defines the delivery criteria for each phase, benchmarks for build feedback, and criteria for runtime performance against C.
 
-## 文档状态
+## Document Status
 
-正文规则作为设计基线。明确标为扩展的条目描述后续方向，扩展章节中的声明语法使用示意片段。首版核心 EBNF 位于[核心语法](syntax.md)。每条静态拒绝规则应有稳定编号，并至少配一对接受和拒绝用例。规则变更同时更新语义、示例、诊断和对应的验证用例。 [自动化验证](verification.md)
+The rules in these documents serve as the design baseline. Items explicitly marked as extensions describe future directions, and declaration syntax in extension sections appears in illustrative snippets. The core EBNF for the initial version is in [Core syntax](syntax.md). Each static rejection rule should have a stable ID and at least one pair of acceptance and rejection cases. Rule changes must update the semantics, examples, diagnostics, and associated verification cases together. [Automated verification](verification.md)

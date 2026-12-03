@@ -1,48 +1,48 @@
-# 模块与 ABI
+# Modules and ABI
 
-模块系统使用三层接口。每层有独立的规范序列化和指纹，依赖方仅记录实际使用的接口条目。本章的扩展声明片段用于描述契约，首版核心 EBNF 见[核心语法](syntax.md)。
+The module system uses three interface layers. Each has its own canonical serialization and fingerprints. Dependents record only the entries they actually use. Extension declaration snippets in this document illustrate contracts. See the core EBNF for the initial version. [Core syntax](syntax.md)
 
-## 源码接口
+## Source Interface
 
-其他模块只能通过显式导入取得导出项。名称解析、类型检查、借用和效果检查读取这些条目的源码接口。源码接口公开以下内容。
+Other modules can access exported items only through explicit imports. Name resolution, type checking, borrow checking, and effect checking read the source interface for these items. The source interface exposes the following information.
 
-- 公共类型、可见成员、常量及泛型约束。
-- 完整函数签名、生命周期参数、编译期参数、资源释放和所有权契约。
-- 返回借用的 `from` 列表、外部效果上界和承载能力的参数及权限。
+- Public types, visible members, constants, and generic constraints.
+- Complete function signatures, lifetime parameters, compile-time parameters, and resource release and ownership contracts.
+- The `from` lists for returned borrows, upper bounds on external effects, and parameters that carry capabilities with their associated permissions.
 
-模块私有状态保存在显式持有的实例中，模块加载只建立名称与接口的可见性。普通函数体的变化不影响源码接口。效果扩大、返回来源变更与能力权限变更都改变源码接口指纹并触发相应依赖方的重新检查。接口的规范序列化忽略空白、源码位置和无语义的声明重排。参数顺序、布局相关字段顺序和其他具备语义的顺序必须保留。
+Module-private state resides in explicitly owned instances. Loading a module only establishes visibility for names and interfaces. Changes to ordinary function bodies leave the source interface intact. Expanding effects or changing return origins or capability permissions changes the source interface fingerprint and triggers rechecks of the corresponding dependents. Canonical serialization ignores whitespace, source locations, and declaration reorderings without semantic impact. Parameter order, layout-relevant field order, and any other semantically significant ordering must be preserved.
 
-### 跨模块泛型定义
+### Cross-Module Generic Definitions
 
-源码接口公布泛型签名，并通过稳定定义标识找到单独发布的可实例化定义。检查调用方签名时读取源码接口。生成实例时再读取已检查的泛型体及其直接依赖摘要。定义指纹改变时，只失效使用它的实例和实际依赖这些实例的产物。若泛型体调用普通私有函数，实例通过稳定的内部符号引用该函数，符号和所需链接元数据随实例化定义提供。 [构建与缓存](build-and-cache.md)
+The source interface publishes generic signatures and uses stable definition IDs to locate separately published instantiable definitions. The checker reads the source interface when checking callers' signatures. Instance generation also reads the checked generic body and digests of its direct dependencies. A changed definition fingerprint invalidates only instances that use it and artifacts that actually depend on those instances. If a generic body calls an ordinary private function, instances reference it through a stable internal symbol. The instantiable definition supplies the symbol and any required linking metadata. [Builds and caching](build-and-cache.md)
 
-当前原型的公共枚举接口包含所有变体及各自的载荷类型。增加变体会要求依赖方更新穷尽匹配。改变载荷类型会影响调用与模式的类型检查。
+The current prototype's public enum interfaces include all variants and their payload types. Adding a variant requires dependents to update exhaustive matches. Changing a payload type affects type checking for calls and patterns.
 
-## 布局接口
+## Layout Interface
 
-布局接口记录代码生成所需的目标信息，包括大小、对齐、字段偏移、枚举标签、参数和结果的机器表示、调用约定及链接符号。普通公共类型可随编译器调整布局，使用相关布局条目的机器码随指纹变化而重建。
+The layout interface records the target information needed for code generation, including size, alignment, field offsets, enum tags, machine representations of parameters and results, calling conventions, and linker symbols. The compiler may adjust the layout of ordinary public types. A change in the fingerprint rebuilds machine code that uses the affected layout entries.
 
-不透明类型只经具有完整布局的句柄或指针跨模块传递。实体的大小和内部字段由定义模块掌握。外部布局需要显式表示属性，例如扩展中的 `repr(c)`，并依目标平台规定对齐、字段偏移和调用约定。
+Opaque types cross module boundaries only through handles or pointers with fully defined layouts. The defining module knows the object's size and internal fields. External layouts require explicit representation attributes such as the extension's `repr(c)`, with alignment, field offsets, and calling conventions specified for the target platform.
 
-原型的原生代码将无载荷枚举表示为 32 位标签，将带载荷枚举表示为 32 位标签和 64 位载荷。标签按变体声明顺序从零编号。调整变体顺序后，依赖该布局的代码随程序一起重新生成。C 导入继续使用下节规定的类型。
+Native code in the prototype represents a payload-free enum with a 32-bit tag and an enum with a payload using a 32-bit tag and a 64-bit payload. Tags are numbered from zero in variant declaration order. Reordering variants causes code that depends on the layout to be regenerated with the program. C imports use the types specified in the next section.
 
-## C 导入
+## C Imports
 
-原型在 Linux x86-64 使用目标 C 调用约定。AK 的 `u32`、`u64`、`usize` 和返回位置的 `unit` 分别对应 C 的 `uint32_t`、`uint64_t`、`size_t` 和 `void`。`&'r u8` 对应 `const uint8_t *`，保证在调用期间有一个可读字节。
+On Linux x86-64, the prototype uses the target's C calling convention. Akrilogos `u32`, `u64`, and `usize` correspond to C `uint32_t`, `uint64_t`, and `size_t`, respectively. An Akrilogos return type of `unit` corresponds to C `void`. An `&'r u8` corresponds to `const uint8_t *`, with one readable byte guaranteed for the duration of the call.
 
-绑定作者负责使 C 声明与目标符号的实际签名一致。C 实现或适配器只能读取承诺的对象范围，必须遵守共享借用的只读权限，并在返回时结束对该指针的使用。声明的效果上界须覆盖实现的行为。AK 检查调用方的类型、借用和效果，原生集成测试验证双方的调用约定与数据传递。 [C 导入语法](syntax.md#c-导入)
+Binding authors must match the C declaration to the target symbol's actual signature. The C implementation or adapter may read only the promised object range, must honor the shared borrow's read-only permission, and must stop using the pointer when it returns. The declared upper bound on effects must cover the implementation's behavior. Akrilogos checks the caller's types, borrows, and effects. Native integration tests verify the calling convention and data transfer on both sides. [C import syntax](syntax.md#c-imports)
 
-编译器自带的标准库适配器可以通过私有 C 声明传递 `Allocator`、`ByteBuffer`、`File` 和标准流资源。拥有值在原生代码中表示为不透明指针，资源借用传递拥有值所在槽的地址。适配器在调用结束前结束对该槽的访问，仅通过独占借用更新槽内的句柄。私有适配器也可通过 `&'r mut u32` 传递 `uint32_t *`，在调用期间写出字节位置或数量。 [标准库接口](../stdlib/README.md#stdbytes)
+Standard library adapters bundled with the compiler can pass `Allocator`, `ByteBuffer`, `File`, and standard stream resources through private C declarations. Native code represents owned values as opaque pointers. A resource borrow passes the address of the slot that holds the owned value. The adapter stops accessing the slot before the call ends and updates the handle in the slot only through an exclusive borrow. Private adapters can also pass `uint32_t *` through `&'r mut u32` to write out a byte position or count during the call. [Standard library interfaces](../stdlib/README.md#stdbytes)
 
-容器适配器沿用不透明资源句柄。编译器检查容器的类型实参，C 适配器接收固定宽度的标量表示，并可通过 `&'r mut u64` 写出元素。 [容器接口](../stdlib/README.md#stdcollections)
+Collection adapters also use opaque resource handles. The compiler checks the collection's type arguments. The C adapter receives fixed-width scalar representations and can write out elements through `&'r mut u64`. [Collection interfaces](../stdlib/README.md#stdcollections)
 
-导入 `std::io` 后，原生入口 `main` 可以声明 `own Stdin`、`own Stdout` 和 `own Stderr` 参数，每种至多一个，返回 `unit` 或 `u32`。原生启动代码将对应的标准流句柄交给入口。共享借用授予对应流的 I/O 权限，读写仍受效果检查约束。句柄按普通拥有资源的规则消费。 [标准流接口](../stdlib/README.md#stdio)
+After importing `std::io`, the native `main` entry point may declare at most one each of `own Stdin`, `own Stdout`, and `own Stderr` and return `unit` or `u32`. Native startup code passes the corresponding standard stream handles to the entry point. A shared borrow grants I/O permission for the corresponding stream, and reads and writes remain subject to effect checking. Ordinary rules for consuming owned resources apply to the handles. [Standard stream interfaces](../stdlib/README.md#stdio)
 
-## 发布 ABI
+## Published ABI
 
-只有明确发布的 ABI 导出符号具备声明范围内的跨版本二进制兼容承诺。发布清单必须冻结目标平台、调用约定、符号、参数和结果布局、错误码、所有权、外部借用期限、线程规则、效果上界与能力来源。同一 ABI 版本内的发布用例须通过兼容性检查，破坏兼容的变更需要新版本及对应符号。普通的源码接口自有独立的指纹。
+Only explicitly published ABI export symbols carry a cross-version binary compatibility guarantee within their declared scope. The publication manifest must freeze the target platform, calling convention, symbols, parameter and result layouts, error codes, ownership, foreign borrow durations, threading rules, effect upper bounds, and capability origins. Release cases within the same ABI version must pass compatibility checks. Breaking changes require a new version and corresponding symbols. Ordinary source interfaces have independent fingerprints.
 
-以下是由发布清单描述的 C 边界示例。两个函数使用目标 C ABI，以固定宽度 `uint64_t` 表示句柄。
+A publication manifest describes the following C boundary example. Both functions use the target's C ABI and represent handles as fixed-width `uint64_t` values.
 
 ```c
 #include <stddef.h>
@@ -52,9 +52,9 @@ int32_t ak_v1_open(uint64_t fs, const uint8_t *path, size_t len, uint64_t *out_h
 void ak_v1_close(uint64_t handle);
 ```
 
-- `fs` 是通过平台入口明确授予的文件系统能力，调用期间由调用方保有。桥接层按能力范围访问文件。
-- `path` 指向调用期间有效的 `len` 字节 UTF-8，`out_handle` 指向同次调用期间有效且可写的 `uint64_t`。清单要求两块内存互不重叠。桥接层把外部借用限制在本次调用。
-- 返回码 `0` 表示成功，调用方取得写入的非零句柄。返回码 `1` 表示无效路径，`2` 表示资源打开失败。失败保留输出槽原值，桥接层承担自身已取得资源的释放责任。
-- 调用方须在取得句柄的线程调用 `ak_v1_close` 恰好一次。关闭消费句柄。Akrilogos 侧将同一义务表达为 `own` 资源，C 调用方依据发布清单履行约定。
+- The platform entry point explicitly grants the filesystem capability `fs`, which the caller retains during the call. The bridge accesses files within the scope of that capability.
+- `path` points to `len` bytes of UTF-8 valid for the duration of the call. `out_handle` points to a writable `uint64_t` valid for the same call. The manifest requires the two memory regions to be disjoint. The bridge limits foreign borrows to the current call.
+- Return code `0` indicates success, and the caller receives the nonzero handle written to the output slot. Return code `1` indicates an invalid path, and `2` indicates failure to open the resource. On failure, the output slot retains its original value, and the bridge is responsible for releasing any resources it acquired.
+- The caller must call `ak_v1_close` exactly once on the thread that acquired the handle. Closing consumes the handle. Akrilogos expresses the same obligation with an `own` resource, and C callers follow the contract in the publication manifest.
 
-外部代码、裸指针和未验证内存访问经显式能力和包装函数进入安全核心。包装函数声明外部代码可能产生的效果和允许触及的资源，调用者依赖该契约。包装层将外部失败转换为显式返回，禁止异常展开或非局部跳转穿过安全函数。可静态比较的布局和签名由编译器检查，外部实现与调用方的契约由 ABI 用例验证。 [自动化验证](verification.md)
+Foreign code, raw pointers, and unchecked memory access enter the safe core through explicit capabilities and wrappers. A wrapper declares the effects the foreign code may produce and the resources it may access. Callers rely on that contract. The wrapper converts foreign failures into explicit returns and forbids exception unwinding or nonlocal jumps across safe functions. The compiler checks layouts and signatures that can be compared statically. ABI cases verify the contract between foreign implementations and their callers. [Automated verification](verification.md)

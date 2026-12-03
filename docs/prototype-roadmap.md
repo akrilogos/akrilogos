@@ -1,40 +1,40 @@
-# 原型路线
+# Prototype Roadmap
 
-## 阶段一 核心语言与验证入口
+## Phase 1 Core Language and Verification Tools
 
-使用 Rust 建立词法分析、解析、规范格式化、名称和类型检查。实现显式所有权、词法借用、返回来源、效果上界、能力来源和区块退出检查。同时交付结构化诊断、规则编号和可重放用例入口。
+Use Rust to implement lexing, parsing, canonical formatting, and name and type checking. Implement explicit ownership, lexical borrows, return origins, effect upper bounds, capability origins, and block exit checks. Deliver structured diagnostics, rule IDs, and commands for replaying cases.
 
-阶段完成条件是首版核心语法的用例全量通过，各静态拒绝规则有接受与拒绝用例，诊断在固定输入上稳定。验证入口能够从候选快照生成结果并重放。 [核心语法](syntax.md) · [自动化验证](verification.md)
+This phase is complete when all core syntax cases for the initial version pass, each static rejection rule has both acceptance and rejection cases, and diagnostics are stable for fixed inputs. The verification tool must be able to produce results from a candidate snapshot and replay them. [Core syntax](syntax.md) · [Automated verification](verification.md)
 
-## 阶段二 LLVM 代码生成与边界
+## Phase 2 LLVM Code Generation and Boundaries
 
-把已检查的 IR 降低到 LLVM IR。实现目标调用约定、基本模块导入、静态链接、显式泛型实例和编译期值。首个 C ABI 边界验证目标布局、调用约定、资源交接和错误分支。以行为断言覆盖核心操作和退出路径，用可重放输入对照优化前后的行为。在首个目标上建立冷构建和 C 运行性能基线。 [模块与 ABI](modules-and-abi.md)
+Lower checked IR to LLVM IR. Implement target calling conventions, basic module imports, static linking, explicit generic instantiation, and compile-time values. Use the first C ABI boundary to verify target layouts, calling conventions, resource handoffs, and error branches. Cover core operations and exit paths with behavior assertions, and use replayable inputs to compare behavior before and after optimization. Establish cold build and C runtime performance baselines on the first target. [Modules and ABI](modules-and-abi.md)
 
-## 阶段三 增量构建与验证闭环
+## Phase 3 Incremental Builds and Automated Verification
 
-实现分层接口、函数级任务依赖、内容寻址缓存和自动回收。将规范检查、行为测试、构建和 ABI 验证接入同一候选修改流程。增量用例验证空构建、单函数改动、公共签名改动、仅修改跨模块泛型的函数体和布局改动，并比较增量及全量产物。 [构建与缓存](build-and-cache.md)
+Implement layered interfaces, function-level task dependencies, a content-addressed cache, and automatic cache reclamation. Integrate conformance checks, behavior tests, builds, and ABI verification into the same candidate change workflow. Incremental cases verify no-op builds, single-function edits, public signature changes, body-only edits to cross-module generic functions, and layout changes. They also compare artifacts from incremental and full builds. [Builds and caching](build-and-cache.md)
 
-编译性能使用固定工作负载和工具链记录。基线报告包含目标、硬件、构建选项、项目规模与冷暖缓存条件。测量记录冷构建、空构建、单函数改动、签名改动的耗时和实际任务数量，以及缓存命中率和长期占用。各场景记录中位数和第 95 百分位耗时。先在固定基准上取得基线，再为各场景设置回归预算。接近 Go 的构建反馈速度属于需要以可比工作负载验证的目标。
+Record compilation performance with a fixed workload and toolchain. Baseline reports include the target, hardware, build options, project size, and cold and warm cache conditions. For cold builds, no-op builds, single-function edits, and signature changes, record elapsed time and the actual number of tasks, along with cache hit rates and long-term storage usage. Report the median and 95th-percentile time for each scenario. Establish baselines on fixed benchmarks before setting a regression budget for each scenario. Build feedback approaching Go's speed is a goal to verify with comparable workloads.
 
-## 运行性能验收
+## Runtime Performance Acceptance
 
-每个声明支持 C 性能目标的平台都固定版本化基准集。覆盖标量循环、可向量化的批量计算、连续与间接内存访问、跨模块调用、显式分配与释放，以及代表性的端到端负载。分别记录常规构建和发布构建，发布构建逐项接受性能验收。
+For each platform claimed to support the C performance goal, pin a versioned benchmark suite. Cover scalar loops, vectorizable batch computation, contiguous and indirect memory access, cross-module calls, explicit allocation and release, and representative end-to-end workloads. Record regular and release builds separately. Evaluate release builds against the acceptance criteria for each benchmark.
 
-- **可比条件。** C 参考使用锁定版本的 Clang，双方在同一硬件、目标 ISA 和输入上运行。锁定算法、数据布局、分配策略，以及可观察的检查、失败和资源语义。对齐可用的目标特性与链接优化设置。C 参考实现使用有定义的行为，性能比较前先验证结果等价。
-- **测量。** 使用相同预热条件与随机交错的配对运行。报告 Akrilogos 与 C 的配对耗时比中位数和 95% 置信区间，并记录采样方法、二进制摘要与重放配置。峰值内存与分配次数单独报告。
-- **判定。** 每项耗时比中位数必须不超过 `1.00`，且 95% 置信区间上界不超过 `1.03`。上界限制用于排除波动过大的结果。置信区间下界高于 `1.00` 时判为未达标。其余结果在预定的采样预算耗尽时记录为证据不足。逐项报告结果，全部通过后才认定该平台达到目标。
-- **定位。** 若出现退化，对照生成的 IR、机器码、调用和分配次数，检查静态约束是否完全擦除以及优化是否利用已证明的别名信息。回归修复同时重放行为用例和运行基准。 [局部性与优化验证](verification.md#局部性与优化验证)
+- **Comparable conditions.** Build the C reference with a pinned version of Clang and run both implementations on the same hardware, target ISA, and inputs. Pin algorithms, data layouts, allocation strategies, and the observable semantics of checks, failures, and resources. Align available target features and link-time optimization settings. Use defined behavior in the C reference and verify equivalent results before comparing performance.
+- **Measurement.** Use identical warm-up conditions and randomly interleaved paired runs. Report the median paired runtime ratio of Akrilogos to C and its 95% confidence interval. Record the sampling method, binary digests, and replay configuration. Report peak memory and allocation counts separately.
+- **Decision criteria.** Each benchmark's median runtime ratio must be at most `1.00`, and the upper bound of its 95% confidence interval must be at most `1.03`. This upper bound rules out results with excessive variability. If the lower bound of the confidence interval exceeds `1.00`, the benchmark fails. Classify inconclusive results as insufficient evidence once the predetermined sampling budget runs out. Report each benchmark separately. A platform meets the goal only after every benchmark passes.
+- **Diagnosis.** If performance regresses, compare generated IR, machine code, call counts, and allocation counts. Check whether static constraints are fully erased and whether optimization uses proven aliasing information. When fixing a regression, rerun both behavior cases and runtime benchmarks. [Locality and optimization verification](verification.md#locality-and-optimization-verification)
 
-## 阶段四 自举所需的语言扩展
+## Phase 4 Language Extensions for Bootstrapping
 
-原型已支持标量载荷枚举和穷尽分支，标准库以此表达字节访问和读取结果。继续扩展编写前端所需的用户类型和标准库接口。每项扩展定义规范语法、静态规则、接口与缓存影响、诊断和验收用例。自举前用这些用例验证 Rust 前端。
+The prototype already supports enums with scalar payloads and exhaustive branching. The standard library uses them to express byte access and read results. Continue extending the user-defined types and standard library interfaces needed to write the frontend. Each extension defines canonical syntax, static rules, interface and cache impacts, diagnostics, and acceptance cases. Use those cases to verify the Rust frontend before bootstrapping.
 
-## 阶段五 自举与自实现后端
+## Phase 5 Bootstrapping and a Self-Implemented Backend
 
-词法分析可在核心语言上先行实验。Rust 编译器把 Akrilogos 词法分析器构建为独立程序，并用同一份源码对照两边的记号。词法分析器用标准库的字节缓冲区和标准流接口管理输入和输出。 [构建与对照方法](../README.md#自举实验)
+Lexing can be tested early using the core language. The Rust compiler implementation builds the Akrilogos lexer as a standalone program, and the two lexers' tokens are compared on the same source. The lexer uses standard library byte buffers and standard stream interfaces to manage input and output. [Build and comparison instructions](../README.md#bootstrapping-experiment)
 
-用 Akrilogos 重写前端与接口序列化器，Rust 前端作为规范用例的交叉验证工具。两个前端共享测试语料，并在语言版本、接受与拒绝边界和发布接口上对齐。编译器能重建自身后，再逐步引入自实现后端。先验证机器表示、调用约定和汇编输出，再实现寄存器分配、调试信息和优化。LLVM 后端继续提供行为和性能对照。自实现后端在同一套隔离与 C 性能验收下评估。
+Rewrite the frontend and interface serializer in Akrilogos and use the Rust frontend to cross-check conformance cases. Both frontends share a test corpus and align on language versions, acceptance and rejection boundaries, and published interfaces. After the compiler can rebuild itself, gradually introduce a backend implemented in Akrilogos. Verify machine representations, calling conventions, and assembly output before implementing register allocation, debug information, and optimization. The LLVM backend continues to serve as a reference for behavior and performance. Evaluate the Akrilogos backend against the same isolation and C performance acceptance criteria.
 
-## 阶段六 稳定化
+## Phase 6 Stabilization
 
-通用编译期求值、显式字典传递及并发边界按同一套扩展验收条件独立进入语言版本。稳定发布前完成发布 ABI 版本与符号策略，冻结验证契约，重放规范用例、兼容用例、隔离与优化用例、编译反馈基准和可重复构建用例，并按目标平台发布与 C 的性能对照结果。
+General compile-time evaluation, explicit dictionary passing, and concurrency boundaries enter language versions independently under the same extension acceptance criteria. Before a stable release, finalize the published ABI versioning and symbol policies and freeze the verification contract. Replay conformance cases, compatibility cases, isolation and optimization cases, build feedback benchmarks, and reproducible build cases. Publish performance comparisons against C by target platform.

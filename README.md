@@ -1,22 +1,22 @@
 # Akrilogos
 
-Akrilogos 是原生面向 AI 生成、修改和验证的系统编程语言。源码、模块接口和机器可读的诊断共同构成工具契约。给定待修改的函数和它直接依赖的接口，工具应能判断改动需要满足哪些约束，并依据可复现的检查结果继续修改。
+Akrilogos is a systems programming language designed from the ground up for AI-assisted code generation, editing, and verification. Source code, module interfaces, and machine-readable diagnostics form a contract for tools. Given the function to change and the interfaces it directly depends on, a tool should be able to determine which constraints the change must satisfy and use reproducible check results to guide further edits.
 
-- **原生面向 AI**。为每个核心操作提供一种规范写法、显式接口、稳定的规则编号和结构化诊断。
-- **无隐式语义**。类型、复制、移动、借用、解引用、释放和错误控制流在源码中可见。
-- **无语法糖**。核心构造各有独立语义，格式化器输出规范写法。
-- **无 GC**。所有权决定资源责任，释放是显式操作。
-- **强静态约束**。编译器检查类型、所有权、借用及接口声明，按明确的语言规则接受或拒绝程序。
-- **强局部隔离与局部语义可预测性**。给定函数体和直接依赖接口，可以确定它能读写哪些状态、消耗哪些资源、返回引用来自哪里，以及它和下游调用可能产生哪些外部效果。
-- **运行性能不输 C**。在同目标、同语义、同算法的发布基准上逐项对照 C。静态所有权、生命周期和效果约束在编译后擦除。
-- **编译快**。以函数为检查和代码生成粒度，用分层接口和精确依赖限制重编译范围。
-- **自动化验证闭环**。候选改动经过规范检查、受影响的测试和必要的构建验证。诊断回到下一轮修改，验证结果绑定到实际检查的输入。
+- **Designed for AI.** Each core operation has one canonical form. Interfaces are explicit, rule IDs are stable, and diagnostics are structured.
+- **No implicit semantics.** Types, copies, moves, borrows, dereferences, releases, and error control flow are visible in source.
+- **No syntactic sugar.** Each core construct has distinct semantics, and the formatter emits its canonical form.
+- **No garbage collection.** Ownership determines who is responsible for a resource, and release is explicit.
+- **Strong static constraints.** The compiler checks types, ownership, borrowing, and interface declarations, then accepts or rejects programs according to explicit language rules.
+- **Strong local isolation and predictable local semantics.** A function body and its direct dependency interfaces determine what state it can read or write, what resources it can consume, where its returned references come from, and what external effects it and its downstream calls may produce.
+- **Runtime performance at least as good as C.** Each release benchmark compares against C using the same target, semantics, and algorithm. Compilation erases static ownership, lifetime, and effect constraints.
+- **Fast compilation.** Checking and code generation operate at function granularity. Layered interfaces and precise dependencies limit recompilation.
+- **Automated verification and revision.** Candidate changes go through conformance checks, affected tests, and required build verification. Diagnostics guide the next revision, and verification results are tied to the inputs actually checked.
 
-设计以语言规范为基线。 [设计文档索引](docs/README.md) · [核心语法](docs/syntax.md) · [自动化验证](docs/verification.md)
+The language specification serves as the design baseline. [Design documents](docs/README.md) · [Core syntax](docs/syntax.md) · [Automated verification](docs/verification.md)
 
-## 原型命令
+## Prototype Commands
 
-仓库中的编译器原型提供以下入口。
+The compiler prototype in this repository provides the following commands.
 
 ```bash
 cargo test
@@ -30,17 +30,17 @@ cargo run -- snapshot path/to/file.ak > case.json
 cargo run -- replay case.json
 ```
 
-`fmt` 将保留注释的规范格式写到标准输出。JSON 诊断中的路径相对于运行命令的工作目录。`snapshot` 保存单文件源码、目标 `usize` 位宽和预期诊断报告，`replay` 可直接用保存的源码重检。
+`fmt` writes canonically formatted source to standard output and preserves comments. Paths in JSON diagnostics are relative to the working directory where the command runs. `snapshot` saves a single source file, the target `usize` width, and the expected diagnostic report. `replay` can check the saved source directly.
 
-命令行使用宿主 `usize` 位宽。嵌入前端时，可通过 `check_source_with_options` 指定目标位宽和示例环境提供的资源类型，例如核心语法中的 `Item`。能力授予和带消费契约的外部原语接口仍待实现。
+The command line uses the host's `usize` width. When embedding the frontend, use `check_source_with_options` to specify the target width and resource types supplied by the example environment, such as `Item` in the core syntax examples. Capability grants and foreign primitive interfaces with consumption contracts are still pending.
 
-## 编译与运行
+## Building and Running
 
-`check` 和 `build` 接受一个根文件，并加载其显式声明的源码模块。`build` 先运行静态检查，再将源码模块一起编译为宿主平台的可执行文件。原生构建需要 PATH 上的 Clang 15 或更新版本，以及系统链接工具。`--release` 启用 LLVM 的 `-O2` 优化。`--emit-llvm` 将整个程序输出为一份文本 LLVM IR，可用于检查没有入口的程序，也可以在已有兼容入口时交给 Clang 链接。这种模式无需安装 Clang。省略 `-o` 时，产物默认写到根文件所在目录，沿用根文件主名和目标产物的扩展名。
+`check` and `build` take a root file and load its explicitly declared source modules. `build` first runs static checks, then compiles the source modules together into an executable for the host platform. Native builds require Clang 15 or later on PATH and system linking tools. `--release` enables LLVM's `-O2` optimization level. `--emit-llvm` emits the whole program as a single textual LLVM IR file. Use this mode to inspect a program without an entry point or pass the IR to Clang for linking when a compatible entry point exists. This mode runs without Clang installed. When `-o` is omitted, the output goes in the root file's directory, using its base name and the extension for the selected output type.
 
-根文件中的入口 `main` 返回 `unit` 或 `u32`。`unit` 对应退出状态 0，`u32` 交由宿主系统按进程退出状态处理。导入 `std::io` 的程序还可以在入口声明 `own Stdin`、`own Stdout` 和 `own Stderr` 参数，每种至多一个。 [标准流接口](stdlib/README.md#stdio)
+The `main` entry point in the root file returns `unit` or `u32`. A `unit` result maps to exit status 0. The host system interprets a `u32` result as the process exit status. Programs that import `std::io` may also declare `own Stdin`, `own Stdout`, and `own Stderr` parameters on the entry point, with at most one of each. [Standard stream interfaces](stdlib/README.md#stdio)
 
-在同一目录保存以下两个文件，然后运行 `cargo run -- build main.ak -o ./program`。执行 `./program` 的退出状态为 42。
+Save the following two files in the same directory, then run `cargo run -- build main.ak -o ./program`. Running `./program` produces exit status 42.
 
 `main.ak`
 
@@ -60,42 +60,42 @@ pub fn answer() -> u32 {
 }
 ```
 
-当前后端支持核心标量、局部变量、控制流、跨文件函数调用、词法借用以及泛型和编译期参数实例化。独立编译单元的链接、资源布局和发布 C ABI 属于后续阶段。 [源码模块规则](docs/syntax.md#源码模块)
+The current backend supports core scalars, local variables, control flow, cross-file function calls, lexical borrows, and instantiation of generics and compile-time parameters. Linking separate compilation units, resource layouts, and a published C ABI are planned for later stages. [Source module rules](docs/syntax.md#source-modules)
 
-### 调用 C 库
+### Calling C Libraries
 
-Linux x86-64 原型支持用 `extern "c" fn` 声明 C 函数。原生构建可重复使用 `--c-source <path>` 编译适配器，并通过 `--link-lib <name>` 链接系统搜索路径中的库。路径相对于当前工作目录，库名填写链接选项 `-l` 后的部分。
+The Linux x86-64 prototype supports C function declarations using `extern "c" fn`. Native builds can use `--c-source <path>` multiple times to compile adapters and use `--link-lib <name>` to link libraries from the system search paths. Paths are relative to the current working directory. Supply the library name as it would appear after the `-l` linker option.
 
-安装 zlib 开发头文件和库后，从仓库根目录构建并运行 CRC-32 示例。程序校验空输入和字节 `a` 的结果，成功时以状态码 0 退出。
+After installing the zlib development headers and library, build and run the CRC-32 example from the repository root. The program checks the results for empty input and for the byte `a` and exits with status 0 on success.
 
 ```bash
 cargo run -- build --c-source examples/zlib/crc32.c --link-lib z -o /tmp/akrilogos-crc32 examples/zlib/main.ak
 /tmp/akrilogos-crc32
 ```
 
-示例通过只读借用传入一个字节。C 适配器使用固定读取长度，并依据 `zlib.h` 处理库的类型。 [C 导入规则](docs/syntax.md#c-导入) · [C 边界契约](docs/modules-and-abi.md#c-导入)
+The example passes a single byte through a read-only borrow. The C adapter uses a fixed read length and follows `zlib.h` for the library's types. [C import rules](docs/syntax.md#c-imports) · [C boundary contract](docs/modules-and-abi.md#c-imports)
 
-## 标准库
+## Standard Library
 
-用 `use std::<模块>::<函数>;` 导入编译器自带的标准库。例如，`use std::num::min_u32;` 将 `min_u32` 引入当前文件。Linux x86-64 上，`build` 会自动链接所导入标准库模块需要的 C 运行时和线程库。
+Use `use std::<module>::<function>;` to import from the standard library bundled with the compiler. For example, `use std::num::min_u32;` brings `min_u32` into the current file. On Linux x86-64, `build` automatically links the C runtime and threading libraries required by imported standard library modules.
 
-| 模块 | 接口 |
+| Module | Interface |
 | --- | --- |
-| `std::num` | 五种无符号整数的比较、最小值、最大值、回绕加减乘和饱和加减 |
-| `std::ascii` | ASCII 字符分类和大小写转换 |
-| `std::mem` | 通过独占借用交换或替换 `Copy` 值 |
-| `std::bytes` | 显式分配器、可复用的字节缓冲区、带边界检查的索引、范围比较、查找、批量追加 |
-| `std::collections` | 动态数组、标量键哈希表和字符串键哈希表 |
-| `std::io` | 标准流句柄、批量读取、写入范围及短写报告 |
-| `std::fs` | 按字节路径只读打开文件、限长读取、显式关闭 |
-| `std::process` | 构造参数列表、按路径启动子进程、等待退出 |
-| `std::thread` | 启动原生线程、等待线程并取得返回值 |
+| `std::num` | Comparisons, minimum and maximum, wrapping addition, wrapping subtraction, wrapping multiplication, and saturating addition and subtraction for five unsigned integer types |
+| `std::ascii` | ASCII character classification and case conversion |
+| `std::mem` | Swapping or replacing `Copy` values through exclusive borrows |
+| `std::bytes` | Explicit allocators, reusable byte buffers, bounds-checked indexing, range comparison, search, and bulk appends |
+| `std::collections` | Dynamic arrays and hash maps with scalar or string keys |
+| `std::io` | Standard stream handles, bulk reads, range writes, and short-write reporting |
+| `std::fs` | Opening files read-only by byte path, reading up to a limit, and explicit close |
+| `std::process` | Building argument lists, starting child processes by path, and waiting for them to exit |
+| `std::thread` | Starting native threads and waiting for their return values |
 
-[导入规则](docs/syntax.md#标准库) · [函数签名和返回值](stdlib/README.md)
+[Import rules](docs/syntax.md#standard-library) · [Function signatures and return values](stdlib/README.md)
 
-## 自举实验
+## Bootstrapping Experiment
 
-自举从一个用 Akrilogos 实现的词法分析器开始。Rust 编译器负责构建它，词法分析器通过标准库缓冲输入、扫描字节并写出记号。Linux x86-64 上可用 Clang 构建，再让词法分析器读取自己的源码。
+Bootstrapping starts with a lexer written in Akrilogos. The Rust compiler implementation builds it. The lexer uses the standard library to buffer input, scan bytes, and write tokens. On Linux x86-64, build the lexer with Clang and then feed it its own source code.
 
 ```bash
 cargo build
@@ -104,32 +104,36 @@ target/bootstrap-lexer < bootstrap/lexer.ak
 cargo test bootstrap_lexer_matches_the_rust_lexer
 ```
 
-输入为 UTF-8 源码，最多 2³²−2 字节。输出每行记录 `kind start end`，区间按字节计数且右端点不包含在内。类别 0 至 9 依次表示 EOF、标识符、生命周期、带类型的整数、关键字、箭头、路径分隔符、无效记号、C ABI 标记和注释。单字符符号使用其 ASCII 值。关键字和整数后缀可从源码区间取回，整数范围仍由类型检查负责。Rust 测试逐项比较记号类别和区间，语料包含自举词法分析器源码及词法边界用例。 [自举路线](docs/prototype-roadmap.md#阶段五-自举与自实现后端)
+The input is UTF-8 source code up to 2³²−2 bytes long. Each output line records `kind start end`, with byte offsets and an exclusive end. Kinds 0 through 9 represent EOF, identifiers, lifetimes, typed integers, keywords, arrows, path separators, invalid tokens, C ABI markers, and comments, respectively. Single-character symbols use their ASCII values. The source span provides the keyword text and integer suffix, while type checking validates integer ranges. The Rust test compares token kinds and spans one by one. Its corpus includes the bootstrap lexer's source and lexical edge cases. [Bootstrapping roadmap](docs/prototype-roadmap.md#phase-5-bootstrapping-and-a-self-implemented-backend)
 
-退出码 0 表示成功，1 表示读取失败，2 表示输入超出上限，3 表示分配失败，4 表示写入或刷新失败。
+Exit status 0 indicates success, 1 a read failure, 2 input beyond the limit, 3 an allocation failure, and 4 a write or flush failure.
 
-## 与 Rust、Go、Zig、C 对照的运行基准
+## Runtime Benchmarks Against Rust, Go, Zig, and C
 
-在装有 Python 3、Cargo、rustc、Clang、Go（含 cgo）和 Zig（含 LLVM 后端）的 Linux 主机上，从仓库根目录运行。
+Run the following from the repository root on a Linux host with Python 3, Cargo, rustc, Clang, Go (with cgo), and Zig (with an LLVM backend).
 
 ```bash
 python3 benchmarks/run.py
 python3 benchmarks/run.py --check
 ```
 
-四个用例分别测量整数递推、数据依赖的有界搜索、通过引用或指针更新状态，以及固定深度的树遍历。整数递推按 1024 步和 16 步合并仿射变换，搜索展开至 16 次尝试，树遍历按深度展开并合并最底层叶节点。Akrilogos 的状态更新用例还覆盖共享和可变借用、`Copy` 泛型及编译期布尔参数。 [Akrilogos 实现](benchmarks/kernels.ak) · [Rust 实现](benchmarks/kernels.rs) · [Go 实现](benchmarks/go/kernels.go) · [Zig 实现](benchmarks/kernels.zig) · [C 实现](benchmarks/kernels.c)
+The four cases measure integer recurrence, data-dependent bounded search, state updates through references or pointers, and fixed-depth tree traversal. The integer recurrence combines affine transformations in groups of 1,024 and 16 steps. The search unrolls up to 16 attempts. Tree traversal unrolls by depth and combines the leaves at the deepest level. The Akrilogos state update case also covers shared and mutable borrows, `Copy` generics, and a compile-time Boolean parameter. [Akrilogos implementation](benchmarks/kernels.ak) · [Rust implementation](benchmarks/kernels.rs) · [Go implementation](benchmarks/go/kernels.go) · [Zig implementation](benchmarks/kernels.zig) · [C implementation](benchmarks/kernels.c)
 
-脚本为 Akrilogos 生成 LLVM IR，并附加仅用于基准的入口。Akrilogos 和 C 使用 Clang 的 `-O3 -march=native`，Rust 使用 `-C opt-level=3 -C target-cpu=native`，Zig 使用 `-O ReleaseFast -mcpu=native -fllvm`，Go 使用工具链的默认优化与 CPU 目标。
+The script generates LLVM IR for Akrilogos and appends an entry point used only by the benchmark. Akrilogos and C use Clang's `-O3 -march=native`. Rust uses `-C opt-level=3 -C target-cpu=native`, Zig uses `-O ReleaseFast -mcpu=native -fllvm`, and Go uses its toolchain's default optimization and CPU target.
 
-脚本在同一进程内轮换调用顺序，五种实现使用相同的 `u32` 种子和轮数。每个用例按耗时最长的实现校准轮数，最多取 `u32` 的上限。表格报告各实现的耗时中位数、`AK / Rust` 比值及共同的校验值。计时涵盖内核及一次动态库调用，Go 的调用还经过 cgo。可用 `--samples`、`--target-ms` 和 `--seed` 调整采样，也可用 `--check` 单独运行固定校验向量。 [运行脚本](benchmarks/run.py)
+The script rotates the call order within the same process. All five implementations use the same `u32` seed and number of rounds. For each case, the script calibrates the round count using the slowest implementation, up to the maximum `u32` value. The table reports each implementation's median runtime, the `AK / Rust` ratio, and the shared verification value. Timing includes the kernel and one dynamic library call. The Go call also passes through cgo. Use `--samples`, `--target-ms`, and `--seed` to adjust sampling, or run only the fixed verification vectors with `--check`. [Benchmark script](benchmarks/run.py)
 
-### 内存占用和可执行文件大小
+### Memory Usage and Executable Size
 
 ```bash
 python3 benchmarks/run.py --footprint
 python3 benchmarks/run.py --footprint --check
 ```
 
-该模式还需要 `strip` 和 Linux 的 `/proc`。Akrilogos、Rust、Zig 和 C 共用同一份 C 输入输出驱动，Go 使用标准库实现相同的输入输出协议，并关闭 cgo 构建可执行文件。各语言沿用上述优化和 CPU 设置，文件大小按剥离符号后的 ELF 字节数统计。
+This mode also requires `strip` and Linux's `/proc`. Akrilogos, Rust, Zig, and C share a C I/O driver. Go implements the same I/O protocol with its standard library and builds the executable with cgo disabled. Each language uses the optimization and CPU settings above. File size is measured in bytes for the stripped ELF executable.
 
-每个样本启动一个独立进程，每项运行 250,000 轮并校验结果。脚本报告峰值驻留内存（`VmHWM`）和计算完成时的驻留内存（`smaps_rollup` 中的 `Rss`）的中位数，包含启动代码和驻留的共享库页面。
+Each sample starts a separate process, runs 250,000 rounds per case, and verifies the result. The script reports median peak resident memory (`VmHWM`) and median resident memory at the end of computation (`Rss` in `smaps_rollup`), including startup code and resident shared library pages.
+
+## License
+
+Akrilogos is licensed under the Apache License, Version 2.0. [Apache License, Version 2.0](LICENSE)

@@ -1,35 +1,35 @@
-# 构建与缓存
+# Builds and Caching
 
-模块是名称解析与接口发布的单位。函数是增量检查与代码生成的单位。构建系统记录每个任务实际读取的依赖，并沿依赖图传播变化。名称解析记录命名空间和查询结果，缺失名称的查询也形成依赖。冷构建、空构建和局部改动的测量见[原型路线](prototype-roadmap.md)。
+Modules are the unit of name resolution and interface publication. Functions are the unit of incremental checking and code generation. The build system records the dependencies each task actually reads and propagates changes through the dependency graph. Name resolution records the namespace and the result of each lookup, including lookups for missing names. Measurements for cold builds, no-op builds, and local edits are described in the [prototype roadmap](prototype-roadmap.md).
 
-## 失效规则
+## Invalidation Rules
 
-| 改动 | 重新计算的范围 |
+| Change | Work to recompute |
 | --- | --- |
-| 普通函数体变化 | 检查和生成该函数。链接产物在输入机器码改变时更新 |
-| 源码接口条目变化，包括效果上界、能力权限和返回来源 | 重新检查读取该条目的任务。重新计算受影响的导出条目，指纹变化时继续传播 |
-| 布局条目变化 | 重新生成读取该布局的函数或实例。布局参与语义判定的任务也记录该依赖 |
-| 可实例化定义变化 | 检查定义并重建引用它的实例。调用处的类型检查随源码接口变化失效 |
-| 发布 ABI 清单或导出实现变化 | 重新验证受影响的发布 ABI 条目和边界用例 |
+| Ordinary function body | Check the function and regenerate its code. Update linked artifacts if the input machine code changes |
+| Source interface entry, including an effect upper bound, capability permission, or return origin | Recheck tasks that read the entry. Recompute affected exports and continue propagating changes if their fingerprints change |
+| Layout entry | Regenerate functions or instances that read the layout. Tasks that use the layout to make semantic decisions also record this dependency |
+| Instantiable definition | Check the definition and rebuild instances that reference it. Invalidate type checking at call sites when the source interface changes |
+| Published ABI manifest or exported implementation | Reverify affected published ABI entries and boundary cases |
 
-默认关闭跨模块全局优化。显式启用跨模块内联等优化时，优化任务记录实际读取的函数体、契约和别名事实。由独占借用导出的别名信息限于已证明的作用范围和路径。构建模式可改变生成的机器码，函数的静态接受条件和可观察语义由同一语言契约确定。优化需要保留可观察的发散行为，依据已证明的终止信息使用后端的前进性假设。只要依赖无法精确确定，就重新计算可能受影响的任务。
+Global cross-module optimization is off by default. When optimizations such as cross-module inlining are explicitly enabled, optimization tasks record the function bodies, contracts, and aliasing facts they actually read. Aliasing information derived from exclusive borrows applies only to the scopes and paths for which it has been proven. Build modes may change the generated machine code. The same language contract determines static acceptance and observable semantics across modes. Optimizations must preserve observable divergence and use backend progress assumptions only where termination information has been proven. Whenever dependencies cannot be determined precisely, recompute all potentially affected tasks.
 
-## 产物和键
+## Artifacts and Keys
 
-缓存索引用规范化的任务输入计算键，以便跳过重复工作。产物按内容摘要寻址，索引记录任务键、依赖和对应的产物摘要。各类任务使用独立的键。复用已有记录前，使用当前快照重新核对记录中的依赖指纹和查询结果。
+The cache index derives keys from canonicalized task inputs so repeated work can be skipped. Artifacts are addressed by content digest. The index records task keys, dependencies, and corresponding artifact digests. Each task category has its own keys. Before reusing an existing record, check its dependency fingerprints and lookup results against the current snapshot.
 
-- **源码快照和解析。** 使用源码字节、语法版本和解析器版本。解析产生函数节点指纹与源码位置映射。仅改动位置的编辑可以复用后续语义结果。
-- **函数检查。** 使用函数 AST 指纹、检查器版本、语义与诊断选项和读取的接口条目指纹。可复用的诊断位置以函数节点为基准，输出时映射到当前源码快照。
-- **机器码和泛型实例。** 使用已检查 IR 或可实例化定义指纹、实例的类型与编译期值、读取的布局和内部符号信息、目标平台与 ABI、后端实现版本及代码生成选项。启用调试信息时纳入当前用于生成调试信息的源码映射。
-- **链接。** 使用有序目标文件与库摘要、链接器及版本、目标 ABI 和链接参数。
-- **发布 ABI 验证。** 使用发布清单、发布基线、导出实现的产物摘要、边界用例及验证工具版本。
+- **Source snapshots and parsing.** Use source bytes, the syntax version, and the parser version. Parsing produces function node fingerprints and source location maps. Edits that only change locations can reuse downstream semantic results.
+- **Function checking.** Use the function AST fingerprint, checker version, semantic and diagnostic options, and fingerprints of interface entries read. Reusable diagnostic locations are relative to function nodes and are mapped to the current source snapshot when reported.
+- **Machine code and generic instances.** Use the checked IR or the fingerprint of the instantiable definition, the instance's types and compile-time values, the layout and internal symbol information read, the target platform and ABI, the backend implementation version, and code generation options. When debug information is enabled, include the current source map used to generate it.
+- **Linking.** Use the ordered digests of object files and libraries, the linker and its version, the target ABI, and linker arguments.
+- **Published ABI verification.** Use the publication manifest, release baseline, artifact digests of exported implementations, boundary cases, and verification tool versions.
 
-缓存格式变更使用新命名空间。构建先将产物写入临时位置，核验摘要后原子发布，再提交索引。并发执行同一任务时可复用已发布的摘要。失败的任务只保留可定位的诊断，临时产物不得作为成功结果复用。
+Changes to the cache format use a new namespace. The build writes artifacts to a temporary location, verifies their digests, publishes them atomically, and then commits the index. Concurrent executions of the same task can reuse a published digest. Failed tasks retain only diagnostics with identifiable locations, and temporary artifacts must never be reused as successful results.
 
-## 自动回收
+## Automatic Cache Reclamation
 
-活动构建持有产物租约。工作区、项目锁文件和近期构建结果可作为回收根。容量或保留期达到阈值时，从根出发保留其可达产物，再回收未引用的对象。回收与发布协调，保护活动任务的输入及尚在发布的产物。诊断入口应报告占用、根和回收原因。
+Active builds hold leases on artifacts. Workspaces, project lockfiles, and recent build results can serve as roots for reclamation. When a capacity or retention threshold is reached, retain artifacts reachable from those roots and reclaim unreferenced objects. Coordinate reclamation with publication to protect inputs to active tasks and artifacts still being published. Diagnostic commands should report storage usage, roots, and reasons for reclamation.
 
-## 可重复构建
+## Reproducible Builds
 
-锁定源码、依赖、工具链、目标、选项及声明的环境输入后，规范 IR、目标文件和最终链接产物都要求字节一致。工具链的随机种子、时间输入和路径映射通过构建配置明确固定。对调试信息和构建标识采用稳定的编码。验收用例在两个独立构建目录中从空缓存构建并比较摘要，同时核对暖缓存产物与冷构建结果一致。
+With source, dependencies, toolchain, target, options, and declared environment inputs pinned, canonical IR, object files, and final linked artifacts must be byte-for-byte identical. The build configuration explicitly fixes toolchain random seeds, time inputs, and path mappings. Debug information and build identifiers use stable encodings. Acceptance cases build from empty caches in two independent build directories and compare digests. They also check that artifacts from a warm cache match the cold build results.
