@@ -92,13 +92,9 @@ struct Flow {
     continues: Option<Env>,
 }
 
-impl Flow {
-    fn next(env: Env) -> Self {
-        Self {
-            next: Some(env),
-            ..Self::default()
-        }
-    }
+enum StatementFlow {
+    Next,
+    Branch(Flow),
 }
 
 fn plain(name: &str) -> Type {
@@ -563,9 +559,14 @@ impl FunctionCheck<'_> {
         }
         let mut flow = Flow::default();
         let mut live = true;
+        let end = Self::block_end(block);
         for statement in &block.statements {
-            let mut result = self.statement(statement, &mut env, loop_depth, reachable && live);
-            let end = Self::block_end(block);
+            // Straight-line statements update the current environment in place.
+            let StatementFlow::Branch(mut result) =
+                self.statement(statement, &mut env, loop_depth, reachable && live)
+            else {
+                continue;
+            };
             if live {
                 for exit in [&mut result.breaks, &mut result.continues]
                     .into_iter()
@@ -584,7 +585,7 @@ impl FunctionCheck<'_> {
         }
         if live {
             if reachable {
-                self.check_exit(&env, depth, Self::block_end(block));
+                self.check_exit(&env, depth, end);
             }
             Self::leave(&mut env, depth, region);
             flow.next = Some(env);
@@ -598,7 +599,7 @@ impl FunctionCheck<'_> {
         env: &mut Env,
         loop_depth: usize,
         reachable: bool,
-    ) -> Flow {
+    ) -> StatementFlow {
         match stmt {
             Stmt::Bind {
                 name,
@@ -633,7 +634,7 @@ impl FunctionCheck<'_> {
                 if reachable {
                     self.check_exit(env, 0, *span);
                 }
-                return Flow::default();
+                return StatementFlow::Branch(Flow::default());
             }
             Stmt::Expr(expr) => {
                 if let Some(info) = self.expr(env, expr, reachable) {
@@ -653,17 +654,19 @@ impl FunctionCheck<'_> {
                 ] {
                     self.merge(slot, other, Self::block_end(no), reachable);
                 }
-                return left;
+                return StatementFlow::Branch(left);
             }
             Stmt::Match { value, arms, span } => {
                 let Some(info) = self.expr(env, value, reachable) else {
-                    return Flow::next(env.clone());
+                    return StatementFlow::Next;
                 };
                 let Type::Enum { id, .. } = info.ty else {
                     self.error(value.span, "T004", "match requires an enum value");
-                    return Flow::next(env.clone());
+                    return StatementFlow::Next;
                 };
-                return self.match_arms(env, id, arms, *span, loop_depth, reachable);
+                return StatementFlow::Branch(
+                    self.match_arms(env, id, arms, *span, loop_depth, reachable),
+                );
             }
             Stmt::Loop(body) => {
                 let mut entry = env.clone();
@@ -675,10 +678,10 @@ impl FunctionCheck<'_> {
                     self.merge(&mut header, flow.next, end, reachable);
                     let header = header.unwrap();
                     if header == entry || !reachable {
-                        return Flow {
+                        return StatementFlow::Branch(Flow {
                             next: flow.breaks,
                             ..Flow::default()
-                        };
+                        });
                     }
                     entry = header;
                 }
@@ -688,21 +691,29 @@ impl FunctionCheck<'_> {
                 body,
                 span,
             } => {
-                if self.visible_lifetime(env, lifetime) {
+                let region = if self.visible_lifetime(env, lifetime) {
                     self.error(*span, "N001", format!("duplicate lifetime `'{lifetime}`"));
-                    return self.block(body, env.clone(), loop_depth, None, reachable);
-                }
-                return self.block(body, env.clone(), loop_depth, Some(lifetime), reachable);
+                    None
+                } else {
+                    Some(lifetime.as_str())
+                };
+                return StatementFlow::Branch(self.block(
+                    body,
+                    env.clone(),
+                    loop_depth,
+                    region,
+                    reachable,
+                ));
             }
             Stmt::Break(span) | Stmt::Continue(span) => {
                 if loop_depth == 0 {
                     self.error(*span, "T003", "loop jump outside a loop");
-                    return Flow::next(env.clone());
+                    return StatementFlow::Next;
                 }
                 if reachable {
                     self.check_exit(env, loop_depth, *span);
                 }
-                return if matches!(stmt, Stmt::Break(_)) {
+                return StatementFlow::Branch(if matches!(stmt, Stmt::Break(_)) {
                     Flow {
                         breaks: Some(env.clone()),
                         ..Flow::default()
@@ -712,10 +723,10 @@ impl FunctionCheck<'_> {
                         continues: Some(env.clone()),
                         ..Flow::default()
                     }
-                };
+                });
             }
         }
-        Flow::next(env.clone())
+        StatementFlow::Next
     }
 
     fn match_arms(

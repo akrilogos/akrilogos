@@ -3,11 +3,20 @@ use std::{
     io::ErrorKind,
     path::{Path, PathBuf},
     process::{self, Command},
+    thread,
 };
 
 use akrilogos::CompileMode;
 
-use crate::{load_project, USAGE};
+use crate::{
+    load_project,
+    native_adapter::{fingerprint, optimization_flag, Fingerprint},
+    USAGE,
+};
+
+type NativeAdapter = (&'static str, bool, bool, Fingerprint, &'static [u8]);
+
+const NATIVE_ADAPTERS: &[NativeAdapter] = include!(concat!(env!("OUT_DIR"), "/native_adapters.rs"));
 
 pub(super) fn run(args: &[String]) -> Result<u8, String> {
     let mut mode = CompileMode::Executable;
@@ -63,7 +72,7 @@ pub(super) fn run(args: &[String]) -> Result<u8, String> {
 
     let source_path = Path::new(source);
     let output = output.unwrap_or_else(|| default_output(source_path, mode));
-    let mut c_sources = c_sources
+    let c_sources = c_sources
         .iter()
         .map(|path| resolve(path))
         .collect::<Result<Vec<_>, _>>()?;
@@ -97,24 +106,33 @@ pub(super) fn run(args: &[String]) -> Result<u8, String> {
     let artifact = match mode {
         CompileMode::Module => ir_path,
         CompileMode::Executable => {
-            for (name, source) in project.native_sources() {
-                let path = scratch.0.join(name);
-                fs::write(&path, source).map_err(|error| format!("writing {name}: {error}"))?;
-                c_sources.push(path);
+            let adapters = project.native_sources().collect::<Vec<_>>();
+            for &(name, source) in &adapters {
+                fs::write(scratch.0.join(name), source)
+                    .map_err(|error| format!("writing {name}: {error}"))?;
             }
+            let pthread = project.needs_pthreads();
+            let precompiled = precompiled_adapters(&scratch.0, &adapters, release, pthread);
             let executable = scratch
                 .0
                 .join(format!("program{}", env::consts::EXE_SUFFIX));
             let mut clang = Command::new("clang");
-            if project.needs_pthreads() {
+            if pthread {
                 clang.arg("-pthread");
             }
             clang
-                .arg(if release { "-O2" } else { "-O0" })
+                .arg(optimization_flag(release))
                 .args(["-Wno-override-module", "-x", "ir"])
                 .arg(&ir_path);
             if !c_sources.is_empty() {
                 clang.args(["-x", "c"]).args(&c_sources);
+            }
+            if let Some(objects) = precompiled {
+                clang.args(["-x", "none"]).args(objects);
+            } else if !adapters.is_empty() {
+                clang
+                    .args(["-x", "c"])
+                    .args(adapters.iter().map(|(name, _)| scratch.0.join(name)));
             }
             clang.args(libraries.iter().map(|library| format!("-l{library}")));
             if project.needs_libm() && !libraries.contains(&"m") {
@@ -135,6 +153,52 @@ pub(super) fn run(args: &[String]) -> Result<u8, String> {
     // Publish only after the entire build has succeeded.
     fs::rename(artifact, &output).map_err(|error| format!("{}: {error}", output.display()))?;
     Ok(0)
+}
+
+fn precompiled_adapters(
+    directory: &Path,
+    adapters: &[(&str, &str)],
+    release: bool,
+    pthread: bool,
+) -> Option<Vec<PathBuf>> {
+    if adapters.is_empty() {
+        return None;
+    }
+    let objects = adapters
+        .iter()
+        .map(|(name, _)| {
+            NATIVE_ADAPTERS
+                .iter()
+                .find(|(source, optimized, threaded, _, _)| {
+                    source == name && *optimized == release && *threaded == pthread
+                })
+        })
+        .collect::<Option<Vec<_>>>()?;
+
+    thread::scope(|scope| {
+        let probes = objects
+            .iter()
+            .map(|&&(name, _, _, key, _)| {
+                scope.spawn(move || {
+                    fingerprint(directory, name, release, pthread, |_| {}) == Some(key)
+                })
+            })
+            .collect::<Vec<_>>();
+        // Join every probe before selecting the compilation path.
+        probes.into_iter().fold(true, |matched, probe| {
+            probe.join().unwrap_or(false) && matched
+        })
+    })
+    .then_some(())?;
+
+    objects
+        .into_iter()
+        .map(|(name, _, _, _, object)| {
+            let path = directory.join(name).with_extension("o");
+            fs::write(&path, object).ok()?;
+            Some(path)
+        })
+        .collect()
 }
 
 fn default_output(source: &Path, mode: CompileMode) -> PathBuf {
@@ -225,6 +289,53 @@ fn read['r, T: Copy](view: &'r T) -> T {
     return copy(*view);
 }
 "#;
+
+    #[test]
+    fn bundled_objects_match_clang_and_reject_changed_sources() {
+        let dir = BuildDir::new(&env::temp_dir()).unwrap();
+        let source = dir.0.join("hello.ak");
+        fs::write(&source, include_str!("../examples/hello.ak")).unwrap();
+        let project = akrilogos::Project::load(&source).unwrap();
+        let adapters = project.native_sources().collect::<Vec<_>>();
+        for &(name, text) in &adapters {
+            fs::write(dir.0.join(name), text).unwrap();
+        }
+        let ir = dir.0.join("program.ll");
+        fs::write(&ir, project.compile(CompileMode::Executable).unwrap()).unwrap();
+        let adapter = dir.0.join(adapters[0].0);
+        for release in [false, true] {
+            let Some(objects) = precompiled_adapters(&dir.0, &adapters, release, false) else {
+                continue; // The current Clang installation cannot use the bundle.
+            };
+            let link = |name: &str, input: &str, adapter: &Path| {
+                let output = dir.0.join(name);
+                assert!(Command::new("clang")
+                    .args([
+                        optimization_flag(release),
+                        "-Wno-override-module",
+                        "-x",
+                        "ir"
+                    ])
+                    .arg(&ir)
+                    .args(["-x", input])
+                    .arg(adapter)
+                    .arg("-o")
+                    .arg(&output)
+                    .status()
+                    .unwrap()
+                    .success());
+                fs::read(output).unwrap()
+            };
+            assert_eq!(
+                link("bundled", "none", &objects[0]),
+                link("compiled", "c", &adapter)
+            );
+        }
+        fs::write(adapter, "int changed;").unwrap();
+        for release in [false, true] {
+            assert!(precompiled_adapters(&dir.0, &adapters, release, false).is_none());
+        }
+    }
 
     #[test]
     fn emits_ir_and_runs_native_builds() {

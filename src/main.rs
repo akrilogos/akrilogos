@@ -9,6 +9,7 @@ use std::{
 };
 
 mod build;
+mod native_adapter;
 
 const USAGE: &str = "usage: akrilogos check [--json] <file>\n       akrilogos build [--release] [--c-source <path>]... [--link-lib <name>]... [-o <output>] <file>\n       akrilogos build --emit-llvm [-o <output>] <file>\n       akrilogos fmt <file>\n       akrilogos snapshot <file>\n       akrilogos replay <snapshot.json>";
 

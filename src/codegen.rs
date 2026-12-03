@@ -314,11 +314,68 @@ fn float_integer_type(ty: IrType) -> Option<IrType> {
     }
 }
 
+fn collect_borrowed_names<'a>(block: &'a Block, names: &mut BTreeSet<&'a str>) {
+    fn visit_expr<'a>(expr: &'a Expr, names: &mut BTreeSet<&'a str>) {
+        match &expr.kind {
+            ExprKind::Borrow { name, .. } => {
+                names.insert(name);
+            }
+            ExprKind::Call { args, .. } => {
+                for arg in args {
+                    visit_expr(&arg.value, names);
+                }
+            }
+            ExprKind::Variant {
+                payload: Some(payload),
+                ..
+            } => visit_expr(payload, names),
+            _ => {}
+        }
+    }
+
+    for stmt in &block.statements {
+        match stmt {
+            Stmt::Bind { value, .. }
+            | Stmt::Assign { value, .. }
+            | Stmt::Return(value, _)
+            | Stmt::Expr(value) => visit_expr(value, names),
+            Stmt::If { condition, yes, no } => {
+                visit_expr(condition, names);
+                collect_borrowed_names(yes, names);
+                collect_borrowed_names(no, names);
+            }
+            Stmt::Match { value, arms, .. } => {
+                visit_expr(value, names);
+                for arm in arms {
+                    collect_borrowed_names(&arm.body, names);
+                }
+            }
+            Stmt::Loop(body) | Stmt::Region { body, .. } => collect_borrowed_names(body, names),
+            Stmt::Break(_) | Stmt::Continue(_) => {}
+        }
+    }
+}
+
 #[derive(Clone)]
-struct Slot<'a> {
+struct Local<'a> {
     ty: IrType,
-    address: String,
+    storage: Storage,
     target: Option<&'a str>,
+}
+
+#[derive(Clone)]
+enum Storage {
+    Value(String),
+    Stack(String),
+}
+
+impl Storage {
+    fn address(&self) -> &str {
+        match self {
+            Self::Stack(address) => address,
+            Self::Value(_) => unreachable!("addressable locals must have a stack slot"),
+        }
+    }
 }
 
 struct LoopTargets {
@@ -332,7 +389,8 @@ struct FunctionIr<'a, 'm> {
     function: &'a Function,
     types: BTreeMap<&'a str, &'a str>,
     constants: BTreeMap<&'a str, u64>,
-    scopes: Vec<BTreeMap<&'a str, Slot<'a>>>,
+    scopes: Vec<BTreeMap<&'a str, Local<'a>>>,
+    borrowed_names: BTreeSet<&'a str>,
     loops: Vec<LoopTargets>,
     allocas: String,
     body: String,
@@ -357,6 +415,7 @@ impl<'a, 'm> FunctionIr<'a, 'm> {
                 .zip(instance.constants.iter().copied())
                 .collect(),
             scopes: vec![BTreeMap::new()],
+            borrowed_names: BTreeSet::new(),
             loops: Vec::new(),
             allocas: String::new(),
             body: String::new(),
@@ -367,23 +426,23 @@ impl<'a, 'm> FunctionIr<'a, 'm> {
 
     fn emit(mut self, id: usize, ir: &mut String) {
         let result = self.local_type(&self.function.result);
+        let body = self.function.body.as_ref().unwrap();
+        // A borrow also makes same-named locals in disjoint scopes addressable.
+        collect_borrowed_names(body, &mut self.borrowed_names);
         let mut params = Vec::new();
         for param in &self.function.params {
-            let slot = self.bind(&param.name, &param.ty);
+            let ty = self.local_type(&param.ty);
             let value = if param.comptime {
-                Value::constant(slot.ty, self.constants[param.name.as_str()])
+                Value::constant(ty, self.constants[param.name.as_str()])
             } else {
                 let operand = format!("%arg{}", params.len());
-                params.push(format!("{} {operand}", slot.ty));
-                Value {
-                    ty: slot.ty,
-                    operand,
-                }
+                params.push(format!("{ty} {operand}"));
+                Value { ty, operand }
             };
-            self.store(&slot.address, &value);
+            self.bind(&param.name, &param.ty, value, false);
         }
         assert!(
-            !self.block(self.function.body.as_ref().unwrap()),
+            !self.block(body),
             "checked function must terminate its blocks"
         );
         writeln!(
@@ -398,12 +457,12 @@ impl<'a, 'm> FunctionIr<'a, 'm> {
         writeln!(ir, "}}\n").unwrap();
     }
 
-    fn bind(&mut self, name: &'a str, ty: &'a Type) -> Slot<'a> {
+    fn bind(&mut self, name: &'a str, ty: &'a Type, value: Value, mutable: bool) {
         let target = match ty {
             Type::Ref { target, .. } => Some(resolve_type(&self.types, &target.name)),
             _ => None,
         };
-        self.bind_slot(name, self.local_type(ty), target)
+        self.bind_local(name, value, target, mutable)
     }
 
     fn local_type(&self, ty: &Type) -> IrType {
@@ -415,24 +474,48 @@ impl<'a, 'm> FunctionIr<'a, 'm> {
         )
     }
 
-    fn bind_slot(&mut self, name: &'a str, ty: IrType, target: Option<&'a str>) -> Slot<'a> {
-        let slot = Slot {
-            ty,
-            address: self.fresh_value(),
-            target,
+    fn bind_local(&mut self, name: &'a str, value: Value, target: Option<&'a str>, mutable: bool) {
+        let storage = if mutable || self.borrowed_names.contains(name) {
+            let address = self.fresh_value();
+            // Reserve stack slots in the entry block, including locals used in loops.
+            writeln!(self.allocas, "  {address} = alloca {}", value.ty).unwrap();
+            self.store(&address, &value);
+            Storage::Stack(address)
+        } else {
+            Storage::Value(value.operand)
         };
-        // Reserve stack slots in the entry block, including locals used in loops.
-        writeln!(self.allocas, "  {} = alloca {}", slot.address, slot.ty).unwrap();
-        self.scopes.last_mut().unwrap().insert(name, slot.clone());
-        slot
+        self.scopes.last_mut().unwrap().insert(
+            name,
+            Local {
+                ty: value.ty,
+                storage,
+                target,
+            },
+        );
     }
 
-    fn binding(&self, name: &str) -> &Slot<'a> {
+    fn binding(&self, name: &str) -> &Local<'a> {
         self.scopes
             .iter()
             .rev()
             .find_map(|scope| scope.get(name))
             .unwrap()
+    }
+
+    fn read_local(&mut self, name: &str) -> Value {
+        let local = self.binding(name).clone();
+        match local.storage {
+            Storage::Value(operand) => Value {
+                ty: local.ty,
+                operand,
+            },
+            Storage::Stack(address) => self.load(local.ty, &address),
+        }
+    }
+
+    fn dereference(&mut self, name: &str) -> (IrType, String) {
+        let ty = scalar_type(self.binding(name).target.unwrap());
+        (ty, self.read_local(name).operand)
     }
 
     fn fresh_value(&mut self) -> String {
@@ -485,18 +568,6 @@ impl<'a, 'm> FunctionIr<'a, 'm> {
         .unwrap();
     }
 
-    fn place(&mut self, place: &Place) -> (IrType, String) {
-        let slot = self.binding(&place.name).clone();
-        if place.deref {
-            (
-                scalar_type(slot.target.unwrap()),
-                self.load("ptr", &slot.address).operand,
-            )
-        } else {
-            (slot.ty, slot.address)
-        }
-    }
-
     fn fresh_label(&mut self) -> usize {
         let label = self.next_label;
         self.next_label += 1;
@@ -527,15 +598,22 @@ impl<'a, 'm> FunctionIr<'a, 'm> {
     fn statement(&mut self, stmt: &'a Stmt) -> bool {
         match stmt {
             Stmt::Bind {
-                name, ty, value, ..
+                name,
+                ty,
+                value,
+                mutable,
+                ..
             } => {
                 let value = self.expr(value);
-                let slot = self.bind(name, ty);
-                self.store(&slot.address, &value);
+                self.bind(name, ty, value, *mutable);
             }
             Stmt::Assign { place, value } => {
                 let value = self.expr(value);
-                let (_, address) = self.place(place);
+                let address = if place.deref {
+                    self.dereference(&place.name).1
+                } else {
+                    self.binding(&place.name).storage.address().to_owned()
+                };
                 self.store(&address, &value);
             }
             Stmt::Return(expr, _) => {
@@ -648,8 +726,7 @@ impl<'a, 'm> FunctionIr<'a, 'm> {
                     format_args!("extractvalue {TAGGED_VALUE} {}, 1", value.operand),
                 );
                 let payload = self.unpack_scalar(payload, ty);
-                let slot = self.bind_slot(binding, ty, None);
-                self.store(&slot.address, &payload);
+                self.bind_local(binding, payload, None, false);
             }
             if self.block(&arm.body) {
                 self.jump(join);
@@ -686,17 +763,14 @@ impl<'a, 'm> FunctionIr<'a, 'm> {
                     operand: format!("@ak.{id}"),
                 }
             }
-            ExprKind::Copy(place) => {
-                let (ty, address) = self.place(place);
+            ExprKind::Copy(place) if place.deref => {
+                let (ty, address) = self.dereference(&place.name);
                 self.load(ty, &address)
             }
-            ExprKind::Move(name) => {
-                let slot = self.binding(name).clone();
-                self.load(slot.ty, &slot.address)
-            }
+            ExprKind::Copy(Place { name, .. }) | ExprKind::Move(name) => self.read_local(name),
             ExprKind::Borrow { name, .. } => Value {
                 ty: "ptr",
-                operand: self.binding(name).address.clone(),
+                operand: self.binding(name).storage.address().to_owned(),
             },
             ExprKind::Call {
                 name,

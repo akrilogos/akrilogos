@@ -25,12 +25,17 @@ impl<'a> Parser<'a> {
     fn span(&self) -> Span {
         self.tokens[self.pos].span
     }
-    fn bump(&mut self) -> Token {
-        let token = self.tokens[self.pos].clone();
-        if token.kind != TokenKind::Eof {
+    fn bump(&mut self) -> &mut TokenKind {
+        let kind = &mut self.tokens[self.pos].kind;
+        if *kind != TokenKind::Eof {
             self.pos += 1;
         }
-        token
+        kind
+    }
+
+    fn take_kind(&mut self) -> TokenKind {
+        // Consumed tokens still supply spans to since().
+        std::mem::replace(self.bump(), TokenKind::Invalid)
     }
 
     fn since(&self, start: Span) -> Span {
@@ -73,23 +78,23 @@ impl<'a> Parser<'a> {
     }
 
     fn ident(&mut self) -> Option<String> {
-        if let TokenKind::Ident(name) = self.peek() {
-            let name = name.clone();
-            self.bump();
-            Some(name)
-        } else {
-            self.error("expected identifier")
+        if !matches!(self.peek(), TokenKind::Ident(_)) {
+            return self.error("expected identifier");
         }
+        let TokenKind::Ident(name) = self.take_kind() else {
+            unreachable!()
+        };
+        Some(name)
     }
 
     fn lifetime(&mut self) -> Option<String> {
-        if let TokenKind::Lifetime(name) = self.peek() {
-            let name = name.clone();
-            self.bump();
-            Some(name)
-        } else {
-            self.error("expected lifetime")
+        if !matches!(self.peek(), TokenKind::Lifetime(_)) {
+            return self.error("expected lifetime");
         }
+        let TokenKind::Lifetime(name) = self.take_kind() else {
+            unreachable!()
+        };
+        Some(name)
     }
 
     fn list<T>(
@@ -345,7 +350,7 @@ impl<'a> Parser<'a> {
         let start = self.span();
         let statement = match self.peek() {
             TokenKind::Keyword("let" | "var") => {
-                let mutable = self.bump().kind == TokenKind::Keyword("var");
+                let mutable = *self.bump() == TokenKind::Keyword("var");
                 let name = self.ident()?;
                 self.symbol(':')?;
                 let ty = self.ty()?;
@@ -364,7 +369,7 @@ impl<'a> Parser<'a> {
                 Stmt::Return(self.expr()?, start)
             }
             TokenKind::Keyword("break" | "continue") => {
-                if self.bump().kind == TokenKind::Keyword("break") {
+                if *self.bump() == TokenKind::Keyword("break") {
                     Stmt::Break(start)
                 } else {
                     Stmt::Continue(start)
@@ -477,7 +482,7 @@ impl<'a> Parser<'a> {
                 ExprKind::ThreadEntry(self.ident()?)
             }
             TokenKind::Keyword("copy" | "move") => {
-                let copy = self.bump().kind == TokenKind::Keyword("copy");
+                let copy = *self.bump() == TokenKind::Keyword("copy");
                 self.symbol('(')?;
                 let kind = if copy {
                     ExprKind::Copy(self.place()?)
@@ -488,7 +493,7 @@ impl<'a> Parser<'a> {
                 kind
             }
             TokenKind::Keyword("borrow" | "borrow_mut") => {
-                let mutable = self.bump().kind == TokenKind::Keyword("borrow_mut");
+                let mutable = *self.bump() == TokenKind::Keyword("borrow_mut");
                 self.symbol('[')?;
                 let lifetime = self.lifetime()?;
                 self.symbol(']')?;
@@ -527,33 +532,20 @@ impl<'a> Parser<'a> {
                     args: self.list(')', true, Self::arg)?,
                 }
             }
-            TokenKind::Integer { digits, ty } => {
-                let kind = ExprKind::Integer {
-                    digits: digits.clone(),
-                    ty: ty.clone(),
-                };
-                self.bump();
-                kind
-            }
-            TokenKind::Float { number, ty } => {
-                let kind = ExprKind::Float {
-                    number: number.clone(),
-                    ty,
-                };
-                self.bump();
-                kind
-            }
-            TokenKind::StringLiteral(text) => {
-                let kind = ExprKind::StringLiteral(text.clone());
-                self.bump();
-                kind
+            TokenKind::Integer { .. } | TokenKind::Float { .. } | TokenKind::StringLiteral(_) => {
+                match self.take_kind() {
+                    TokenKind::Integer { digits, ty } => ExprKind::Integer { digits, ty },
+                    TokenKind::Float { number, ty } => ExprKind::Float { number, ty },
+                    TokenKind::StringLiteral(text) => ExprKind::StringLiteral(text),
+                    _ => unreachable!(),
+                }
             }
             TokenKind::CAbi => {
                 self.bump();
                 ExprKind::StringLiteral("c".into())
             }
             TokenKind::Keyword("true" | "false") => {
-                ExprKind::Bool(self.bump().kind == TokenKind::Keyword("true"))
+                ExprKind::Bool(*self.bump() == TokenKind::Keyword("true"))
             }
             TokenKind::Keyword("unit") => {
                 self.bump();
