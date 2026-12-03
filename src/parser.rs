@@ -303,18 +303,29 @@ impl<'a> Parser<'a> {
 
     fn ty(&mut self) -> Option<Type> {
         if self.eat(TokenKind::Keyword("own")) {
-            return Some(Type::Own(self.ident()?));
+            let name = self.ident()?;
+            return Some(Type::Own(self.type_name(name)?));
         }
         if self.eat(TokenKind::Symbol('&')) {
             let lifetime = self.lifetime()?;
             let mutable = self.eat(TokenKind::Keyword("mut"));
+            let name = self.plain_type()?;
             return Some(Type::Ref {
                 lifetime,
                 mutable,
-                target: self.plain_type()?,
+                target: self.type_name(name)?,
             });
         }
         Some(Type::Plain(self.plain_type()?))
+    }
+
+    fn type_name(&mut self, name: String) -> Option<TypeName> {
+        let args = if self.eat(TokenKind::Symbol('[')) {
+            self.list(']', false, Self::plain_type)?
+        } else {
+            Vec::new()
+        };
+        Some(TypeName { name, args })
     }
 
     fn block(&mut self) -> Option<Block> {
@@ -461,6 +472,10 @@ impl<'a> Parser<'a> {
     fn expr(&mut self) -> Option<Expr> {
         let start = self.span();
         let kind = match self.peek() {
+            TokenKind::Symbol('&') => {
+                self.bump();
+                ExprKind::ThreadEntry(self.ident()?)
+            }
             TokenKind::Keyword("copy" | "move") => {
                 let copy = self.bump().kind == TokenKind::Keyword("copy");
                 self.symbol('(')?;

@@ -56,3 +56,59 @@ pub fn get_byte['r](buffer: &'r ByteBuffer, offset: u32) -> ByteAt effects(forei
         return ByteAt::Byte(copy(result));
     }
 }
+
+pub enum ByteRangeComparison { Equal, NotEqual, OutOfBounds }
+
+pub enum FindByte { Found(u32), NotFound, OutOfBounds, InvalidByte }
+
+pub enum AppendBytes { Complete, OutOfBounds, LimitExceeded, AllocationFailed }
+
+extern "c" fn ak_std_equal_byte_ranges['l, 'r](left: &'l ByteBuffer, left_offset: u32, right: &'r ByteBuffer, right_offset: u32, count: u32) -> u32 effects(foreign);
+extern "c" fn ak_std_find_byte['b, 'o](buffer: &'b ByteBuffer, offset: u32, count: u32, byte: u32, found_offset: &'o mut u32) -> u32 effects(foreign);
+extern "c" fn ak_std_append_bytes['d, 'a, 's](destination: &'d mut ByteBuffer, allocator: &'a Allocator, source: &'s ByteBuffer, offset: u32, count: u32) -> u32 effects(allocate, foreign);
+
+pub fn equal_byte_ranges['l, 'r](left: &'l ByteBuffer, left_offset: u32, right: &'r ByteBuffer, right_offset: u32, count: u32) -> ByteRangeComparison effects(foreign) {
+    let status: u32 = ak_std_equal_byte_ranges['l, 'r](copy(left), copy(left_offset), copy(right), copy(right_offset), copy(count));
+    if primitive_eq_u32(copy(status), 0u32) {
+        return ByteRangeComparison::Equal;
+    } else {}
+    if primitive_eq_u32(copy(status), 1u32) {
+        return ByteRangeComparison::NotEqual;
+    } else {
+        return ByteRangeComparison::OutOfBounds;
+    }
+}
+
+pub fn find_byte['b](buffer: &'b ByteBuffer, offset: u32, count: u32, byte: u32) -> FindByte effects(foreign) {
+    var found_offset: u32 = 0u32;
+    var status: u32 = 0u32;
+    region 'out {
+        status = ak_std_find_byte['b, 'out](copy(buffer), copy(offset), copy(count), copy(byte), borrow_mut['out](found_offset));
+    }
+    if primitive_eq_u32(copy(status), 0u32) {
+        return FindByte::Found(copy(found_offset));
+    } else {}
+    if primitive_eq_u32(copy(status), 1u32) {
+        return FindByte::NotFound;
+    } else {}
+    if primitive_eq_u32(copy(status), 2u32) {
+        return FindByte::OutOfBounds;
+    } else {
+        return FindByte::InvalidByte;
+    }
+}
+
+pub fn append_bytes['d, 'a, 's](destination: &'d mut ByteBuffer, allocator: &'a Allocator, source: &'s ByteBuffer, offset: u32, count: u32) -> AppendBytes effects(allocate, foreign) {
+    let status: u32 = ak_std_append_bytes['d, 'a, 's](move(destination), copy(allocator), copy(source), copy(offset), copy(count));
+    if primitive_eq_u32(copy(status), 0u32) {
+        return AppendBytes::Complete;
+    } else {}
+    if primitive_eq_u32(copy(status), 1u32) {
+        return AppendBytes::OutOfBounds;
+    } else {}
+    if primitive_eq_u32(copy(status), 2u32) {
+        return AppendBytes::LimitExceeded;
+    } else {
+        return AppendBytes::AllocationFailed;
+    }
+}

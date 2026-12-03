@@ -40,6 +40,8 @@ const EFFECTS: &[&str] = &[
     "io",
     "nondeterministic",
     "release",
+    "spawn",
+    "sync",
 ];
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -126,7 +128,10 @@ pub(crate) fn check_functions(
     diagnostics: &mut Diagnostics,
 ) {
     for decl in &functions.enums {
-        if scalar(&decl.name) || options.resource_types.contains(&decl.name) {
+        if scalar(&decl.name)
+            || decl.name == "ThreadEntry"
+            || options.resource_types.contains(&decl.name)
+        {
             diagnostics.push(Diagnostic::error(
                 decl.span,
                 "N001",
@@ -204,17 +209,29 @@ impl FunctionCheck<'_> {
         })
     }
 
+    fn resource_type(&self, ty: &TypeName) -> bool {
+        let arity = match ty.name.as_str() {
+            "ArrayList" | "StringHashMap" => 1,
+            "HashMap" => 2,
+            _ => 0,
+        };
+        self.options.resource_types.contains(&ty.name)
+            && ty.args.len() == arity
+            && ty.args.iter().all(|arg| self.copy_type(arg))
+    }
+
     fn check_type(&mut self, env: &Env, ty: &Type, span: Span) -> bool {
         let valid = match ty {
             Type::Plain(name) => {
-                self.copy_type(name)
+                name == "ThreadEntry"
+                    || self.copy_type(name)
                     || self
                         .functions
                         .find_enum(self.function.span.file, name)
                         .is_some()
             }
             Type::Enum { .. } => true,
-            Type::Own(name) => self.options.resource_types.contains(name),
+            Type::Own(name) => self.resource_type(name),
             Type::Ref {
                 lifetime, target, ..
             } => {
@@ -222,7 +239,8 @@ impl FunctionCheck<'_> {
                     self.error(span, "B001", format!("unknown lifetime `'{lifetime}`"));
                     return false;
                 }
-                self.copy_type(target) || self.options.resource_types.contains(target)
+                (target.args.is_empty() && self.copy_type(&target.name))
+                    || self.resource_type(target)
             }
         };
         if !valid {
@@ -246,6 +264,7 @@ impl FunctionCheck<'_> {
                 ),
                 Formal::Type { name, bound } => {
                     if scalar(name)
+                        || name == "ThreadEntry"
                         || self.options.resource_types.contains(name)
                         || self.functions.find_enum(function.span.file, name).is_some()
                         || !types.insert(name)
@@ -359,10 +378,12 @@ impl FunctionCheck<'_> {
                 "`main` is reserved for the native entry point",
             );
         }
-        if function
-            .formals
-            .iter()
-            .any(|formal| matches!(formal, Formal::Type { .. }))
+        let standard = self.functions.is_standard(function.span.file);
+        if !standard
+            && function
+                .formals
+                .iter()
+                .any(|formal| matches!(formal, Formal::Type { .. }))
         {
             self.error(
                 function.span,
@@ -371,18 +392,21 @@ impl FunctionCheck<'_> {
             );
         }
         // Only compiler-supplied adapters may transfer native resource handles.
-        let standard = self.functions.is_standard(function.span.file);
         for param in &function.params {
-            let byte_ref =
-                matches!(&param.ty, Type::Ref { mutable: false, target, .. } if target == "u8");
+            let byte_ref = matches!(&param.ty, Type::Ref { mutable: false, target, .. } if target.name == "u8" && target.args.is_empty());
             let resource = standard
                 && match &param.ty {
-                    Type::Own(name) | Type::Ref { target: name, .. } => {
-                        self.options.resource_types.contains(name)
-                    }
+                    Type::Own(name) | Type::Ref { target: name, .. } => self.resource_type(name),
                     Type::Plain(_) | Type::Enum { .. } => false,
                 };
-            if param.comptime || !(integer(&param.ty) || byte_ref || resource) {
+            let scalar_output = standard
+                && matches!(&param.ty, Type::Ref { mutable: true, target, .. } if matches!(target.name.as_str(), "u32" | "u64") && target.args.is_empty());
+            let thread_entry = standard
+                && function.name == "ak_std_spawn_thread"
+                && param.ty == plain("ThreadEntry");
+            if param.comptime
+                || !(integer(&param.ty) || byte_ref || resource || scalar_output || thread_entry)
+            {
                 self.error(
                     param.span,
                     "C002",
@@ -390,8 +414,8 @@ impl FunctionCheck<'_> {
                 );
             }
         }
-        let owned_result = standard
-            && matches!(&function.result, Type::Own(name) if self.options.resource_types.contains(name));
+        let owned_result =
+            standard && matches!(&function.result, Type::Own(name) if self.resource_type(name));
         if !(integer(&function.result) || function.result == plain("unit") || owned_result) {
             self.error(
                 function.span,
@@ -843,9 +867,9 @@ impl FunctionCheck<'_> {
                 ..
             } = &binding.ty
             {
-                if self.copy_type(target) {
+                if target.args.is_empty() && self.copy_type(&target.name) {
                     if let Some(value) = &value {
-                        self.require(value, &plain(target), value_span);
+                        self.require(value, &plain(&target.name), value_span);
                     }
                     return;
                 }
@@ -890,6 +914,24 @@ impl FunctionCheck<'_> {
     fn expr(&mut self, env: &mut Env, expr: &Expr, reachable: bool) -> Option<Value> {
         let span = expr.span;
         match &expr.kind {
+            ExprKind::ThreadEntry(name) => {
+                let Some(index) = self.functions.find(self.function.span.file, name) else {
+                    self.error(span, "N001", format!("unknown function `{name}`"));
+                    return None;
+                };
+                let function = self.functions.definitions[index];
+                if function.body.is_some()
+                    && function.formals.is_empty()
+                    && function.effects.is_empty()
+                    && function.result == plain("u32")
+                    && matches!(function.params.as_slice(), [param] if !param.comptime && param.ty == plain("u32"))
+                {
+                    Some(Value::new(plain("ThreadEntry")))
+                } else {
+                    self.error(span, "T001", "a thread entry requires an effect-free Akrilogos function taking and returning u32");
+                    None
+                }
+            }
             ExprKind::Unit => Some(Value::new(plain("unit"))),
             ExprKind::Bool(_) => Some(Value {
                 comptime: true,
@@ -927,8 +969,8 @@ impl FunctionCheck<'_> {
                 }
                 if place.deref {
                     if let Type::Ref { target, .. } = &binding.ty {
-                        if self.copy_type(target) {
-                            return Some(Value::new(plain(target)));
+                        if target.args.is_empty() && self.copy_type(&target.name) {
+                            return Some(Value::new(plain(&target.name)));
                         }
                     }
                     self.error(
@@ -992,7 +1034,15 @@ impl FunctionCheck<'_> {
                     return None;
                 }
                 let target = match &binding.ty {
-                    Type::Plain(name) | Type::Own(name) => name.clone(),
+                    Type::Plain(name) if name == "ThreadEntry" => {
+                        self.error(span, "T001", "borrowing thread entries is unsupported");
+                        return None;
+                    }
+                    Type::Plain(name) => TypeName {
+                        name: name.clone(),
+                        args: Vec::new(),
+                    },
+                    Type::Own(name) => name.clone(),
                     Type::Enum { .. } => {
                         self.error(span, "T001", "borrowing enum values is unsupported");
                         return None;
@@ -1079,6 +1129,24 @@ impl FunctionCheck<'_> {
             .iter()
             .map(|arg| self.expr(env, &arg.value, reachable))
             .collect();
+        if let Some(conversion) = self.functions.scalar_bits(self.function.span.file, name) {
+            let ([Actual::Type(ty)], [arg]) = (actuals, args) else {
+                self.error(span, "T001", "incorrect scalar conversion arguments");
+                return None;
+            };
+            if !self.copy_type(ty) || arg.comptime {
+                self.error(
+                    span,
+                    "T001",
+                    "scalar conversion requires a runtime Copy value",
+                );
+                return None;
+            }
+            let (input, output) = conversion.types(ty);
+            return self
+                .require(values[0].as_ref()?, &plain(input), arg.value.span)
+                .then(|| Value::new(plain(output)));
+        }
         if let Some(operation) = self.functions.intrinsic(self.function.span.file, name) {
             if !actuals.is_empty() || args.len() != 2 {
                 self.error(span, "T001", "incorrect intrinsic arguments");
@@ -1181,6 +1249,15 @@ impl FunctionCheck<'_> {
 }
 
 fn substitute(ty: &Type, types: &BTreeMap<&str, &str>, lifetimes: &BTreeMap<&str, &str>) -> Type {
+    let actual = |name: &str| types.get(name).copied().unwrap_or(name).to_owned();
+    let apply = |target: &TypeName| TypeName {
+        name: if target.args.is_empty() {
+            actual(&target.name)
+        } else {
+            target.name.clone()
+        },
+        args: target.args.iter().map(|arg| actual(arg)).collect(),
+    };
     match ty {
         Type::Plain(name) => plain(types.get(name.as_str()).copied().unwrap_or(name)),
         Type::Ref {
@@ -1194,9 +1271,24 @@ fn substitute(ty: &Type, types: &BTreeMap<&str, &str>, lifetimes: &BTreeMap<&str
                 .unwrap_or(lifetime)
                 .into(),
             mutable: *mutable,
-            target: types.get(target.as_str()).copied().unwrap_or(target).into(),
+            target: apply(target),
         },
-        Type::Own(_) | Type::Enum { .. } => ty.clone(),
+        Type::Own(target) => Type::Own(apply(target)),
+        Type::Enum { .. } => ty.clone(),
+    }
+}
+
+pub(crate) enum ScalarBits {
+    Pack,
+    Unpack,
+}
+
+impl ScalarBits {
+    pub fn types<'a>(&self, ty: &'a str) -> (&'a str, &'a str) {
+        match self {
+            Self::Pack => (ty, "u64"),
+            Self::Unpack => ("u64", ty),
+        }
     }
 }
 

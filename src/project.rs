@@ -8,7 +8,7 @@ use serde_json::Value;
 
 use crate::{
     ast::{EnumDecl, Function, Import, Program, Type},
-    checker::{check_functions, intrinsic, Intrinsic},
+    checker::{check_functions, intrinsic, Intrinsic, ScalarBits},
     codegen::compile_functions,
     diagnostics::{Diagnostic, Diagnostics, Span},
     parse_source, CheckOptions, CompileMode,
@@ -150,12 +150,22 @@ impl Project {
                 }
             }
         }
-        for name in requested {
+        while let Some(name) = requested.pop_first() {
+            if self.standard_modules.contains_key(&name) {
+                continue;
+            }
             let Some(module) = standard_module(&name) else {
                 continue;
             };
             let path = Path::new("<stdlib>").join(&name).with_extension("ak");
             let file = self.load_file(path, None, module.source.into(), Path::new(""), None);
+            for import in &self.files[file].program.imports {
+                if let [_, dependency, ..] = import.modules.as_slice() {
+                    if self.is_standard_import(file, import) {
+                        requested.insert(dependency.clone());
+                    }
+                }
+            }
             self.standard_modules.insert(name, file);
         }
     }
@@ -223,6 +233,7 @@ impl Project {
         if diagnostics.items.len() == declaration_errors {
             let mut options = CheckOptions::default();
             if self.standard_modules.contains_key("bytes")
+                || self.standard_modules.contains_key("collections")
                 || self.standard_modules.contains_key("io")
             {
                 options
@@ -232,7 +243,23 @@ impl Project {
             if self.standard_modules.contains_key("io") {
                 options
                     .resource_types
-                    .extend(["Stdin", "Stdout"].map(String::from));
+                    .extend(["Stdin", "Stdout", "Stderr"].map(String::from));
+            }
+            if self.standard_modules.contains_key("fs") {
+                options.resource_types.insert("File".into());
+            }
+            if self.standard_modules.contains_key("process") {
+                options
+                    .resource_types
+                    .extend(["Command", "Child"].map(String::from));
+            }
+            if self.standard_modules.contains_key("thread") {
+                options.resource_types.insert("Thread".into());
+            }
+            if self.standard_modules.contains_key("collections") {
+                options
+                    .resource_types
+                    .extend(["ArrayList", "HashMap", "StringHashMap"].map(String::from));
             }
             check_functions(&functions, &options, &mut diagnostics);
         }
@@ -275,6 +302,10 @@ impl Project {
             .into_iter()
     }
 
+    pub fn needs_pthreads(&self) -> bool {
+        self.standard_modules.contains_key("thread")
+    }
+
     pub fn report<E>(
         &self,
         diagnostics: &Diagnostics,
@@ -303,10 +334,17 @@ fn standard_module(name: &str) -> Option<StandardModule> {
     const RUNTIME: Option<(&str, &str)> = Some(("std-io.c", include_str!("../stdlib/io.c")));
     let (source, native_source) = match name {
         "ascii" => (include_str!("../stdlib/ascii.ak"), None),
+        "fs" => (include_str!("../stdlib/fs.ak"), RUNTIME),
         "io" => (include_str!("../stdlib/io.ak"), RUNTIME),
         "bytes" => (include_str!("../stdlib/bytes.ak"), RUNTIME),
+        "collections" => (include_str!("../stdlib/collections.ak"), RUNTIME),
         "mem" => (include_str!("../stdlib/mem.ak"), None),
         "num" => (include_str!("../stdlib/num.ak"), None),
+        "process" => (include_str!("../stdlib/process.ak"), RUNTIME),
+        "thread" => (
+            include_str!("../stdlib/thread.ak"),
+            Some(("std-thread.c", include_str!("../stdlib/thread.c"))),
+        ),
         _ => return None,
     };
     Some(StandardModule {
@@ -454,6 +492,17 @@ impl<'a> Functions<'a> {
 
     pub fn intrinsic(&self, file: usize, name: &str) -> Option<Intrinsic> {
         intrinsic(name, self.is_standard(file))
+    }
+
+    pub fn scalar_bits(&self, file: usize, name: &str) -> Option<ScalarBits> {
+        if !self.is_standard(file) {
+            return None;
+        }
+        match name {
+            "primitive_pack_scalar" => Some(ScalarBits::Pack),
+            "primitive_unpack_scalar" => Some(ScalarBits::Unpack),
+            _ => None,
+        }
     }
 
     pub fn is_standard(&self, file: usize) -> bool {

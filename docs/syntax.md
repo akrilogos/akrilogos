@@ -38,6 +38,7 @@ statement   = ( "let" | "var" ) ident ":" type "=" expr ";"
 match_arm   = ident "::" ident [ "(" ident ")" ] block ;
 expr        = "copy" "(" place ")" | "move" "(" ident ")"
             | ( "borrow" | "borrow_mut" ) "[" lifetime "]" "(" ident ")"
+            | "&" ident
             | ident [ actuals ] "(" [ args ] ")"
             | ident "::" ident [ "(" expr ")" ]
             | typed_integer | "true" | "false" | "unit" ;
@@ -49,6 +50,8 @@ arg         = [ "comptime" ] expr ;
 ```
 
 `let` 固定绑定，`var` 允许重赋值。`if` 条件类型为 `bool`，真、假两条路径都写出区块。无需执行操作的路径使用空区块。`loop` 从循环体开始执行，`break` 退出最近一层循环，`continue` 进入该层下一轮，正常走到循环体末尾也进入下一轮。每条能够离开函数的路径都须显式 `return`。无结果操作使用类型和值 `unit`，表达式语句只接受 `unit` 类型。语法中的 `*ref` 指定借用目标，`copy(*ref)` 读取其值。绑定名不能直接作为值使用。 [核心语言模型](language-core.md)
+
+表达式 `&worker` 在函数命名空间中解析 `worker`，并生成 `ThreadEntry`。 [线程接口](../stdlib/README.md#stdthread)
 
 返回引用时必须在结果类型后使用 `from(param, …)` 声明可能的来源，按参数声明顺序列出且每个来源只写一次。非引用结果省略 `from`。效果非空时写 `effects(name, …)`，效果名按 ASCII 升序排列且每项只写一次。省略 `effects` 表示空效果集。 [局部状态与效果](language-core.md#局部状态与效果) · [借用与生命周期](language-core.md#借用与生命周期)
 
@@ -148,6 +151,7 @@ fn selected_alignment() -> usize {
 
 调用中的 `[usize]` 和 `comptime 16usize` 分别指定类型参数和编译期值。类型和生命周期实参按声明顺序提供。 [泛型与编译期参数](language-core.md#泛型与编译期参数)
 
+标准库的泛型容器在拥有和借用类型中保留类型实参，例如 `own ArrayList[u32]` 和 `&'r HashMap[u32, bool]`。 [容器接口](../stdlib/README.md#stdcollections)
 
 ### 枚举与穷尽分支
 

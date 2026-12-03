@@ -73,12 +73,28 @@ pub enum Type {
         id: usize,
         name: String,
     },
-    Own(String),
+    Own(TypeName),
     Ref {
         lifetime: String,
         mutable: bool,
-        target: String,
+        target: TypeName,
     },
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TypeName {
+    pub name: String,
+    pub args: Vec<String>,
+}
+
+impl fmt::Display for TypeName {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.write_str(&self.name)?;
+        if !self.args.is_empty() {
+            write!(formatter, "[{}]", self.args.join(", "))?;
+        }
+        Ok(())
+    }
 }
 
 impl fmt::Display for Type {
@@ -175,6 +191,7 @@ pub struct Expr {
 
 #[derive(Clone, Debug)]
 pub enum ExprKind {
+    ThreadEntry(String),
     Copy(Place),
     Move(String),
     Borrow {

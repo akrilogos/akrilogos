@@ -43,6 +43,7 @@ pub fn write_u32(value: u32) -> bool effects(block, foreign, io, nondeterministi
 // The native entry wrapper calls these factories to grant stream capabilities.
 extern "c" fn ak_std_entry_stdin() -> own Stdin effects(foreign);
 extern "c" fn ak_std_entry_stdout() -> own Stdout effects(foreign);
+extern "c" fn ak_std_entry_stderr() -> own Stderr effects(foreign);
 
 extern "c" fn ak_std_release_stdin(stream: own Stdin) -> unit effects(foreign);
 extern "c" fn ak_std_release_stdout(stream: own Stdout) -> unit effects(foreign);
@@ -117,4 +118,69 @@ pub fn read_to_end['s, 'b, 'a](stream: &'s Stdin, buffer: &'b mut ByteBuffer, al
     } else {
         return ReadToEnd::AllocationFailed;
     }
+}
+
+pub enum ReadBytes { Complete, Eof, IoError, LimitExceeded, AllocationFailed }
+
+pub enum WriteBytes { Complete, ShortWrite(u32), OutOfBounds }
+
+extern "c" fn ak_std_release_stderr(stream: own Stderr) -> unit effects(foreign);
+extern "c" fn ak_std_flush_error['s](stream: &'s Stderr) -> u32 effects(block, foreign, io, nondeterministic);
+extern "c" fn ak_std_read_bytes_from['s, 'b, 'a](stream: &'s Stdin, buffer: &'b mut ByteBuffer, allocator: &'a Allocator, count: u32) -> u32 effects(allocate, block, foreign, io, nondeterministic);
+extern "c" fn ak_std_write_output_bytes['s, 'b, 'w](stream: &'s Stdout, buffer: &'b ByteBuffer, offset: u32, count: u32, written: &'w mut u32) -> u32 effects(block, foreign, io, nondeterministic);
+extern "c" fn ak_std_write_error_bytes['s, 'b, 'w](stream: &'s Stderr, buffer: &'b ByteBuffer, offset: u32, count: u32, written: &'w mut u32) -> u32 effects(block, foreign, io, nondeterministic);
+
+pub fn release_stderr(stream: own Stderr) -> unit effects(foreign) {
+    ak_std_release_stderr(move(stream));
+    return unit;
+}
+
+pub fn flush_error['s](stream: &'s Stderr) -> bool effects(block, foreign, io, nondeterministic) {
+    return primitive_eq_u32(ak_std_flush_error['s](copy(stream)), 0u32);
+}
+
+fn write_bytes_result(status: u32, written: u32) -> WriteBytes {
+    if primitive_eq_u32(copy(status), 0u32) {
+        return WriteBytes::Complete;
+    } else {}
+    if primitive_eq_u32(copy(status), 1u32) {
+        return WriteBytes::ShortWrite(copy(written));
+    } else {
+        return WriteBytes::OutOfBounds;
+    }
+}
+
+pub fn write_output_bytes['s, 'b](stream: &'s Stdout, buffer: &'b ByteBuffer, offset: u32, count: u32) -> WriteBytes effects(block, foreign, io, nondeterministic) {
+    var written: u32 = 0u32;
+    var status: u32 = 0u32;
+    region 'out {
+        status = ak_std_write_output_bytes['s, 'b, 'out](copy(stream), copy(buffer), copy(offset), copy(count), borrow_mut['out](written));
+    }
+    return write_bytes_result(copy(status), copy(written));
+}
+
+pub fn write_error_bytes['s, 'b](stream: &'s Stderr, buffer: &'b ByteBuffer, offset: u32, count: u32) -> WriteBytes effects(block, foreign, io, nondeterministic) {
+    var written: u32 = 0u32;
+    var status: u32 = 0u32;
+    region 'out {
+        status = ak_std_write_error_bytes['s, 'b, 'out](copy(stream), copy(buffer), copy(offset), copy(count), borrow_mut['out](written));
+    }
+    return write_bytes_result(copy(status), copy(written));
+}
+
+pub fn read_bytes_from['s, 'b, 'a](stream: &'s Stdin, buffer: &'b mut ByteBuffer, allocator: &'a Allocator, count: u32) -> ReadBytes effects(allocate, block, foreign, io, nondeterministic) {
+    let status: u32 = ak_std_read_bytes_from['s, 'b, 'a](copy(stream), move(buffer), copy(allocator), copy(count));
+    if primitive_eq_u32(copy(status), 0u32) {
+        return ReadBytes::Complete;
+    } else {}
+    if primitive_eq_u32(copy(status), 1u32) {
+        return ReadBytes::IoError;
+    } else {}
+    if primitive_eq_u32(copy(status), 2u32) {
+        return ReadBytes::LimitExceeded;
+    } else {}
+    if primitive_eq_u32(copy(status), 3u32) {
+        return ReadBytes::AllocationFailed;
+    } else {}
+    return ReadBytes::Eof;
 }

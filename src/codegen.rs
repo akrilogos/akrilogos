@@ -58,7 +58,7 @@ pub(crate) fn compile_functions(
             items: vec![Diagnostic::error(
                 main.map_or(Span::new(0, 0), |(_, function)| function.span),
                 "C001",
-                "an executable requires `main` returning `unit` or `u32`, with at most one `own Stdin` and one `own Stdout` parameter",
+                "an executable requires `main` returning `unit` or `u32`, with at most one parameter of each of `own Stdin`, `own Stdout`, and `own Stderr`",
             )],
         });
     }
@@ -140,8 +140,12 @@ pub(crate) fn compile_functions(
 
 fn entry_stream(ty: &Type) -> Option<&'static str> {
     match ty {
-        Type::Own(name) if name == "Stdin" => Some("ak_std_entry_stdin"),
-        Type::Own(name) if name == "Stdout" => Some("ak_std_entry_stdout"),
+        Type::Own(name) if name.args.is_empty() => match name.name.as_str() {
+            "Stdin" => Some("ak_std_entry_stdin"),
+            "Stdout" => Some("ak_std_entry_stdout"),
+            "Stderr" => Some("ak_std_entry_stderr"),
+            _ => None,
+        },
         _ => None,
     }
 }
@@ -218,6 +222,7 @@ fn resolve_type<'a>(types: &BTreeMap<&'a str, &'a str>, name: &'a str) -> &'a st
 
 fn ir_type(types: &BTreeMap<&str, &str>, ty: &Type) -> IrType {
     match ty {
+        Type::Plain(name) if name == "ThreadEntry" => "ptr",
         Type::Plain(name) => scalar_type(resolve_type(types, name)),
         Type::Ref { .. } | Type::Own(_) => "ptr",
         Type::Enum { .. } => unreachable!("enum layout requires its declaration"),
@@ -353,7 +358,7 @@ impl<'a, 'm> FunctionIr<'a, 'm> {
 
     fn bind(&mut self, name: &'a str, ty: &'a Type) -> Slot<'a> {
         let target = match ty {
-            Type::Ref { target, .. } => Some(resolve_type(&self.types, target)),
+            Type::Ref { target, .. } => Some(resolve_type(&self.types, &target.name)),
             _ => None,
         };
         self.bind_slot(name, self.local_type(ty), target)
@@ -601,6 +606,22 @@ impl<'a, 'm> FunctionIr<'a, 'm> {
 
     fn expr(&mut self, expr: &'a Expr) -> Value {
         match &expr.kind {
+            ExprKind::ThreadEntry(name) => {
+                let function = self
+                    .module
+                    .functions
+                    .find(self.function.span.file, name)
+                    .unwrap();
+                let id = self.module.intern(Instance {
+                    function,
+                    types: Vec::new(),
+                    constants: Vec::new(),
+                });
+                Value {
+                    ty: "ptr",
+                    operand: format!("@ak.{id}"),
+                }
+            }
             ExprKind::Copy(place) => {
                 let (ty, address) = self.place(place);
                 self.load(ty, &address)
@@ -664,6 +685,26 @@ impl<'a, 'm> FunctionIr<'a, 'm> {
     }
 
     fn call(&mut self, name: &str, actuals: &'a [Actual], args: &'a [Arg]) -> Value {
+        if let Some(conversion) = self
+            .module
+            .functions
+            .scalar_bits(self.function.span.file, name)
+        {
+            let [Actual::Type(ty)] = actuals else {
+                unreachable!()
+            };
+            let (_, output) = conversion.types(resolve_type(&self.types, ty));
+            let output = scalar_type(output);
+            let value = self.expr(&args[0].value);
+            if value.ty == output {
+                return value;
+            }
+            let opcode = if output == "i64" { "zext" } else { "trunc" };
+            return self.instruction(
+                output,
+                format_args!("{opcode} {} {} to {output}", value.ty, value.operand),
+            );
+        }
         if let Some(operation) = self
             .module
             .functions

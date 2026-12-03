@@ -46,6 +46,9 @@ fn resolves_standard_imports_and_checks_their_contracts() {
         ("use std::io::read_byte_from; extern \"c\" fn forge() -> own Stdin effects(foreign);", "C002"),
         ("use std::io::read_byte_from; use std::io::release_stdout; fn main(output: own Stdout) -> u32 effects(block, foreign, io, nondeterministic) { var byte: u32 = 0u32; region 'r { byte = read_byte_from['r](borrow['r](output)); } release_stdout(move(output)); return copy(byte); }", "T001"),
         ("use std::bytes::byte_len; extern \"c\" fn forge() -> own ByteBuffer effects(foreign);", "C002"),
+        ("use std::fs::empty_file; fn main() -> unit effects(foreign) { let file: own File = empty_file(); return unit; }", "O003"),
+        ("use std::fs::empty_file; extern \"c\" fn forge() -> own File effects(foreign);", "C002"),
+        ("use std::io::release_stderr; extern \"c\" fn set['r](value: &'r mut u32) -> unit effects(foreign);", "C002"),
     ] {
         fs::write(directory.join("main.ak"), source).unwrap();
         let checked = compiler(&directory).args(["check", "--json", "main.ak"]).output().unwrap();
@@ -617,5 +620,615 @@ fn main(input: own Stdin) -> u32 effects(allocate, block, foreign, io, nondeterm
         .status()
         .unwrap();
     assert_eq!(status.code(), Some(23));
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn reads_file_by_path_and_writes_checked_byte_ranges() {
+    if Command::new("clang").arg("--version").output().is_err() {
+        return;
+    }
+    let directory =
+        std::env::temp_dir().join(format!("akrilogos-stdlib-file-{}", std::process::id()));
+    fs::create_dir(&directory).unwrap();
+    fs::write(directory.join("input"), b"ababa").unwrap();
+    fs::write(
+        directory.join("main.ak"),
+        r#"
+use std::bytes::AppendBytes;
+use std::bytes::ByteRangeComparison;
+use std::bytes::FindByte;
+use std::bytes::append_bytes;
+use std::bytes::empty_byte_buffer;
+use std::bytes::equal_byte_ranges;
+use std::bytes::find_byte;
+use std::bytes::release_allocator;
+use std::bytes::release_byte_buffer;
+use std::bytes::system_allocator;
+use std::fs::OpenFile;
+use std::fs::close_file;
+use std::fs::empty_file;
+use std::fs::open_read;
+use std::fs::read_file_bytes;
+use std::fs::read_file_to_end;
+use std::io::ReadBytes;
+use std::io::ReadToEnd;
+use std::io::WriteBytes;
+use std::io::flush_error;
+use std::io::flush_output;
+use std::io::read_bytes_from;
+use std::io::release_stderr;
+use std::io::release_stdin;
+use std::io::release_stdout;
+use std::io::write_error_bytes;
+use std::io::write_output_bytes;
+use std::num::eq_u32;
+
+fn read_source['i, 'a, 's](input: &'i Stdin, allocator: &'a Allocator, source: &'s mut ByteBuffer) -> u32 effects(allocate, block, foreign, io, nondeterministic, release) {
+    var path: own ByteBuffer = empty_byte_buffer();
+    var file: own File = empty_file();
+    var status: u32 = 0u32;
+    region 'p {
+        match read_bytes_from['i, 'p, 'a](copy(input), borrow_mut['p](path), copy(allocator), 32u32) {
+            ReadBytes::Eof {}
+            ReadBytes::Complete { status = 21u32; }
+            ReadBytes::IoError { status = 22u32; }
+            ReadBytes::LimitExceeded { status = 23u32; }
+            ReadBytes::AllocationFailed { status = 24u32; }
+        }
+    }
+    if eq_u32(copy(status), 0u32) {
+        region 'f {
+            match open_read['f, 'f](borrow_mut['f](file), borrow['f](path)) {
+                OpenFile::Opened {}
+                OpenFile::AlreadyOpen { status = 25u32; }
+                OpenFile::InvalidPath { status = 26u32; }
+                OpenFile::NotFound { status = 27u32; }
+                OpenFile::PermissionDenied { status = 28u32; }
+                OpenFile::AllocationFailed { status = 29u32; }
+                OpenFile::IoError { status = 30u32; }
+            }
+        }
+    } else {}
+    release_byte_buffer(move(path));
+    if eq_u32(copy(status), 0u32) {
+        region 'limit {
+            match read_file_to_end['limit, 's, 'a](borrow_mut['limit](file), move(source), copy(allocator), 2u32) {
+                ReadToEnd::Complete { status = 31u32; }
+                ReadToEnd::IoError { status = 32u32; }
+                ReadToEnd::LimitExceeded {}
+                ReadToEnd::AllocationFailed { status = 33u32; }
+            }
+        }
+    } else {
+        if close_file(move(file)) {} else { status = 34u32; }
+        return copy(status);
+    }
+    // Reborrow a fresh buffer to check that the file still starts at the unconsumed byte.
+    var tail: own ByteBuffer = empty_byte_buffer();
+    region 'tail {
+        match read_file_bytes['tail, 'tail, 'a](borrow_mut['tail](file), borrow_mut['tail](tail), copy(allocator), 3u32) {
+            ReadBytes::Complete {}
+            ReadBytes::Eof { status = 35u32; }
+            ReadBytes::IoError { status = 36u32; }
+            ReadBytes::LimitExceeded { status = 37u32; }
+            ReadBytes::AllocationFailed { status = 38u32; }
+        }
+    }
+    region 'find {
+        match find_byte['find](borrow['find](tail), 1u32, 2u32, 97u32) {
+            FindByte::Found(offset) {
+                if eq_u32(copy(offset), 2u32) {} else { status = 39u32; }
+            }
+            FindByte::NotFound { status = 40u32; }
+            FindByte::OutOfBounds { status = 41u32; }
+            FindByte::InvalidByte { status = 42u32; }
+        }
+    }
+    release_byte_buffer(move(tail));
+    if close_file(move(file)) {} else { status = 43u32; }
+    return copy(status);
+}
+
+fn write_source['o, 'e, 'b, 'a](output: &'o Stdout, error: &'e Stderr, source: &'b ByteBuffer, allocator: &'a Allocator) -> u32 effects(allocate, block, foreign, io, nondeterministic, release) {
+    var destination: own ByteBuffer = empty_byte_buffer();
+    var status: u32 = 0u32;
+    region 'append {
+        match append_bytes['append, 'a, 'b](borrow_mut['append](destination), copy(allocator), copy(source), 0u32, 2u32) {
+            AppendBytes::Complete {}
+            AppendBytes::OutOfBounds { status = 50u32; }
+            AppendBytes::LimitExceeded { status = 51u32; }
+            AppendBytes::AllocationFailed { status = 52u32; }
+        }
+    }
+    region 'output {
+        let buffer: &'output ByteBuffer = borrow['output](destination);
+        match equal_byte_ranges['b, 'output](copy(source), 0u32, copy(buffer), 0u32, 2u32) {
+            ByteRangeComparison::Equal {}
+            ByteRangeComparison::NotEqual { status = 53u32; }
+            ByteRangeComparison::OutOfBounds { status = 54u32; }
+        }
+        match equal_byte_ranges['b, 'output](copy(source), 4294967295u32, copy(buffer), 0u32, 2u32) {
+            ByteRangeComparison::Equal { status = 55u32; }
+            ByteRangeComparison::NotEqual { status = 56u32; }
+            ByteRangeComparison::OutOfBounds {}
+        }
+        match write_output_bytes['o, 'output](copy(output), copy(buffer), 2u32, 1u32) {
+            WriteBytes::Complete { status = 57u32; }
+            WriteBytes::ShortWrite(count) { status = 58u32; }
+            WriteBytes::OutOfBounds {}
+        }
+        match write_output_bytes['o, 'output](copy(output), copy(buffer), 0u32, 2u32) {
+            WriteBytes::Complete {}
+            WriteBytes::ShortWrite(count) { status = 59u32; }
+            WriteBytes::OutOfBounds { status = 60u32; }
+        }
+        match write_error_bytes['e, 'output](copy(error), copy(buffer), 1u32, 1u32) {
+            WriteBytes::Complete {}
+            WriteBytes::ShortWrite(count) {
+                if eq_u32(copy(count), 0u32) { status = 61u32; } else { status = 62u32; }
+            }
+            WriteBytes::OutOfBounds { status = 63u32; }
+        }
+        if flush_output['o](copy(output)) {} else { status = 64u32; }
+        if flush_error['e](copy(error)) {} else { status = 65u32; }
+    }
+    release_byte_buffer(move(destination));
+    return copy(status);
+}
+
+fn main(error: own Stderr, input: own Stdin, output: own Stdout) -> u32 effects(allocate, block, foreign, io, nondeterministic, release) {
+    let allocator: own Allocator = system_allocator();
+    var source: own ByteBuffer = empty_byte_buffer();
+    var status: u32 = 0u32;
+    region 'read {
+        status = read_source['read, 'read, 'read](borrow['read](input), borrow['read](allocator), borrow_mut['read](source));
+    }
+    if eq_u32(copy(status), 0u32) {
+        region 'write {
+            status = write_source['write, 'write, 'write, 'write](borrow['write](output), borrow['write](error), borrow['write](source), borrow['write](allocator));
+        }
+    } else {}
+    release_byte_buffer(move(source));
+    release_allocator(move(allocator));
+    release_stdin(move(input));
+    release_stdout(move(output));
+    release_stderr(move(error));
+    return copy(status);
+}
+"#,
+    )
+    .unwrap();
+
+    let program = directory.join("program");
+    for flags in [&[][..], &["--release"][..]] {
+        let built = compiler(&directory)
+            .arg("build")
+            .args(flags)
+            .args(["main.ak", "-o", "program"])
+            .output()
+            .unwrap();
+        assert!(built.status.success(), "{built:?}");
+
+        for (path, expected) in [(b"input".as_slice(), 0), (b"missing", 27), (b"input\0", 26)] {
+            let mut child = Command::new(&program)
+                .current_dir(&directory)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::piped())
+                .spawn()
+                .unwrap();
+            child.stdin.take().unwrap().write_all(path).unwrap();
+            let output = child.wait_with_output().unwrap();
+            assert_eq!(output.status.code(), Some(expected), "{output:?}");
+            if expected == 0 {
+                assert_eq!(output.stdout, b"ab");
+                assert_eq!(output.stderr, b"b");
+            }
+        }
+
+        let full = fs::OpenOptions::new()
+            .write(true)
+            .open("/dev/full")
+            .unwrap();
+        let mut child = Command::new(&program)
+            .current_dir(&directory)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::null())
+            .stderr(full)
+            .spawn()
+            .unwrap();
+        child.stdin.take().unwrap().write_all(b"input").unwrap();
+        assert_eq!(child.wait().unwrap().code(), Some(61));
+    }
+
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn builds_and_runs_generic_collections() {
+    if let Err(error) = Command::new("clang").arg("--version").output() {
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+        return;
+    }
+    let directory =
+        std::env::temp_dir().join(format!("akrilogos-collections-{}", std::process::id()));
+    fs::create_dir(&directory).unwrap();
+    let source = r#"
+use std::bytes::append_byte;
+use std::bytes::byte_len;
+use std::bytes::clear_bytes;
+use std::bytes::empty_byte_buffer;
+use std::bytes::release_allocator;
+use std::bytes::release_byte_buffer;
+use std::bytes::system_allocator;
+use std::collections::StringHashMapNext;
+use std::collections::array_list_append;
+use std::collections::array_list_get;
+use std::collections::array_list_len;
+use std::collections::array_list_pop;
+use std::collections::array_list_reserve;
+use std::collections::empty_array_list;
+use std::collections::empty_hash_map;
+use std::collections::empty_string_hash_map;
+use std::collections::hash_map_get;
+use std::collections::hash_map_len;
+use std::collections::hash_map_next;
+use std::collections::hash_map_put;
+use std::collections::hash_map_remove;
+use std::collections::release_array_list;
+use std::collections::release_hash_map;
+use std::collections::release_string_hash_map;
+use std::collections::string_hash_map_get;
+use std::collections::string_hash_map_len;
+use std::collections::string_hash_map_next;
+use std::collections::string_hash_map_put;
+use std::collections::string_hash_map_remove;
+use std::num::eq_u32;
+use std::num::eq_u64;
+
+fn check_list['a](allocator: &'a Allocator) -> u32 effects(allocate, foreign, release) {
+    var list: own ArrayList[u64] = empty_array_list[u64]();
+    var output: u64 = 42u64;
+    var status: u32 = 0u32;
+    region 'r {
+        if array_list_pop['r, 'r, u64](borrow_mut['r](list), borrow_mut['r](output)) { status = 1u32; } else {}
+    }
+    if eq_u64(copy(output), 42u64) {} else { status = 2u32; }
+    region 'r {
+        if array_list_reserve['r, 'a, u64](borrow_mut['r](list), copy(allocator), 3u32) {} else { status = 3u32; }
+    }
+    region 'r {
+        if array_list_append['r, 'a, u64](borrow_mut['r](list), copy(allocator), 18446744073709551615u64) {} else { status = 4u32; }
+    }
+    region 'r {
+        let view: &'r ArrayList[u64] = borrow['r](list);
+        if eq_u32(array_list_len['r, u64](copy(view)), 1u32) {} else { status = 5u32; }
+        if array_list_get['r, 'r, u64](copy(view), 0u32, borrow_mut['r](output)) {} else { status = 6u32; }
+    }
+    if eq_u64(copy(output), 18446744073709551615u64) {} else { status = 7u32; }
+    region 'r {
+        if array_list_pop['r, 'r, u64](borrow_mut['r](list), borrow_mut['r](output)) {} else { status = 8u32; }
+    }
+    release_array_list[u64](move(list));
+    return copy(status);
+}
+
+fn check_map['a](allocator: &'a Allocator) -> u32 effects(allocate, foreign, release) {
+    var map: own HashMap[u32, bool] = empty_hash_map[u32, bool]();
+    var status: u32 = 0u32;
+    var index: u32 = 0u32;
+    loop {
+        if less_u32(copy(index), 32u32) {} else { break; }
+        region 'r {
+            if hash_map_put['r, 'a, u32, bool](borrow_mut['r](map), copy(allocator), copy(index), true) {} else { status = 9u32; }
+        }
+        index = add_wrapping_u32(copy(index), 1u32);
+    }
+    region 'r {
+        if hash_map_remove['r, u32, bool](borrow_mut['r](map), 0u32) {} else { status = 10u32; }
+    }
+    region 'r {
+        if hash_map_put['r, 'a, u32, bool](borrow_mut['r](map), copy(allocator), 1u32, false) {} else { status = 11u32; }
+    }
+    var value: bool = true;
+    region 'r {
+        let view: &'r HashMap[u32, bool] = borrow['r](map);
+        if eq_u32(hash_map_len['r, u32, bool](copy(view)), 31u32) {} else { status = 12u32; }
+        if hash_map_get['r, 'r, u32, bool](copy(view), 0u32, borrow_mut['r](value)) { status = 13u32; } else {}
+    }
+    if copy(value) {} else { status = 14u32; }
+    region 'r {
+        if hash_map_get['r, 'r, u32, bool](borrow['r](map), 1u32, borrow_mut['r](value)) {} else { status = 26u32; }
+    }
+    if copy(value) { status = 27u32; } else {}
+    var cursor: u32 = 0u32;
+    var key: u32 = 0u32;
+    var count: u32 = 0u32;
+    loop {
+        var found: bool = false;
+        region 'r {
+            found = hash_map_next['r, 'r, 'r, 'r, u32, bool](borrow['r](map), borrow_mut['r](cursor), borrow_mut['r](key), borrow_mut['r](value));
+        }
+        if copy(found) {} else { break; }
+        if eq_u32(copy(key), 1u32) {
+            if copy(value) { status = 15u32; } else {}
+        } else {
+            if copy(value) {} else { status = 16u32; }
+        }
+        count = add_wrapping_u32(copy(count), 1u32);
+    }
+    if eq_u32(copy(count), 31u32) {} else { status = 17u32; }
+    release_hash_map[u32, bool](move(map));
+    return copy(status);
+}
+
+fn check_strings['a](allocator: &'a Allocator) -> u32 effects(allocate, foreign, release) {
+    var map: own StringHashMap[u8] = empty_string_hash_map[u8]();
+    var key: own ByteBuffer = empty_byte_buffer();
+    var status: u32 = 0u32;
+    region 'r {
+        if append_byte['r, 'a](borrow_mut['r](key), copy(allocator), 0u32) {} else { status = 18u32; }
+    }
+    region 'r {
+        if string_hash_map_put['r, 'a, 'r, u8](borrow_mut['r](map), copy(allocator), borrow['r](key), 255u8) {} else { status = 19u32; }
+    }
+    region 'r {
+        clear_bytes['r](borrow_mut['r](key));
+    }
+    var value: u8 = 0u8;
+    region 'r {
+        if string_hash_map_get['r, 'r, 'r, u8](borrow['r](map), borrow['r](key), borrow_mut['r](value)) { status = 20u32; } else {}
+    }
+    var cursor: u32 = 0u32;
+    region 'r {
+        match string_hash_map_next['r, 'r, 'r, 'a, 'r, u8](borrow['r](map), borrow_mut['r](cursor), borrow_mut['r](key), copy(allocator), borrow_mut['r](value)) {
+            StringHashMapNext::Entry {}
+            StringHashMapNext::End { status = 21u32; }
+            StringHashMapNext::AllocationFailed { status = 22u32; }
+        }
+    }
+    region 'r {
+        if eq_u32(byte_len['r](borrow['r](key)), 1u32) {} else { status = 23u32; }
+        if string_hash_map_get['r, 'r, 'r, u8](borrow['r](map), borrow['r](key), borrow_mut['r](value)) {} else { status = 28u32; }
+    }
+    region 'r {
+        if string_hash_map_remove['r, 'r, u8](borrow_mut['r](map), borrow['r](key)) {} else { status = 24u32; }
+    }
+    region 'r {
+        if eq_u32(string_hash_map_len['r, u8](borrow['r](map)), 0u32) {} else { status = 25u32; }
+    }
+    release_byte_buffer(move(key));
+    release_string_hash_map[u8](move(map));
+    return copy(status);
+}
+
+fn main() -> u32 effects(allocate, foreign, release) {
+    let allocator: own Allocator = system_allocator();
+    var status: u32 = 0u32;
+    region 'a {
+        let view: &'a Allocator = borrow['a](allocator);
+        status = check_list['a](copy(view));
+        if eq_u32(copy(status), 0u32) { status = check_map['a](copy(view)); } else {}
+        if eq_u32(copy(status), 0u32) { status = check_strings['a](copy(view)); } else {}
+    }
+    release_allocator(move(allocator));
+    return copy(status);
+}
+"#;
+    fs::write(directory.join("main.ak"), source).unwrap();
+    for flags in [&[][..], &["--release"][..]] {
+        let built = compiler(&directory)
+            .args(["build", "main.ak", "-o", "main"])
+            .args(flags)
+            .output()
+            .unwrap();
+        assert!(
+            built.status.success(),
+            "{}",
+            String::from_utf8_lossy(&built.stderr)
+        );
+        let result = Command::new(directory.join("main")).output().unwrap();
+        assert!(result.status.success(), "{result:?}");
+    }
+
+    let invalid = r#"
+use std::collections::empty_array_list;
+use std::collections::release_array_list;
+fn wrong_element_type() -> unit effects(foreign, release) {
+    let list: own ArrayList[u8] = empty_array_list[u8]();
+    release_array_list[u32](move(list));
+    return unit;
+}
+"#;
+    fs::write(directory.join("main.ak"), invalid).unwrap();
+    let checked = compiler(&directory)
+        .args(["check", "--json", "main.ak"])
+        .output()
+        .unwrap();
+    assert_eq!(checked.status.code(), Some(1), "{checked:?}");
+    assert!(String::from_utf8_lossy(&checked.stdout).contains("T001"));
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn spawns_and_joins_native_threads_and_processes() {
+    if let Err(error) = Command::new("clang").arg("--version").output() {
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+        return;
+    }
+    let directory =
+        std::env::temp_dir().join(format!("akrilogos-concurrency-{}", std::process::id()));
+    fs::create_dir(&directory).unwrap();
+
+    fs::write(
+        directory.join("worker.ak"),
+        r#"
+pub fn worker(value: u32) -> u32 { return add_wrapping_u32(copy(value), 1u32); }
+"#,
+    )
+    .unwrap();
+    fs::write(directory.join("threads.ak"), r#"
+mod worker;
+use worker::worker;
+use std::num::eq_u32;
+use std::bytes::system_allocator;
+use std::bytes::release_allocator;
+use std::thread::empty_thread;
+use std::thread::spawn;
+use std::thread::join;
+use std::thread::SpawnThread;
+use std::thread::ThreadExit;
+
+fn main() -> u32 effects(allocate, block, foreign, nondeterministic, release, spawn, sync) {
+    var thread: own Thread = empty_thread();
+    let allocator: own Allocator = system_allocator();
+    let entry: ThreadEntry = &worker;
+    var started: SpawnThread = SpawnThread::Failed(0u32);
+    var retry: SpawnThread = SpawnThread::Failed(0u32);
+    region 'start {
+        started = spawn['start, 'start](borrow_mut['start](thread), borrow['start](allocator), copy(entry), 4294967294u32);
+    }
+    region 'retry {
+        retry = spawn['retry, 'retry](borrow_mut['retry](thread), borrow['retry](allocator), &worker, 0u32);
+    }
+    release_allocator(move(allocator));
+    let result: ThreadExit = join(move(thread));
+    match copy(started) {
+        SpawnThread::Started {}
+        SpawnThread::AlreadyRunning { return 1u32; }
+        SpawnThread::Failed(error) { return 2u32; }
+    }
+    match copy(retry) {
+        SpawnThread::AlreadyRunning {}
+        SpawnThread::Started { return 3u32; }
+        SpawnThread::Failed(error) { return 4u32; }
+    }
+    match copy(result) {
+        ThreadExit::Returned(value) {
+            if eq_u32(copy(value), 4294967295u32) { return 0u32; } else { return 5u32; }
+        }
+        ThreadExit::Empty { return 6u32; }
+        ThreadExit::Failed(error) { return 7u32; }
+    }
+}
+"#).unwrap();
+    let mut process_source = String::from(
+        r#"
+use std::num::eq_u32;
+use std::bytes::append_byte;
+use std::bytes::empty_byte_buffer;
+use std::bytes::release_byte_buffer;
+use std::bytes::system_allocator;
+use std::bytes::release_allocator;
+use std::process::empty_command;
+use std::process::push_arg;
+use std::process::release_command;
+use std::process::empty_child;
+use std::process::spawn;
+use std::process::wait;
+use std::process::CommandArg;
+use std::process::SpawnChild;
+use std::process::ChildExit;
+
+fn main() -> u32 effects(allocate, block, foreign, io, nondeterministic, release, spawn, sync) {
+    var command: own Command = empty_command();
+    var child: own Child = empty_child();
+    let allocator: own Allocator = system_allocator();
+    var args_ok: bool = true;
+"#,
+    );
+    for (index, arg) in [
+        "/bin/sh",
+        "-c",
+        "test \"$1\" = 'a b' && exit 42",
+        "sh",
+        "a b",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        use std::fmt::Write;
+        writeln!(
+            process_source,
+            "var arg{index}: own ByteBuffer = empty_byte_buffer();"
+        )
+        .unwrap();
+        for (offset, byte) in arg.bytes().enumerate() {
+            writeln!(process_source, "region 'b{index}_{offset} {{
+                if append_byte['b{index}_{offset}, 'b{index}_{offset}](borrow_mut['b{index}_{offset}](arg{index}), borrow['b{index}_{offset}](allocator), {byte}u32) {{}} else {{ args_ok = false; }}
+            }}").unwrap();
+        }
+        writeln!(process_source, "region 'arg{index} {{
+            match push_arg['arg{index}, 'arg{index}, 'arg{index}](borrow_mut['arg{index}](command), borrow['arg{index}](allocator), borrow['arg{index}](arg{index})) {{
+                CommandArg::Added {{}}
+                CommandArg::ContainsNul {{ args_ok = false; }}
+                CommandArg::AllocationFailed {{ args_ok = false; }}
+            }}
+        }}
+        release_byte_buffer(move(arg{index}));").unwrap();
+    }
+    process_source.push_str(
+        r#"
+    release_allocator(move(allocator));
+    var started: SpawnChild = SpawnChild::InvalidProgram;
+    region 'start {
+        started = spawn['start, 'start](borrow['start](command), borrow_mut['start](child));
+    }
+    release_command(move(command));
+    let result: ChildExit = wait(move(child));
+    if copy(args_ok) {} else { return 8u32; }
+    match copy(started) {
+        SpawnChild::Started {}
+        SpawnChild::AlreadyRunning { return 1u32; }
+        SpawnChild::InvalidProgram { return 2u32; }
+        SpawnChild::Failed(error) { return 3u32; }
+    }
+    match copy(result) {
+        ChildExit::Exited(code) {
+            if eq_u32(copy(code), 42u32) { return 0u32; } else { return 4u32; }
+        }
+        ChildExit::Empty { return 5u32; }
+        ChildExit::Signaled(signal) { return 6u32; }
+        ChildExit::Failed(error) { return 7u32; }
+    }
+}
+"#,
+    );
+    fs::write(directory.join("processes.ak"), process_source).unwrap();
+    for source in ["threads.ak", "processes.ak"] {
+        let built = compiler(&directory)
+            .args(["build", "--release", source, "-o", "program"])
+            .output()
+            .unwrap();
+        assert!(
+            built.status.success(),
+            "{source}: {}",
+            String::from_utf8_lossy(&built.stderr)
+        );
+        let status = Command::new(directory.join("program")).status().unwrap();
+        assert!(status.success(), "{source}: {status}");
+    }
+
+    fs::write(
+        directory.join("invalid.ak"),
+        r#"
+fn worker(input: u32) -> u32 effects(io) { return copy(input); }
+fn entry() -> ThreadEntry { return &worker; }
+"#,
+    )
+    .unwrap();
+    let checked = compiler(&directory)
+        .args(["check", "--json", "invalid.ak"])
+        .output()
+        .unwrap();
+    assert_eq!(checked.status.code(), Some(1), "{checked:?}");
+    assert!(
+        String::from_utf8_lossy(&checked.stdout).contains("T001"),
+        "{checked:?}"
+    );
     fs::remove_dir_all(directory).unwrap();
 }

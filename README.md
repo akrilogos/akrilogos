@@ -38,7 +38,7 @@ cargo run -- replay case.json
 
 `check` 和 `build` 接受一个根文件，并加载其显式声明的源码模块。`build` 先运行静态检查，再将源码模块一起编译为宿主平台的可执行文件。原生构建需要 PATH 上的 Clang 15 或更新版本，以及系统链接工具。`--release` 启用 LLVM 的 `-O2` 优化。`--emit-llvm` 将整个程序输出为一份文本 LLVM IR，可用于检查没有入口的程序，也可以在已有兼容入口时交给 Clang 链接。这种模式无需安装 Clang。省略 `-o` 时，产物默认写到根文件所在目录，沿用根文件主名和目标产物的扩展名。
 
-根文件中的入口 `main` 返回 `unit` 或 `u32`。`unit` 对应退出状态 0，`u32` 交由宿主系统按进程退出状态处理。导入 `std::io` 的程序还可以在入口声明 `own Stdin` 和 `own Stdout` 参数。 [标准流接口](stdlib/README.md#stdio)
+根文件中的入口 `main` 返回 `unit` 或 `u32`。`unit` 对应退出状态 0，`u32` 交由宿主系统按进程退出状态处理。导入 `std::io` 的程序还可以在入口声明 `own Stdin`、`own Stdout` 和 `own Stderr` 参数，每种至多一个。 [标准流接口](stdlib/README.md#stdio)
 
 在同一目录保存以下两个文件，然后运行 `cargo run -- build main.ak -o ./program`。执行 `./program` 的退出状态为 42。
 
@@ -77,15 +77,19 @@ cargo run -- build --c-source examples/zlib/crc32.c --link-lib z -o /tmp/akrilog
 
 ## 标准库
 
-用 `use std::<模块>::<函数>;` 导入编译器自带的标准库。例如，`use std::num::min_u32;` 将 `min_u32` 引入当前文件。Linux x86-64 上，`build` 会自动链接 `std::bytes` 和 `std::io` 共用的 C 运行时。
+用 `use std::<模块>::<函数>;` 导入编译器自带的标准库。例如，`use std::num::min_u32;` 将 `min_u32` 引入当前文件。Linux x86-64 上，`build` 会自动链接所导入标准库模块需要的 C 运行时和线程库。
 
 | 模块 | 接口 |
 | --- | --- |
 | `std::num` | 五种无符号整数的比较、最小值、最大值、回绕加减乘和饱和加减 |
 | `std::ascii` | ASCII 字符分类和大小写转换 |
 | `std::mem` | 通过独占借用交换或替换 `Copy` 值 |
-| `std::bytes` | 显式分配器、可复用的字节缓冲区、带边界检查的索引 |
-| `std::io` | 标准流句柄、读写字节、限长缓冲读取、批量输出、输出十进制整数和刷新 |
+| `std::bytes` | 显式分配器、可复用的字节缓冲区、带边界检查的索引、范围比较、查找、批量追加 |
+| `std::collections` | 动态数组、标量键哈希表和字符串键哈希表 |
+| `std::io` | 标准流句柄、批量读取、写入范围及短写报告 |
+| `std::fs` | 按字节路径只读打开文件、限长读取、显式关闭 |
+| `std::process` | 构造参数列表、按路径启动子进程、等待退出 |
+| `std::thread` | 启动原生线程、等待线程并取得返回值 |
 
 [导入规则](docs/syntax.md#标准库) · [函数签名和返回值](stdlib/README.md)
 

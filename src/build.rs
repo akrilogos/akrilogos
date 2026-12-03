@@ -106,6 +106,9 @@ pub(super) fn run(args: &[String]) -> Result<u8, String> {
                 .0
                 .join(format!("program{}", env::consts::EXE_SUFFIX));
             let mut clang = Command::new("clang");
+            if project.needs_pthreads() {
+                clang.arg("-pthread");
+            }
             clang
                 .arg(if release { "-O2" } else { "-O0" })
                 .args(["-Wno-override-module", "-x", "ir"])
