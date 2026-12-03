@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="128" height="128" viewBox="-6 0 76 76" role="img" aria-labelledby="title">
+  <title id="title">Akrilogos</title>
+  <style>
+    @media (prefers-color-scheme: dark) {
+      path { fill: #75D5E5 }
+    }
+  </style>
+  <path fill="#005C70" fill-rule="evenodd" transform="matrix(1 0 -.18 1 12 0)"
+    d="M0 64 23 12h15l14.6 33H62l-4.8 10H57l4 9H47l-3.7-9H17.1l-3.8 9H0Zm21.6-19H39l-8.7-20.5Z"/>
+</svg>

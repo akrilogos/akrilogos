@@ -1,4 +1,4 @@
-# Akrilogos
+# <img src="assets/wordmark.svg" alt="Akrilogos" width="320">
 
 Akrilogos is a systems programming language designed from the ground up for AI-assisted code generation, editing, and verification. Source code, module interfaces, and machine-readable diagnostics form a contract for tools. Given the function to change and the interfaces it directly depends on, a tool should be able to determine which constraints the change must satisfy and use reproducible check results to guide further edits.
 
