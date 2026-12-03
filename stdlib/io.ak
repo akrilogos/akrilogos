@@ -6,6 +6,7 @@ extern "c" fn ak_std_read_byte() -> u32 effects(block, foreign, io, nondetermini
 extern "c" fn ak_std_write_byte(byte: u32) -> u32 effects(block, foreign, io, nondeterministic);
 extern "c" fn ak_std_write_u64(value: u64) -> u32 effects(block, foreign, io, nondeterministic);
 extern "c" fn ak_std_flush_stdout() -> u32 effects(block, foreign, io, nondeterministic);
+extern "c" fn ak_std_println(text: Str) -> u32 effects(block, foreign, io, nondeterministic);
 pub fn read_byte() -> u32 effects(block, foreign, io, nondeterministic) {
     return ak_std_read_byte();
 }
@@ -30,6 +31,10 @@ pub fn flush_stdout() -> bool effects(block, foreign, io, nondeterministic) {
     return primitive_eq_u32(ak_std_flush_stdout(), 0u32);
 }
 
+pub fn println(text: Str) -> bool effects(block, foreign, io, nondeterministic) {
+    return primitive_eq_u32(ak_std_println(copy(text)), 0u32);
+}
+
 extern "c" fn ak_std_read_stdin_to_end['b, 'a](buffer: &'b mut ByteBuffer, allocator: &'a Allocator, limit: u32) -> u32 effects(allocate, block, foreign, io, nondeterministic);
 extern "c" fn ak_std_write_u32(value: u32) -> u32 effects(block, foreign, io, nondeterministic);
 pub fn read_stdin_to_end['b, 'a](buffer: &'b mut ByteBuffer, allocator: &'a Allocator, limit: u32) -> u32 effects(allocate, block, foreign, io, nondeterministic) {
@@ -52,6 +57,7 @@ extern "c" fn ak_std_read_to_end_from['s, 'b, 'a](stream: &'s Stdin, buffer: &'b
 extern "c" fn ak_std_write_byte_to['s](stream: &'s Stdout, byte: u32) -> u32 effects(block, foreign, io, nondeterministic);
 extern "c" fn ak_std_write_u32_to['s](stream: &'s Stdout, value: u32) -> u32 effects(block, foreign, io, nondeterministic);
 extern "c" fn ak_std_write_u64_to['s](stream: &'s Stdout, value: u64) -> u32 effects(block, foreign, io, nondeterministic);
+extern "c" fn ak_std_println_to['s](stream: &'s Stdout, text: Str) -> u32 effects(block, foreign, io, nondeterministic);
 extern "c" fn ak_std_write_bytes_to['s, 'b](stream: &'s Stdout, buffer: &'b ByteBuffer, offset: u32, count: u32) -> u32 effects(block, foreign, io, nondeterministic);
 extern "c" fn ak_std_flush_output['s](stream: &'s Stdout) -> u32 effects(block, foreign, io, nondeterministic);
 
@@ -83,6 +89,10 @@ pub fn write_u32_to['s](stream: &'s Stdout, value: u32) -> bool effects(block, f
 
 pub fn write_u64_to['s](stream: &'s Stdout, value: u64) -> bool effects(block, foreign, io, nondeterministic) {
     return primitive_eq_u32(ak_std_write_u64_to['s](copy(stream), copy(value)), 0u32);
+}
+
+pub fn println_to['s](stream: &'s Stdout, text: Str) -> bool effects(block, foreign, io, nondeterministic) {
+    return primitive_eq_u32(ak_std_println_to['s](copy(stream), copy(text)), 0u32);
 }
 
 pub fn write_bytes_to['s, 'b](stream: &'s Stdout, buffer: &'b ByteBuffer, offset: u32, count: u32) -> u32 effects(block, foreign, io, nondeterministic) {
@@ -125,6 +135,7 @@ pub enum ReadBytes { Complete, Eof, IoError, LimitExceeded, AllocationFailed }
 pub enum WriteBytes { Complete, ShortWrite(u32), OutOfBounds }
 
 extern "c" fn ak_std_release_stderr(stream: own Stderr) -> unit effects(foreign);
+extern "c" fn ak_std_println_error['s](stream: &'s Stderr, text: Str) -> u32 effects(block, foreign, io, nondeterministic);
 extern "c" fn ak_std_flush_error['s](stream: &'s Stderr) -> u32 effects(block, foreign, io, nondeterministic);
 extern "c" fn ak_std_read_bytes_from['s, 'b, 'a](stream: &'s Stdin, buffer: &'b mut ByteBuffer, allocator: &'a Allocator, count: u32) -> u32 effects(allocate, block, foreign, io, nondeterministic);
 extern "c" fn ak_std_write_output_bytes['s, 'b, 'w](stream: &'s Stdout, buffer: &'b ByteBuffer, offset: u32, count: u32, written: &'w mut u32) -> u32 effects(block, foreign, io, nondeterministic);
@@ -133,6 +144,10 @@ extern "c" fn ak_std_write_error_bytes['s, 'b, 'w](stream: &'s Stderr, buffer: &
 pub fn release_stderr(stream: own Stderr) -> unit effects(foreign) {
     ak_std_release_stderr(move(stream));
     return unit;
+}
+
+pub fn println_error['s](stream: &'s Stderr, text: Str) -> bool effects(block, foreign, io, nondeterministic) {
+    return primitive_eq_u32(ak_std_println_error['s](copy(stream), copy(text)), 0u32);
 }
 
 pub fn flush_error['s](stream: &'s Stderr) -> bool effects(block, foreign, io, nondeterministic) {

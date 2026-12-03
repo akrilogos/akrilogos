@@ -213,6 +213,25 @@ pub enum ExprKind {
         digits: String,
         ty: String,
     },
+    Float {
+        number: String,
+        ty: &'static str,
+    },
+    StringLiteral(String),
     Bool(bool),
     Unit,
+}
+
+pub(crate) fn finite_float_bits(number: &str, ty: &str) -> Option<u64> {
+    match ty {
+        "f32" => {
+            let value: f32 = number.parse().ok()?;
+            value.is_finite().then(|| u64::from(value.to_bits()))
+        }
+        "f64" => {
+            let value: f64 = number.parse().ok()?;
+            value.is_finite().then(|| value.to_bits())
+        }
+        _ => unreachable!("unknown float type"),
+    }
 }

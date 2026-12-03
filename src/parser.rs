@@ -535,6 +535,23 @@ impl<'a> Parser<'a> {
                 self.bump();
                 kind
             }
+            TokenKind::Float { number, ty } => {
+                let kind = ExprKind::Float {
+                    number: number.clone(),
+                    ty,
+                };
+                self.bump();
+                kind
+            }
+            TokenKind::StringLiteral(text) => {
+                let kind = ExprKind::StringLiteral(text.clone());
+                self.bump();
+                kind
+            }
+            TokenKind::CAbi => {
+                self.bump();
+                ExprKind::StringLiteral("c".into())
+            }
             TokenKind::Keyword("true" | "false") => {
                 ExprKind::Bool(self.bump().kind == TokenKind::Keyword("true"))
             }

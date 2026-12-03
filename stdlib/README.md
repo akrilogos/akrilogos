@@ -11,6 +11,72 @@ Replace `T` in the function names below with `u8`, `u16`, `u32`, `u64`, or `usiz
 | `wrapping_add_T`, `wrapping_sub_T`, `wrapping_mul_T` | `T`, wrapping at the type's bit width |
 | `saturating_add_T`, `saturating_sub_T` | `T`, returning the type's maximum on overflow and zero on underflow |
 
+## `std::math`
+
+### Unsigned integers
+
+Replace `T` in the function names with `u8`, `u16`, `u32`, `u64`, or `usize`. Arguments use that type. The functions are effect-free.
+
+| Function | Result |
+| --- | --- |
+| `clamp_T(value, lower, upper)` | Clamps to the inclusive bounds. Returns `lower` if the bounds are reversed |
+| `checked_add_T(a, b)`, `checked_sub_T(a, b)`, `checked_mul_T(a, b)` | Checked sum, difference, or product. A negative difference returns `Overflow` |
+| `div_trunc_T(a, b)`, `div_ceil_T(a, b)` | Quotient rounded down or up, respectively |
+| `div_exact_T(a, b)` | Quotient when `b` divides `a` exactly. Returns `UnexpectedRemainder` when the remainder is nonzero |
+| `rem_T(a, b)` | Unsigned remainder |
+| `gcd_T(a, b)` | Greatest common divisor. Returns zero when both inputs are zero |
+| `lcm_T(a, b)` | Checked least common multiple. Returns `Value(0)` if either input is zero |
+| `powi_T(base, exponent)` | Checked integer power. An exponent of zero returns `Value(1)` for every base |
+| `sqrt_T(value)` | Integer square root rounded down, with the same type as the input |
+| `is_power_of_two_T(value)` | Returns `true` for positive powers of two and `false` for all other inputs |
+| `floor_power_of_two_T(value)` | Greatest power of two at most `value`, or zero for input zero |
+| `ceil_power_of_two_T(value)` | Checked smallest power of two at least `value`. Returns `Value(1)` for input zero |
+
+Checked operations return `CheckedU8`, `CheckedU16`, `CheckedU32`, `CheckedU64`, or `CheckedUsize`, with `Value(T)` and `Overflow` variants. The division and remainder functions return the corresponding `DivisionU8`, `DivisionU16`, `DivisionU32`, `DivisionU64`, or `DivisionUsize` enum. Its variants are `Value(T)`, `DivisionByZero`, and `UnexpectedRemainder`. Import the result type to match it.
+
+```text
+use std::math::CheckedU32;
+use std::math::powi_u32;
+
+fn main() -> u32 {
+    match powi_u32(2u32, 5u32) {
+        CheckedU32::Value(result) { return copy(result); }
+        CheckedU32::Overflow { return 1u32; }
+    }
+}
+```
+
+### Floating point
+
+Replace `T` with `f32` or `f64`. Arguments and numeric results use that type. Trigonometric functions use radians.
+
+| Function | Result |
+| --- | --- |
+| `abs_T(x)` | Absolute value, with positive zero for either input zero |
+| `clamp_T(x, lower, upper)` | Limits `x` to the inclusive bounds. A NaN argument propagates. Reversed bounds return `lower` |
+| `round_T(x)` | Nearest integral value, with ties rounded away from zero |
+| `ceil_T(x)`, `floor_T(x)`, `trunc_T(x)` | Integral value rounded toward positive infinity, negative infinity, or zero, respectively |
+| `sqrt_T(x)`, `pow_T(base, exponent)` | Square root and floating-point power |
+| `sin_T(x)`, `cos_T(x)`, `tan_T(x)` | Sine, cosine, and tangent |
+| `asin_T(x)`, `acos_T(x)`, `atan_T(x)`, `atan2_T(y, x)` | Inverse trigonometric functions. `atan2_T` uses both signs to select the quadrant |
+| `sinh_T(x)`, `cosh_T(x)`, `tanh_T(x)` | Hyperbolic sine, cosine, and tangent |
+| `exp_T(x)`, `exp2_T(x)`, `expm1_T(x)` | e raised to x, 2 raised to x, and e raised to x minus 1 |
+| `ln_T(x)`, `log2_T(x)`, `log10_T(x)`, `log1p_T(x)` | Natural, base-2, base-10, and natural logarithm of 1 + x |
+| `log_T(base, x)` | Logarithm of `x` with a positive finite base other than 1. An invalid base returns NaN |
+| `eq_T(a, b)`, `lt_T(a, b)` | IEEE equality and strict less-than. Both return false for unordered operands |
+| `is_nan_T(x)`, `is_inf_T(x)`, `signbit_T(x)` | Test for NaN, either infinity, or a set sign bit, respectively |
+
+`clamp_T`, `eq_T`, `lt_T`, and `is_nan_T` are effect-free. The other floating-point functions use the system `libm` and declare `effects(foreign)`. On Linux x86-64, `build` links `libm` automatically. Domain and range results follow `libm`. For example, `ln_T(0)` yields negative infinity and `sqrt_T` of a negative number yields NaN.
+
+```text
+use std::math::round_f64;
+use std::math::sin_f64;
+
+pub fn rounded_sine() -> f64 effects(foreign) {
+    return round_f64(sin_f64(1.0f64));
+}
+```
+
 ## `std::ascii`
 
 The input is a `u32` character code. The following classification functions return `bool`.
@@ -19,6 +85,9 @@ The input is a `u32` character code. The following classification functions retu
 - `is_ascii_alphabetic`, `is_ascii_uppercase`, and `is_ascii_lowercase` test for letters, uppercase letters, and lowercase letters, respectively.
 - `is_ascii_digit`, `is_ascii_hexdigit`, and `is_ascii_alphanumeric` test for decimal digits, hexadecimal digits, and alphanumeric characters, respectively.
 - `is_ascii_whitespace` tests for space and character codes 9 through 13.
+- `is_ascii_control` tests for codes 0 through 31 and 127.
+- `is_ascii_printable` tests for codes 32 through 126. `is_ascii_graphical` tests for codes 33 through 126.
+- `is_ascii_punctuation` tests for graphical ASCII characters other than letters and digits.
 
 `to_ascii_uppercase` and `to_ascii_lowercase` return `u32`. They convert ASCII letters and return all other character codes as given.
 
@@ -39,9 +108,12 @@ The native `main` entry point can accept `own Stdin`, `own Stdout`, and `own Std
 | `write_byte_to['s](stream: &'s Stdout, byte: u32)` | `write_byte` |
 | `write_u32_to['s](stream: &'s Stdout, value: u32)` | `write_u32` |
 | `write_u64_to['s](stream: &'s Stdout, value: u64)` | `write_u64` |
+| `println_to['s](stream: &'s Stdout, text: Str)` | `println` |
 | `flush_output['s](stream: &'s Stdout)` | `flush_stdout()` |
 
 The explicit-handle interfaces use the return values and effects described below. The prototype interfaces directly access the process's standard streams and remain available for existing callers.
+
+`println_error['s](stream: &'s Stderr, text: Str) -> bool` writes to stderr, appends an LF newline, and flushes. Like `println_to`, it returns `true` when all three operations succeed. Both preserve embedded NUL bytes.
 
 | Interface returning an enum | Variants |
 | --- | --- |
@@ -59,6 +131,7 @@ Import the functions and their result types from `std::io`, for example with `us
 | `write_u32(value: u32) -> bool` | Writes the value in decimal to standard output. Returns `true` on success |
 | `write_u64(value: u64) -> bool` | Writes the value in decimal to standard output. Returns `true` on success |
 | `flush_stdout() -> bool` | Flushes the standard output buffer. Returns `true` on success |
+| `println(text: Str) -> bool` | Writes the UTF-8 text to standard output, appends an LF newline, and flushes. Returns `true` when all three operations succeed |
 
 `read_stdin_to_end['b, 'a](buffer: &'b mut ByteBuffer, allocator: &'a Allocator, limit: u32) -> u32` appends standard input to the buffer. The limit applies to the total byte count after appending, including bytes already in the buffer.
 
@@ -106,26 +179,88 @@ Range interfaces use `offset` and `count` to specify a byte range. An empty rang
 | --- | --- |
 | `equal_byte_ranges(left, left_offset, right, right_offset, count) -> ByteRangeComparison` | `Equal`, `NotEqual`, or `OutOfBounds` |
 | `find_byte(buffer, offset, count, byte) -> FindByte` | `Found(u32)` with the absolute offset of the first match, `NotFound`, `OutOfBounds`, or `InvalidByte` |
+| `find_bytes(buffer, offset, count, needle, needle_offset, needle_count) -> FindBytes` | `Found(u32)` with the absolute offset of the first complete match, `NotFound`, or `OutOfBounds` if either range is invalid. A valid empty needle matches at `offset`. Embedded NUL bytes participate in the search |
 | `append_bytes(destination, allocator, source, offset, count) -> AppendBytes` | `Complete`, `OutOfBounds`, `LimitExceeded`, or `AllocationFailed`. On failure, the destination retains its length and contents |
+| `append_str(destination, allocator, text: Str) -> AppendBytes` | Appends all UTF-8 bytes, including embedded NUL. Returns `Complete`, `LimitExceeded`, or `AllocationFailed`. On failure, the destination retains its length and contents |
 
 `append_bytes` borrows the destination exclusively and the source through a shared borrow, and declares `allocate` and `foreign`. Comparison and search declare `foreign`.
 
+`append_str` borrows the destination exclusively and declares `allocate` and `foreign`. Appending an empty string succeeds without allocating.
+
+`read_uint(buffer, offset, width, order) -> ReadUint` reads an unsigned integer occupying 1 through 8 bytes, using `ByteOrder::Little` or `ByteOrder::Big`. The result is `Value(u64)`, `InvalidWidth`, or `OutOfBounds`. It declares `foreign`.
+
+`append_uint(buffer, allocator, value, width, order) -> AppendUint` uses the same widths and byte orders. It returns `Complete`, `InvalidWidth`, `ValueOutOfRange`, `LimitExceeded`, or `AllocationFailed`. It preserves the original buffer on failure and declares `allocate` and `foreign`.
+
+## `std::base64`
+
+`encode(destination, allocator, source, offset, count)` and `decode(destination, allocator, source, offset, count)` append the converted byte range to the destination. Both use the standard padded RFC 4648 alphabet. Decoding requires canonical padding and rejects whitespace and nonzero padding bits. Both return `Base64Result` with variants `Complete`, `OutOfBounds`, `InvalidEncoding` (decode), `LimitExceeded`, and `AllocationFailed`. Failure preserves the destination and a valid empty range appends nothing. Both declare `allocate` and `foreign`.
+
+## `std::unicode`
+
+`utf8_validate(buffer, offset, count) -> ValidateUtf8` returns `Valid`, `InvalidUtf8(u32)`, or `OutOfBounds`. `utf8_count(buffer, offset, count) -> CountUtf8` returns `Count(u32)` on success and has the same failure variants. `InvalidUtf8` carries the absolute offset where the malformed or incomplete sequence starts. A valid empty range has zero code points. Both declare `foreign`.
+
+`utf8_next(buffer, cursor, end) -> NextUtf8` reads one scalar from a shared `ByteBuffer` borrow. Pass the absolute byte offset through an exclusive borrow of a `u32`. `end` is the exclusive byte bound. `Codepoint(u32)` returns the scalar and advances the cursor by its encoded length. At `end`, the function returns `End`. A malformed or incomplete sequence returns `InvalidUtf8(u32)` with its starting offset. A cursor past `end` or an `end` past the buffer length returns `OutOfBounds`. Only `Codepoint` advances the cursor. The function declares `foreign`.
+
+`append_utf8(buffer, allocator, codepoint) -> AppendUtf8` appends the UTF-8 encoding of a Unicode scalar value. It returns `Complete`, `InvalidCodepoint`, `LimitExceeded`, or `AllocationFailed`. Surrogates and values above U+10FFFF are invalid. Failure preserves the buffer. The function declares `allocate` and `foreign`.
+
+## `std::fmt`
+
+`parse_u64(buffer, offset, count, base) -> ParseU64` parses an unsigned integer from a byte range in a borrowed `ByteBuffer`. The base must be 2 through 36. The accepted digits are ASCII `0–9`, `a–z`, and `A–Z` when their digit values are below the base. The range must contain at least one digit and contain only digits. The result is `Value(u64)`, `OutOfBounds`, `InvalidBase`, `InvalidDigit`, or `Overflow`. Parsing declares `foreign` and uses no heap allocation.
+
+`append_u64(buffer, allocator, value, base) -> AppendU64` appends the ASCII representation of a `u64` in base 2 through 36. It emits lowercase digits `a–z`, represents zero as `0`, and omits prefixes and padding. It returns `Complete`, `InvalidBase`, `LimitExceeded`, or `AllocationFailed`. Failure preserves the buffer length and contents. The function declares `allocate` and `foreign`.
+
+## `std::http`
+
+The native HTTP library uses blocking TCP on Linux x86-64. It parses HTTP/1.0 and HTTP/1.1 and formats HTTP/1.1. Each client or server connection handles one exchange. TLS, redirects, content decompression, connection reuse, protocol upgrades, and `Expect: 100-continue` are outside this interface.
+
+| Interface | Behavior |
+| --- | --- |
+| `empty_head()`, `release_head(head)` | Create and consume an `own HttpHead`. A successful read replaces the previous head. |
+| `version(head)`, `status(head)` | Return `HttpVersion::Unset`, `Http10`, or `Http11`, and the numeric status. An empty head or a request has status zero. |
+| `append_method`, `append_target`, `append_reason`, `append_head_bytes` | Append the requested start-line field or all original head bytes to a destination buffer. Pass `(head, output, allocator)`. |
+| `append_header(head, name, occurrence, output, allocator)` | Append a header value with surrounding optional whitespace removed. Header names are case-insensitive and duplicate fields are indexed in wire order, starting at zero. |
+| `parse_request(input, head, body, allocator, limit)` | Parse one complete request from a shared `ByteBuffer` borrow. |
+| `parse_response(input, head_only, head, body, allocator, limit)` | Parse one complete response. Set `head_only` when the request method was `HEAD`. |
+| `format_request(output, allocator, method, target, host, headers, body)` | Append a request with `Host`, `Content-Length`, and `Connection: close`. The target is supplied in wire form, for example `"/items?limit=1"`. |
+| `format_response(output, allocator, status, reason, headers, body, head_only)` | Append a final response. For a `HEAD` reply, pass the representation in `body` to compute `Content-Length` and set `head_only` to omit those bytes from the wire. Statuses 204 and 304 require an empty body. |
+| `fetch(host, port, request, head, body, allocator, limit)` | Resolve the TCP peer, send the supplied request bytes, read the final response, and close the connection. `host` is the DNS name or numeric address of the peer. The wire `Host` field is supplied separately when the request is formatted. |
+| `empty_listener()`, `listen(listener, host, port)`, `local_port(listener)`, `close_listener(listener)` | Create, bind, query, and consume an `own HttpListener`. Port zero requests an ephemeral port. `local_port` returns zero if querying the address fails. |
+| `empty_connection()`, `accept(listener, connection)`, `receive_request(connection, head, body, allocator, limit)`, `respond(connection, response)`, `close_connection(connection)` | Accept into an empty `own HttpConnection`, read the request, send the formatted response, then consume the handle. Close the handle after a receive failure. If a response fails wire validation, it can be corrected and retried. |
+
+Formatting takes `headers` as a `Str` with one complete CRLF-terminated line per extra field or an empty string. The formatter controls `Host`, `Content-Length`, `Transfer-Encoding`, and `Connection`, and rejects `Expect` and `Upgrade` in extra fields.
+
+Reading appends body bytes to the caller's buffer and applies `limit` to newly appended bytes. The head limit is 16 KiB including the start line and final CRLF. The reader handles content-length, chunked transfer coding, and close-delimited response bodies. It validates and discards trailers and skips informational responses before the final response. Requests without a length or transfer coding have an empty body. On failure, the saved head and byte buffer contents are preserved.
+
+Import `HttpResult` from `std::http` to handle results. `Complete` indicates success. `InvalidMessage`, `Truncated`, `HeadTooLarge`, `BodyTooLarge`, and `Unsupported` describe protocol and size failures. `NotFound` indicates an absent field, including a field from the other message type. `InvalidState` indicates a handle that is empty, occupied, or out of sequence for the operation. `ResolutionFailed`, `IoError`, and `AllocationFailed` report native failures.
+
+Parsing, formatting, and copying fields declare `allocate` and `foreign`. Live TCP operations declare `block`, `foreign`, `io`, and `nondeterministic`, and operations that create sockets or accumulate messages also declare `allocate`. Closing a socket also declares `release`. Creating empty handles declares `foreign`, and `release_head` declares `foreign` and `release`.
+
 ## `std::fs`
 
-`empty_file() -> own File` creates an empty handle. Open and read the file through an exclusive borrow, then pass the handle to `close_file` to consume it. A path is the entire byte sequence in a `ByteBuffer` and resolves according to the host filesystem's rules. Empty paths and paths containing NUL return `InvalidPath`.
+`empty_file() -> own File` creates an empty handle. Open, read, write, and flush the file through an exclusive borrow, then pass the handle to `close_file` to consume it. A path is the entire byte sequence in a `ByteBuffer` and resolves according to the host filesystem's rules. Empty paths and paths containing NUL return `InvalidPath`.
 
 | Function | Result |
 | --- | --- |
 | `open_read(file, path) -> OpenFile` | `Opened`, `AlreadyOpen`, `InvalidPath`, `NotFound`, `PermissionDenied`, `AllocationFailed`, or `IoError`. After an open failure, an empty handle can be retried, and an open handle retains its original file and position |
+| `open_write(file, path) -> OpenFile` | Creates a file or truncates an existing file to zero bytes and opens it for writing. Uses the same open results and handle rules as `open_read` |
 | `read_file_to_end(file, buffer, allocator, limit) -> ReadToEnd` | Uses the total length limit, prefix retention, and read resumption semantics of `std::io::read_to_end` |
 | `read_file_bytes(file, buffer, allocator, count) -> ReadBytes` | Uses the read semantics of `std::io::read_bytes_from` |
+| `write_file_bytes(file, buffer, offset, count) -> WriteFileBytes` | Returns `Complete`, `ShortWrite(u32)` with the number of bytes accepted, `OutOfBounds`, or `NotWritable`. An empty or read-only handle returns `NotWritable`; a valid empty range on a writable handle returns `Complete` |
+| `flush_file(file) -> bool` | Flushes a writable handle's buffered output. Returns `false` on a flush failure or when the handle is empty or read-only |
+| `seek_file_to(file, offset) -> SeekFile` | Seeks to the specified unsigned byte offset from the start of the file |
+| `seek_file_from_end(file, distance) -> SeekFile` | Seeks the specified unsigned number of bytes backward from EOF. Zero selects EOF |
+| `file_position(file) -> FilePosition` | Returns `Offset(u64)` with the stream's logical byte position, accounting for buffering |
 | `close_file(file: own File) -> bool` | Returns `true` if it closes the file successfully or consumes an empty handle. If closing fails, it returns `false` and still consumes the handle |
 
-Import `ReadToEnd` and `ReadBytes` from `std::io` for pattern matching. Reading from an empty handle returns `IoError`. `empty_file` declares `foreign`. Opening and reading declare `allocate`, `block`, `foreign`, `io`, and `nondeterministic`. Closing declares `block`, `foreign`, `io`, `nondeterministic`, and `release`.
+Import `ReadToEnd` and `ReadBytes` from `std::io` for pattern matching. Reading from an empty or write-only handle returns `IoError`, including for a zero-length request. Buffered write counts record bytes accepted by the stream. Check the result of `flush_file` or `close_file` to detect errors writing buffered output.
+
+`empty_file` declares `foreign`. Opening and reading declare `allocate`, `block`, `foreign`, `io`, and `nondeterministic`. Writing and flushing declare `block`, `foreign`, `io`, and `nondeterministic`. Closing also declares `release`.
+
+Positioning operations use an exclusive borrow and declare `block`, `foreign`, `io`, and `nondeterministic`. Seek success returns `Complete`, clears EOF, and may flush pending writes. All three positioning operations can return `NotOpen`, `NotSeekable`, `OutOfRange`, or `IoError`.
 
 ## `std::collections`
 
-Collections are owned resources that require explicit release. Type arguments use the types currently supported by `Copy` generics, including `bool`, unsigned integers, `usize`, and `unit`. For example, `empty_array_list[u32]()` creates an `own ArrayList[u32]`. Queries use shared borrows, and modifications use exclusive borrows. Creating an empty collection allocates no storage. After its first allocation, the collection retains the allocator state required for growth and release.
+Collections are owned resources that require explicit release. Type arguments use the types supported by `Copy` generics, including `bool`, unsigned integers, `usize`, `f32`, `f64`, and `unit`. For example, `empty_array_list[u32]()` creates an `own ArrayList[u32]`. Queries use shared borrows, and modifications use exclusive borrows. Creating an empty collection allocates no storage. After its first allocation, the collection retains the allocator state required for growth and release.
 
 | Type | Creation and release | Basic operations |
 | --- | --- | --- |
@@ -133,13 +268,25 @@ Collections are owned resources that require explicit release. Type arguments us
 | `HashMap[K, V]` | `empty_hash_map`, `release_hash_map` | `hash_map_len(map)` returns the key count. `hash_map_put(map, allocator, key, value)` inserts or overwrites, `hash_map_get(map, key, output)` looks up an entry, `hash_map_remove(map, key)` removes an entry, and `hash_map_next(map, cursor, key, value)` reads keys and values one entry at a time. Scalar keys are compared by value. |
 | `StringHashMap[V]` | `empty_string_hash_map`, `release_string_hash_map` | `string_hash_map_len`, `string_hash_map_put`, `string_hash_map_get`, and `string_hash_map_remove` follow the argument order of the scalar-key versions and use a shared borrow of a `ByteBuffer` for the key. `string_hash_map_next(map, cursor, key, allocator, value)` copies the next entry's key into the caller's buffer and writes out the value. |
 
+Floating-point hash keys use their IEEE 754 bit patterns for equality, so positive and negative zero are distinct keys. Array list sorting and lower-bound searches order floating-point values by those bit patterns interpreted as unsigned integers.
+
 String keys are compared by their full byte contents and can be empty or contain NUL. The map copies the bytes when inserting a new key, so the caller can modify or release the input buffer afterward. Iteration uses a caller-supplied `u32` cursor starting at zero. Iteration order is unspecified. Restart at zero after modifying the map.
+
+| Interface | Behavior |
+| --- | --- |
+| `array_list_insert(list, allocator, index, value) -> bool` | Inserts before the given index and shifts later elements to the right. An index equal to the length appends. Failure preserves the list |
+| `array_list_ordered_remove(list, index, output) -> bool` | Writes the removed element to `output` and shifts later elements to the left. An invalid index preserves the list and output |
+| `array_list_capacity(list) -> u32` | Returns the total capacity |
+| `array_list_clear(list) -> unit` | Removes all elements and retains capacity |
+| `array_list_sort(list) -> unit` | Sorts in ascending order in place with heapsort and no allocation. Boolean order is false before true |
+| `array_list_lower_bound(list, value) -> u32` | On an ascending list, returns the index of the first element greater than or equal to the value, or the length if every element is smaller. Runs in logarithmic time |
+| `hash_map_reserve(map, allocator, capacity) -> bool`, `string_hash_map_reserve(map, allocator, capacity) -> bool` | Reserve room for at least the given total entry count. Failure preserves existing entries. Successful growth may change iteration order. Inserting a new string key may still allocate its copied bytes |
 
 The basic operations in the table return `bool`, except for length queries and string map iteration. Depending on the operation, `false` indicates allocation or capacity failure, an out-of-bounds index, an empty collection, a missing key, or the end of iteration. String map iteration returns `StringHashMapNext::Entry`, `End`, or `AllocationFailed`. Failed operations preserve existing data and output parameters. Reaching the end of iteration preserves the cursor and output parameters.
 
 All operations declare `foreign`. Reserving, appending, inserting, and iterating over string maps also declare `allocate`. Releasing collections and removing string keys also declare `release`.
 
-Native builds support Linux x86-64. When manually linking a program that uses `std::bytes`, `std::collections`, `std::fs`, or `std::io` and was generated with `build --emit-llvm`, pass the C adapter to Clang as well. [io.c](io.c)
+Native builds support Linux x86-64. When manually linking a program that uses `std::base64`, `std::bytes`, `std::collections`, `std::fmt`, `std::fs`, `std::io`, or `std::unicode` and was generated with `build --emit-llvm`, pass the C adapter to Clang as well. [io.c](io.c)
 
 ## `std::process`
 
@@ -152,9 +299,14 @@ On Linux x86-64, programs can start child processes by path. The first argument 
 | `release_command(move(command))` | Releases the argument list. The list can be released once the spawn call returns |
 | `empty_child()` | Returns an empty `own Child` |
 | `spawn(command, child)` | Takes a shared borrow of the command and an exclusive borrow of the child handle. Returns `Started`, `AlreadyRunning`, `InvalidProgram`, or `Failed(u32)` with a POSIX error code. On failure, the original handle is preserved |
+| `spawn_in(command, child, directory)` | Like `spawn`, with a borrowed `ByteBuffer` specifying the child's working directory. A relative executable path resolves from that directory. Returns `Failed(EINVAL)` for an empty path or a path containing NUL, and `Failed(ENOSYS)` if libc lacks the spawn directory action |
 | `wait(move(child))` | Consumes the handle and waits for the child to exit. Returns `Empty`, `Exited(u32)`, `Signaled(u32)`, or `Failed(u32)` with a POSIX error code |
+| `try_wait(child)` | Takes an exclusive borrow. Returns `ChildPoll::Running` immediately if the child is still running. Otherwise reports `Empty`, `Exited(u32)`, `Signaled(u32)`, or `Failed(u32)` |
+| `kill(child)` | Takes an exclusive borrow, sends `SIGKILL` to a running child, and waits for it to exit. Returns the child's exit status as `ChildExit`, including its original exit status if it already finished |
 
-`spawn` requires `effects(allocate, block, foreign, io, nondeterministic, spawn)`, and `wait` requires `effects(block, foreign, nondeterministic, release, sync)`. `AlreadyRunning` means the handle still holds the previously started child. Use `wait` to reap it even if it has already exited.
+`try_wait` and `kill` clear the handle after reaping the child or if the OS reports `ECHILD`. Other failures leave it available for retry. An empty handle can be reused with `spawn` or `spawn_in`. `AlreadyRunning` means the handle still holds a previously started child, including a child that has exited and is awaiting collection.
+
+`spawn` and `spawn_in` require `effects(allocate, block, foreign, io, nondeterministic, spawn)`. `wait` and `kill` require `effects(block, foreign, nondeterministic, release, sync)`. `try_wait` requires `effects(foreign, nondeterministic, release, sync)`.
 
 ## `std::thread`
 
@@ -164,6 +316,8 @@ On Linux x86-64, use `&worker` to turn an effect-free Akrilogos function into a 
 | --- | --- |
 | `empty_thread()` | Returns an empty `own Thread` |
 | `spawn(thread, allocator, entry, input)` | Takes an exclusive borrow of the thread handle and a shared borrow of the allocator. Passes the `ThreadEntry` and input by value. Returns `Started`, `AlreadyRunning`, or `Failed(u32)` with a POSIX error code. On failure, the original handle is preserved |
+| `spawn_with_stack(thread, allocator, entry, input, stack_size)` | Like `spawn`, with a stack size in bytes as a `usize`. Zero selects the platform default. An invalid size returns `Failed(u32)` with the POSIX error code |
 | `join(move(thread))` | Consumes the handle and waits for the thread to finish. Returns `Empty`, `Returned(u32)`, or `Failed(u32)` with a POSIX error code |
+| `detach(thread)` | Takes an exclusive borrow. Returns `Detached` and clears the handle on success. The detached thread releases its resources on completion. An empty handle returns `Empty`. A failure returns `Failed(u32)` and preserves the handle |
 
-`spawn` requires `effects(allocate, foreign, nondeterministic, spawn)`, and `join` requires `effects(block, foreign, nondeterministic, release, sync)`. `AlreadyRunning` means the handle still holds the previously started thread. Use `join` to reclaim it even if it has already returned.
+`spawn` and `spawn_with_stack` require `effects(allocate, foreign, nondeterministic, spawn)`. `join` requires `effects(block, foreign, nondeterministic, release, sync)`. `detach` requires `effects(foreign, nondeterministic, release)`. `AlreadyRunning` means the handle still holds a previously started thread. Call `join` to get its result or `detach` to let it finish independently. A cleared thread handle can be reused.

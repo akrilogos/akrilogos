@@ -3,7 +3,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::{
     ast::*,
     diagnostics::{Diagnostic, Diagnostics, Span},
-    lexer::INTEGER_TYPES,
+    lexer::{FLOAT_TYPES, INTEGER_TYPES},
     project::Functions,
 };
 
@@ -106,7 +106,7 @@ fn plain(name: &str) -> Type {
 }
 
 fn scalar(name: &str) -> bool {
-    name == "bool" || INTEGER_TYPES.contains(&name)
+    name == "bool" || INTEGER_TYPES.contains(&name) || FLOAT_TYPES.contains(&name)
 }
 
 pub fn check(program: &Program, diagnostics: &mut Diagnostics) {
@@ -129,7 +129,7 @@ pub(crate) fn check_functions(
 ) {
     for decl in &functions.enums {
         if scalar(&decl.name)
-            || decl.name == "ThreadEntry"
+            || matches!(decl.name.as_str(), "Str" | "ThreadEntry")
             || options.resource_types.contains(&decl.name)
         {
             diagnostics.push(Diagnostic::error(
@@ -209,6 +209,10 @@ impl FunctionCheck<'_> {
         })
     }
 
+    fn copy_value_type(&self, name: &str) -> bool {
+        name == "Str" || self.copy_type(name)
+    }
+
     fn resource_type(&self, ty: &TypeName) -> bool {
         let arity = match ty.name.as_str() {
             "ArrayList" | "StringHashMap" => 1,
@@ -224,7 +228,7 @@ impl FunctionCheck<'_> {
         let valid = match ty {
             Type::Plain(name) => {
                 name == "ThreadEntry"
-                    || self.copy_type(name)
+                    || self.copy_value_type(name)
                     || self
                         .functions
                         .find_enum(self.function.span.file, name)
@@ -239,7 +243,7 @@ impl FunctionCheck<'_> {
                     self.error(span, "B001", format!("unknown lifetime `'{lifetime}`"));
                     return false;
                 }
-                (target.args.is_empty() && self.copy_type(&target.name))
+                (target.args.is_empty() && self.copy_value_type(&target.name))
                     || self.resource_type(target)
             }
         };
@@ -264,7 +268,7 @@ impl FunctionCheck<'_> {
                 ),
                 Formal::Type { name, bound } => {
                     if scalar(name)
-                        || name == "ThreadEntry"
+                        || matches!(name.as_str(), "Str" | "ThreadEntry")
                         || self.options.resource_types.contains(name)
                         || self.functions.find_enum(function.span.file, name).is_some()
                         || !types.insert(name)
@@ -359,8 +363,8 @@ impl FunctionCheck<'_> {
     }
 
     fn check_foreign_signature(&mut self) {
-        fn integer(ty: &Type) -> bool {
-            matches!(ty, Type::Plain(name) if matches!(name.as_str(), "u32" | "u64" | "usize"))
+        fn c_scalar(ty: &Type) -> bool {
+            matches!(ty, Type::Plain(name) if matches!(name.as_str(), "u32" | "u64" | "usize" | "f32" | "f64"))
         }
 
         let function = self.function;
@@ -404,23 +408,42 @@ impl FunctionCheck<'_> {
             let thread_entry = standard
                 && function.name == "ak_std_spawn_thread"
                 && param.ty == plain("ThreadEntry");
+            let static_text = standard
+                && matches!(
+                    function.name.as_str(),
+                    "ak_std_println"
+                        | "ak_std_println_to"
+                        | "ak_std_println_error"
+                        | "ak_std_append_str"
+                        | "ak_std_http_append_header"
+                        | "ak_std_http_format_request"
+                        | "ak_std_http_format_response"
+                        | "ak_std_http_fetch"
+                        | "ak_std_http_listen"
+                )
+                && param.ty == plain("Str");
             if param.comptime
-                || !(integer(&param.ty) || byte_ref || resource || scalar_output || thread_entry)
+                || !(c_scalar(&param.ty)
+                    || byte_ref
+                    || resource
+                    || scalar_output
+                    || thread_entry
+                    || static_text)
             {
                 self.error(
                     param.span,
                     "C002",
-                    "C parameters require a runtime u32, u64, usize, or shared u8 reference",
+                    "C parameters require a runtime u32, u64, usize, f32, f64, or shared u8 reference",
                 );
             }
         }
         let owned_result =
             standard && matches!(&function.result, Type::Own(name) if self.resource_type(name));
-        if !(integer(&function.result) || function.result == plain("unit") || owned_result) {
+        if !(c_scalar(&function.result) || function.result == plain("unit") || owned_result) {
             self.error(
                 function.span,
                 "C002",
-                "C results require u32, u64, usize, or unit",
+                "C results require u32, u64, usize, f32, f64, or unit",
             );
         }
     }
@@ -867,7 +890,7 @@ impl FunctionCheck<'_> {
                 ..
             } = &binding.ty
             {
-                if target.args.is_empty() && self.copy_type(&target.name) {
+                if target.args.is_empty() && self.copy_value_type(&target.name) {
                     if let Some(value) = &value {
                         self.require(value, &plain(&target.name), value_span);
                     }
@@ -933,6 +956,7 @@ impl FunctionCheck<'_> {
                 }
             }
             ExprKind::Unit => Some(Value::new(plain("unit"))),
+            ExprKind::StringLiteral(_) => Some(Value::new(plain("Str"))),
             ExprKind::Bool(_) => Some(Value {
                 comptime: true,
                 ..Value::new(plain("bool"))
@@ -962,6 +986,20 @@ impl FunctionCheck<'_> {
                     ..Value::new(plain(ty))
                 })
             }
+            ExprKind::Float { number, ty } => {
+                if finite_float_bits(number, ty).is_none() {
+                    self.error(
+                        span,
+                        "T001",
+                        format!("float literal out of range for `{ty}`"),
+                    );
+                    return None;
+                }
+                Some(Value {
+                    comptime: true,
+                    ..Value::new(plain(ty))
+                })
+            }
             ExprKind::Copy(place) => {
                 let binding = self.binding(env, &place.name, place.span)?;
                 if !self.access(&binding, &place.name, place.span, false, reachable) {
@@ -969,7 +1007,7 @@ impl FunctionCheck<'_> {
                 }
                 if place.deref {
                     if let Type::Ref { target, .. } = &binding.ty {
-                        if target.args.is_empty() && self.copy_type(&target.name) {
+                        if target.args.is_empty() && self.copy_value_type(&target.name) {
                             return Some(Value::new(plain(&target.name)));
                         }
                     }
@@ -1294,41 +1332,45 @@ impl ScalarBits {
 
 pub(crate) struct Intrinsic {
     pub operand: &'static str,
-    pub operator: IntegerOperator,
+    pub operator: ScalarOperator,
 }
 
 #[derive(Clone, Copy)]
-pub(crate) enum IntegerOperator {
+pub(crate) enum ScalarOperator {
     Less,
     Equal,
     Add,
     Subtract,
     Multiply,
+    Divide,
+    Remainder,
+    BitAnd,
 }
 
 impl Intrinsic {
     pub fn result(&self) -> &'static str {
         match self.operator {
-            IntegerOperator::Less | IntegerOperator::Equal => "bool",
-            IntegerOperator::Add | IntegerOperator::Subtract | IntegerOperator::Multiply => {
-                self.operand
-            }
+            ScalarOperator::Less | ScalarOperator::Equal => "bool",
+            _ => self.operand,
         }
     }
 }
 
 pub(crate) fn intrinsic(name: &str, standard: bool) -> Option<Intrinsic> {
     let (operator, operand) = match name {
-        "less_u32" => (IntegerOperator::Less, "u32"),
-        "add_wrapping_u32" => (IntegerOperator::Add, "u32"),
+        "less_u32" => (ScalarOperator::Less, "u32"),
+        "add_wrapping_u32" => (ScalarOperator::Add, "u32"),
         _ if standard => {
             let (operator, operand) = name.strip_prefix("primitive_")?.split_once('_')?;
             let operator = match operator {
-                "lt" => IntegerOperator::Less,
-                "eq" => IntegerOperator::Equal,
-                "add" => IntegerOperator::Add,
-                "sub" => IntegerOperator::Subtract,
-                "mul" => IntegerOperator::Multiply,
+                "lt" => ScalarOperator::Less,
+                "eq" => ScalarOperator::Equal,
+                "add" => ScalarOperator::Add,
+                "sub" => ScalarOperator::Subtract,
+                "mul" => ScalarOperator::Multiply,
+                "div" => ScalarOperator::Divide,
+                "rem" => ScalarOperator::Remainder,
+                "and" => ScalarOperator::BitAnd,
                 _ => return None,
             };
             let operand = match operand {
@@ -1337,6 +1379,8 @@ pub(crate) fn intrinsic(name: &str, standard: bool) -> Option<Intrinsic> {
                 "u32" => "u32",
                 "u64" => "u64",
                 "usize" => "usize",
+                "f32" if matches!(operator, ScalarOperator::Less | ScalarOperator::Equal) => "f32",
+                "f64" if matches!(operator, ScalarOperator::Less | ScalarOperator::Equal) => "f64",
                 _ => return None,
             };
             (operator, operand)

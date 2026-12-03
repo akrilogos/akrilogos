@@ -2,10 +2,16 @@ pub enum StringHashMapNext { Entry, End, AllocationFailed }
 extern "c" fn ak_std_empty_array_list[T: Copy]() -> own ArrayList[T] effects(foreign);
 extern "c" fn ak_std_release_array_list[T: Copy](resource: own ArrayList[T]) -> unit effects(foreign, release);
 extern "c" fn ak_std_array_list_len['l, T: Copy](list: &'l ArrayList[T]) -> u32 effects(foreign);
+extern "c" fn ak_std_array_list_capacity['l, T: Copy](list: &'l ArrayList[T]) -> u32 effects(foreign);
+extern "c" fn ak_std_array_list_clear['l, T: Copy](list: &'l mut ArrayList[T]) -> unit effects(foreign);
+extern "c" fn ak_std_array_list_sort['l, T: Copy](list: &'l mut ArrayList[T]) -> unit effects(foreign);
+extern "c" fn ak_std_array_list_lower_bound['l, T: Copy](list: &'l ArrayList[T], value: u64) -> u32 effects(foreign);
 extern "c" fn ak_std_array_list_reserve['l, 'a, T: Copy](list: &'l mut ArrayList[T], allocator: &'a Allocator, capacity: u32) -> u32 effects(allocate, foreign);
 extern "c" fn ak_std_array_list_append['l, 'a, T: Copy](list: &'l mut ArrayList[T], allocator: &'a Allocator, value: u64) -> u32 effects(allocate, foreign);
+extern "c" fn ak_std_array_list_insert['l, 'a, T: Copy](list: &'l mut ArrayList[T], allocator: &'a Allocator, index: u32, value: u64) -> u32 effects(allocate, foreign);
 extern "c" fn ak_std_array_list_get['l, 'out, T: Copy](list: &'l ArrayList[T], index: u32, output: &'out mut u64) -> u32 effects(foreign);
 extern "c" fn ak_std_array_list_pop['l, 'out, T: Copy](list: &'l mut ArrayList[T], output: &'out mut u64) -> u32 effects(foreign);
+extern "c" fn ak_std_array_list_ordered_remove['l, 'out, T: Copy](list: &'l mut ArrayList[T], index: u32, output: &'out mut u64) -> u32 effects(foreign);
 
 pub fn empty_array_list[T: Copy]() -> own ArrayList[T] effects(foreign) {
     return ak_std_empty_array_list[T]();
@@ -20,12 +26,34 @@ pub fn array_list_len['l, T: Copy](list: &'l ArrayList[T]) -> u32 effects(foreig
     return ak_std_array_list_len['l, T](copy(list));
 }
 
+pub fn array_list_capacity['l, T: Copy](list: &'l ArrayList[T]) -> u32 effects(foreign) {
+    return ak_std_array_list_capacity['l, T](copy(list));
+}
+
+pub fn array_list_clear['l, T: Copy](list: &'l mut ArrayList[T]) -> unit effects(foreign) {
+    ak_std_array_list_clear['l, T](move(list));
+    return unit;
+}
+
+pub fn array_list_sort['l, T: Copy](list: &'l mut ArrayList[T]) -> unit effects(foreign) {
+    ak_std_array_list_sort['l, T](move(list));
+    return unit;
+}
+
+pub fn array_list_lower_bound['l, T: Copy](list: &'l ArrayList[T], value: T) -> u32 effects(foreign) {
+    return ak_std_array_list_lower_bound['l, T](copy(list), primitive_pack_scalar[T](copy(value)));
+}
+
 pub fn array_list_reserve['l, 'a, T: Copy](list: &'l mut ArrayList[T], allocator: &'a Allocator, capacity: u32) -> bool effects(allocate, foreign) {
     return primitive_eq_u32(ak_std_array_list_reserve['l, 'a, T](move(list), copy(allocator), copy(capacity)), 0u32);
 }
 
 pub fn array_list_append['l, 'a, T: Copy](list: &'l mut ArrayList[T], allocator: &'a Allocator, value: T) -> bool effects(allocate, foreign) {
     return primitive_eq_u32(ak_std_array_list_append['l, 'a, T](move(list), copy(allocator), primitive_pack_scalar[T](copy(value))), 0u32);
+}
+
+pub fn array_list_insert['l, 'a, T: Copy](list: &'l mut ArrayList[T], allocator: &'a Allocator, index: u32, value: T) -> bool effects(allocate, foreign) {
+    return primitive_eq_u32(ak_std_array_list_insert['l, 'a, T](move(list), copy(allocator), copy(index), primitive_pack_scalar[T](copy(value))), 0u32);
 }
 
 pub fn array_list_get['l, 'o, T: Copy](list: &'l ArrayList[T], index: u32, output: &'o mut T) -> bool effects(foreign) {
@@ -56,9 +84,24 @@ pub fn array_list_pop['l, 'o, T: Copy](list: &'l mut ArrayList[T], output: &'o m
     }
 }
 
+pub fn array_list_ordered_remove['l, 'o, T: Copy](list: &'l mut ArrayList[T], index: u32, output: &'o mut T) -> bool effects(foreign) {
+    var raw_output: u64 = 0u64;
+    var status: u32 = 0u32;
+    region 'out {
+        status = ak_std_array_list_ordered_remove['l, 'out, T](move(list), copy(index), borrow_mut['out](raw_output));
+    }
+    if primitive_eq_u32(copy(status), 0u32) {
+        *output = primitive_unpack_scalar[T](copy(raw_output));
+        return true;
+    } else {
+        return false;
+    }
+}
+
 extern "c" fn ak_std_empty_hash_map[K: Copy, V: Copy]() -> own HashMap[K, V] effects(foreign);
 extern "c" fn ak_std_release_hash_map[K: Copy, V: Copy](resource: own HashMap[K, V]) -> unit effects(foreign, release);
 extern "c" fn ak_std_hash_map_len['m, K: Copy, V: Copy](map: &'m HashMap[K, V]) -> u32 effects(foreign);
+extern "c" fn ak_std_hash_map_reserve['m, 'a, K: Copy, V: Copy](map: &'m mut HashMap[K, V], allocator: &'a Allocator, capacity: u32) -> u32 effects(allocate, foreign);
 extern "c" fn ak_std_hash_map_put['m, 'a, K: Copy, V: Copy](map: &'m mut HashMap[K, V], allocator: &'a Allocator, key: u64, value: u64) -> u32 effects(allocate, foreign);
 extern "c" fn ak_std_hash_map_get['m, 'out, K: Copy, V: Copy](map: &'m HashMap[K, V], key: u64, output: &'out mut u64) -> u32 effects(foreign);
 extern "c" fn ak_std_hash_map_remove['m, K: Copy, V: Copy](map: &'m mut HashMap[K, V], key: u64) -> u32 effects(foreign);
@@ -75,6 +118,10 @@ pub fn release_hash_map[K: Copy, V: Copy](resource: own HashMap[K, V]) -> unit e
 
 pub fn hash_map_len['m, K: Copy, V: Copy](map: &'m HashMap[K, V]) -> u32 effects(foreign) {
     return ak_std_hash_map_len['m, K, V](copy(map));
+}
+
+pub fn hash_map_reserve['m, 'a, K: Copy, V: Copy](map: &'m mut HashMap[K, V], allocator: &'a Allocator, capacity: u32) -> bool effects(allocate, foreign) {
+    return primitive_eq_u32(ak_std_hash_map_reserve['m, 'a, K, V](move(map), copy(allocator), copy(capacity)), 0u32);
 }
 
 pub fn hash_map_put['m, 'a, K: Copy, V: Copy](map: &'m mut HashMap[K, V], allocator: &'a Allocator, key: K, value: V) -> bool effects(allocate, foreign) {
@@ -118,6 +165,7 @@ pub fn hash_map_next['m, 'c, 'k, 'v, K: Copy, V: Copy](map: &'m HashMap[K, V], c
 extern "c" fn ak_std_empty_string_hash_map[V: Copy]() -> own StringHashMap[V] effects(foreign);
 extern "c" fn ak_std_release_string_hash_map[V: Copy](resource: own StringHashMap[V]) -> unit effects(foreign, release);
 extern "c" fn ak_std_string_hash_map_len['m, V: Copy](map: &'m StringHashMap[V]) -> u32 effects(foreign);
+extern "c" fn ak_std_string_hash_map_reserve['m, 'a, V: Copy](map: &'m mut StringHashMap[V], allocator: &'a Allocator, capacity: u32) -> u32 effects(allocate, foreign);
 extern "c" fn ak_std_string_hash_map_put['m, 'a, 'k, V: Copy](map: &'m mut StringHashMap[V], allocator: &'a Allocator, key: &'k ByteBuffer, value: u64) -> u32 effects(allocate, foreign);
 extern "c" fn ak_std_string_hash_map_get['m, 'k, 'out, V: Copy](map: &'m StringHashMap[V], key: &'k ByteBuffer, output: &'out mut u64) -> u32 effects(foreign);
 extern "c" fn ak_std_string_hash_map_remove['m, 'k, V: Copy](map: &'m mut StringHashMap[V], key: &'k ByteBuffer) -> u32 effects(foreign, release);
@@ -134,6 +182,10 @@ pub fn release_string_hash_map[V: Copy](resource: own StringHashMap[V]) -> unit 
 
 pub fn string_hash_map_len['m, V: Copy](map: &'m StringHashMap[V]) -> u32 effects(foreign) {
     return ak_std_string_hash_map_len['m, V](copy(map));
+}
+
+pub fn string_hash_map_reserve['m, 'a, V: Copy](map: &'m mut StringHashMap[V], allocator: &'a Allocator, capacity: u32) -> bool effects(allocate, foreign) {
+    return primitive_eq_u32(ak_std_string_hash_map_reserve['m, 'a, V](move(map), copy(allocator), copy(capacity)), 0u32);
 }
 
 pub fn string_hash_map_put['m, 'a, 'k, V: Copy](map: &'m mut StringHashMap[V], allocator: &'a Allocator, key: &'k ByteBuffer, value: V) -> bool effects(allocate, foreign) {

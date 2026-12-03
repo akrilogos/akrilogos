@@ -5,6 +5,8 @@ pub enum TokenKind {
     Ident(String),
     Lifetime(String),
     Integer { digits: String, ty: String },
+    Float { number: String, ty: &'static str },
+    StringLiteral(String),
     Keyword(&'static str),
     Symbol(char),
     Arrow,
@@ -53,6 +55,7 @@ const KEYWORDS: &[&str] = &[
 ];
 
 pub const INTEGER_TYPES: &[&str] = &["u8", "u16", "u32", "u64", "usize"];
+pub const FLOAT_TYPES: &[&str] = &["f32", "f64"];
 
 fn ident_start(byte: u8) -> bool {
     byte.is_ascii_alphabetic() || byte == b'_'
@@ -111,27 +114,13 @@ pub(crate) fn lex_with_comments(
                 pos += 2;
                 TokenKind::CAbi
             }
+            b'"' => scan_string(source, &mut pos),
             b'(' | b')' | b'{' | b'}' | b'[' | b']' | b':' | b';' | b',' | b'=' | b'&' | b'*' => {
                 TokenKind::Symbol(char::from(byte))
             }
-            b'0'..=b'9' => {
-                while bytes.get(pos).is_some_and(u8::is_ascii_digit) {
-                    pos += 1;
-                }
-                let digits = &source[start..pos];
-                let suffix = pos;
-                while bytes.get(pos).is_some_and(|byte| ident_continue(*byte)) {
-                    pos += 1;
-                }
-                let ty = &source[suffix..pos];
-                if (digits.len() == 1 || !digits.starts_with('0')) && INTEGER_TYPES.contains(&ty) {
-                    TokenKind::Integer {
-                        digits: digits.into(),
-                        ty: ty.into(),
-                    }
-                } else {
-                    TokenKind::Invalid
-                }
+            b'0'..=b'9' => scan_number(source, start, &mut pos),
+            b'-' if bytes.get(pos).is_some_and(u8::is_ascii_digit) => {
+                scan_number(source, start, &mut pos)
             }
             b'\'' if bytes.get(pos).is_some_and(|byte| ident_start(*byte)) => {
                 while bytes.get(pos).is_some_and(|byte| ident_continue(*byte)) {
@@ -180,4 +169,90 @@ pub(crate) fn lex_with_comments(
         },
     });
     tokens
+}
+
+fn scan_number(source: &str, start: usize, pos: &mut usize) -> TokenKind {
+    let bytes = source.as_bytes();
+    let negative = bytes[start] == b'-';
+    scan_digits(bytes, pos);
+    let integer_end = *pos;
+    let mut valid_float = true;
+    if bytes.get(*pos) == Some(&b'.') {
+        *pos += 1;
+        let fraction = *pos;
+        scan_digits(bytes, pos);
+        valid_float = *pos > fraction;
+    }
+    if matches!(bytes.get(*pos), Some(b'e' | b'E')) {
+        *pos += 1;
+        if matches!(bytes.get(*pos), Some(b'+' | b'-')) {
+            *pos += 1;
+        }
+        let exponent = *pos;
+        scan_digits(bytes, pos);
+        valid_float &= *pos > exponent;
+    }
+    let suffix = *pos;
+    while bytes.get(*pos).is_some_and(|byte| ident_continue(*byte)) {
+        *pos += 1;
+    }
+    let ty = &source[suffix..*pos];
+    let number = &source[start..suffix];
+    if let Some(&ty) = FLOAT_TYPES.iter().find(|&&candidate| candidate == ty) {
+        if valid_float {
+            return TokenKind::Float {
+                number: number.into(),
+                ty,
+            };
+        }
+    }
+    if !negative
+        && suffix == integer_end
+        && (number.len() == 1 || !number.starts_with('0'))
+        && INTEGER_TYPES.contains(&ty)
+    {
+        TokenKind::Integer {
+            digits: number.into(),
+            ty: ty.into(),
+        }
+    } else {
+        TokenKind::Invalid
+    }
+}
+
+fn scan_digits(bytes: &[u8], pos: &mut usize) {
+    while bytes.get(*pos).is_some_and(u8::is_ascii_digit) {
+        *pos += 1;
+    }
+}
+
+fn scan_string(source: &str, pos: &mut usize) -> TokenKind {
+    let mut text = String::new();
+    let mut valid = true;
+    let mut escaped = false;
+    for ch in source[*pos..].chars() {
+        if matches!(ch, '\r' | '\n') {
+            break;
+        }
+        *pos += ch.len_utf8();
+        if escaped {
+            match ch {
+                '"' | '\\' => text.push(ch),
+                'n' => text.push('\n'),
+                'r' => text.push('\r'),
+                't' => text.push('\t'),
+                '0' => text.push('\0'),
+                _ => valid = false,
+            }
+            escaped = false;
+        } else {
+            match ch {
+                '"' if valid => return TokenKind::StringLiteral(text),
+                '"' => break,
+                '\\' => escaped = true,
+                _ => text.push(ch),
+            }
+        }
+    }
+    TokenKind::Invalid
 }

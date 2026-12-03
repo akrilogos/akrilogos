@@ -116,8 +116,11 @@ pub(super) fn run(args: &[String]) -> Result<u8, String> {
             if !c_sources.is_empty() {
                 clang.args(["-x", "c"]).args(&c_sources);
             }
+            clang.args(libraries.iter().map(|library| format!("-l{library}")));
+            if project.needs_libm() && !libraries.contains(&"m") {
+                clang.arg("-lm");
+            }
             let status = clang
-                .args(libraries.iter().map(|library| format!("-l{library}")))
                 .arg("-o")
                 .arg(&executable)
                 .status()
@@ -320,6 +323,78 @@ uint32_t test_bridge_check(uint64_t wide, size_t length, const uint8_t *byte) {
 
     #[test]
     #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    fn prints_utf8_literals_and_reports_flush_failure() {
+        if let Err(error) = Command::new("clang").arg("--version").output() {
+            assert_eq!(error.kind(), ErrorKind::NotFound);
+            return;
+        }
+        let dir = BuildDir::new(&env::temp_dir()).unwrap();
+        let source = dir.0.join("main.ak");
+        fs::write(&source, include_str!("../examples/hello.ak")).unwrap();
+        let executable = dir.0.join("hello");
+        let args = [
+            "-o".into(),
+            executable.to_str().unwrap().into(),
+            source.to_str().unwrap().into(),
+        ];
+        assert_eq!(run(&args), Ok(0));
+        let output = Command::new(&executable).output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(output.stdout, b"Hello, World!\n");
+
+        let failed = Command::new(&executable)
+            .stdout(fs::File::options().write(true).open("/dev/full").unwrap())
+            .status()
+            .unwrap();
+        assert_eq!(failed.code(), Some(1));
+
+        fs::write(
+            &source,
+            r#"
+use std::io::println;
+use std::io::println_error;
+use std::io::println_to;
+use std::io::release_stderr;
+use std::io::release_stdout;
+
+fn message() -> Str {
+    return "🦀\0\"\\\t\r\n";
+}
+
+fn main(output: own Stdout, error: own Stderr) -> u32 effects(block, foreign, io, nondeterministic) {
+    let text: Str = message();
+    var printed: bool = false;
+    var reported: bool = false;
+    region 'r {
+        let borrowed: &'r Str = borrow['r](text);
+        printed = println_to['r](borrow['r](output), copy(*borrowed));
+        reported = println_error['r](borrow['r](error), copy(*borrowed));
+    }
+    release_stdout(move(output));
+    release_stderr(move(error));
+    if copy(printed) {} else { return 1u32; }
+    if copy(reported) {} else { return 4u32; }
+    if println("") {} else { return 2u32; }
+    if println("c") {} else { return 3u32; }
+    return 0u32;
+}
+"#,
+        )
+        .unwrap();
+        assert_eq!(run(&args), Ok(0));
+        let output = Command::new(&executable).output().unwrap();
+        assert!(output.status.success(), "{output:?}");
+        assert_eq!(output.stdout, "🦀\0\"\\\t\r\n\n\nc\n".as_bytes());
+        assert_eq!(output.stderr, "🦀\0\"\\\t\r\n\n".as_bytes());
+        let failed = Command::new(&executable)
+            .stderr(fs::File::options().write(true).open("/dev/full").unwrap())
+            .output()
+            .unwrap();
+        assert_eq!(failed.status.code(), Some(4));
+    }
+
+    #[test]
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
     fn bootstrap_lexer_matches_the_rust_lexer() {
         use akrilogos::{
             diagnostics::Diagnostics,
@@ -351,6 +426,7 @@ uint32_t test_bridge_check(uint64_t wide, size_t length, const uint8_t *byte) {
             .collect::<String>();
         let lexical_edges = concat!(
             "0u8 1u16 2u32 3u64 4usize 00u8 0 55 12u32x 12_U32 1U8 256u8 ",
+            "0f32 -0.0f64 1.25f64 -0.03e+2f32 12e-3f64 1E5f32 1.f64 1e-f32 -5u32 3f32x ",
             "3usizeusize _ _r Upper9 borrow_mu borrow_mutated 'borrow_other 'ok '0 ",
             "( ) { } [ ] : ; , = & * -> - > :: ::: \"c\" \"C\" / + \0 \x0b \x0c é 零 🦀\u{feff}",
         );
@@ -361,6 +437,8 @@ uint32_t test_bridge_check(uint64_t wide, size_t length, const uint8_t *byte) {
             keywords,
             &lifetime_keywords,
             lexical_edges,
+            r#""" "你好，世界！🦀" "// \" \\ \0 \t \r \n" "bad\🦀" "#,
+            "\"unterminated\\\nnext \"raw\r\nnext",
             "//零\r//\r\n// end🦀",
             "\"c",
             "'",
@@ -399,11 +477,13 @@ uint32_t test_bridge_check(uint64_t wide, size_t length, const uint8_t *byte) {
                     TokenKind::Ident(_) => 1,
                     TokenKind::Lifetime(_) => 2,
                     TokenKind::Integer { .. } => 3,
+                    TokenKind::Float { .. } => 11,
                     TokenKind::Keyword(_) => 4,
                     TokenKind::Arrow => 5,
                     TokenKind::PathSeparator => 6,
                     TokenKind::Invalid => 7,
                     TokenKind::CAbi => 8,
+                    TokenKind::StringLiteral(_) => 10,
                     TokenKind::Symbol(symbol) => u32::from(symbol),
                 };
                 expected.push(format!("{kind} {} {}", token.span.start, token.span.end));

@@ -6,11 +6,15 @@ This document defines the prototype's core syntax, including enums with scalar p
 
 Source files use UTF-8. Identifiers match `[A-Za-z_][A-Za-z0-9_]*` and are case-sensitive. Lifetime tokens match `'[A-Za-z_][A-Za-z0-9_]*`, and their names must also avoid keywords. A `typed_integer` consists of `0` or a sequence of decimal digits beginning with a nonzero digit, followed immediately by a type suffix, as in `0u32` and `16usize`. The initial suffixes are `u8`, `u16`, `u32`, `u64`, and `usize`. The scanner takes the longest match for each token. The integer suffix must end the token, so `12u32x` is a lexical error. Literals must fit the range of the target type, and the compilation target determines the width of `usize`.
 
+A `typed_float` starts with an optional minus sign and one or more decimal digits. It may have a fractional part with a dot and one or more digits, followed by an optional exponent. The exponent starts with `e` or `E`, has an optional sign, and ends with one or more digits. Finish the token with the suffix `f32` or `f64`, as in `-0.5f32`, `6.02e23f64`, or `1f64`. The compiler rounds the literal to the specified IEEE 754 format and rejects literals that overflow to infinity.
+
 ASCII spaces, tabs, CR, and LF, along with comments starting with `//` and extending to the end of the line, can separate tokens. Newlines serve only as token separators. Module declarations, imports, foreign function declarations, binding declarations, assignments, expression statements, and jumps end with a semicolon. Control flow statements end with the matching closing brace. The keywords are `pub extern fn enum mod use crate from effects comptime own mut unit let var if match else loop break continue return region copy move borrow borrow_mut true false`.
+
+A double-quoted string literal can contain UTF-8 text directly, as in `"你好，世界！"`. Within the quotes, `\"` represents a double quote, `\\` a backslash, `\0` a NUL byte, `\n` LF, `\r` CR, and `\t` a tab. Raw line breaks and unknown escapes are lexical errors.
 
 ## EBNF
 
-Quotation marks denote literal symbols, square brackets denote optional items, braces denote zero or more repetitions, and parentheses group items. Quoted square brackets and parentheses are source tokens. The lexical rules define `ident`, `lifetime`, and `typed_integer`. Write an empty parameter list as `()`. Omit the square brackets when there are no type or lifetime arguments. Separate list items with commas.
+Quotation marks denote literal symbols, square brackets denote optional items, braces denote zero or more repetitions, and parentheses group items. Quoted square brackets and parentheses are source tokens. The lexical rules define `ident`, `lifetime`, `typed_integer`, and `string_literal`. Write an empty parameter list as `()`. Omit the square brackets when there are no type or lifetime arguments. Separate list items with commas.
 
 ```ebnf
 program     = { module | import | enum_decl | function | foreign_fn } ;
@@ -41,7 +45,7 @@ expr        = "copy" "(" place ")" | "move" "(" ident ")"
             | "&" ident
             | ident [ actuals ] "(" [ args ] ")"
             | ident "::" ident [ "(" expr ")" ]
-            | typed_integer | "true" | "false" | "unit" ;
+            | typed_integer | typed_float | string_literal | "true" | "false" | "unit" ;
 place       = ident | "*" ident ;
 actuals     = "[" actual { "," actual } "]" ;
 actual      = lifetime | plain_type ;
@@ -71,7 +75,7 @@ Standard library imports use the project commands `check` and `build`. The singl
 
 `extern "c" fn read_byte['r](byte: &'r u8) -> u32 effects(foreign);` declares a foreign function. The function name is used verbatim as the C linker symbol. Each project declares a given C symbol once, and `main` is reserved for the native entry point. A foreign declaration must include the `foreign` effect, and the caller's upper bound must cover all declared effects.
 
-Parameters support runtime `u32`, `u64`, and `usize` values, as well as shared references to `u8` with explicit lifetimes. Results support the same three integer types and `unit`. Lifetime parameters are erased from machine code. [C boundary contract](modules-and-abi.md#c-imports)
+Parameters support runtime `u32`, `u64`, `usize`, `f32`, and `f64` values, as well as shared references to `u8` with explicit lifetimes. Results support the same numeric types and `unit`. Lifetime parameters are erased from machine code. [C boundary contract](modules-and-abi.md#c-imports)
 
 ## Core Examples
 

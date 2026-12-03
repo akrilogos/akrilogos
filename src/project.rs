@@ -232,9 +232,9 @@ impl Project {
         }
         if diagnostics.items.len() == declaration_errors {
             let mut options = CheckOptions::default();
-            if self.standard_modules.contains_key("bytes")
-                || self.standard_modules.contains_key("collections")
-                || self.standard_modules.contains_key("io")
+            if ["base64", "bytes", "collections", "fmt", "http", "io", "unicode"]
+                .iter()
+                .any(|name| self.standard_modules.contains_key(*name))
             {
                 options
                     .resource_types
@@ -247,6 +247,11 @@ impl Project {
             }
             if self.standard_modules.contains_key("fs") {
                 options.resource_types.insert("File".into());
+            }
+            if self.standard_modules.contains_key("http") {
+                options
+                    .resource_types
+                    .extend(["HttpHead", "HttpListener", "HttpConnection"].map(String::from));
             }
             if self.standard_modules.contains_key("process") {
                 options
@@ -297,13 +302,18 @@ impl Project {
     pub fn native_sources(&self) -> impl Iterator<Item = (&'static str, &'static str)> + '_ {
         self.standard_modules
             .keys()
-            .filter_map(|name| standard_module(name)?.native_source)
+            .filter_map(|name| standard_module(name))
+            .flat_map(|module| module.native_sources.iter().copied())
             .collect::<BTreeSet<_>>()
             .into_iter()
     }
 
     pub fn needs_pthreads(&self) -> bool {
         self.standard_modules.contains_key("thread")
+    }
+
+    pub fn needs_libm(&self) -> bool {
+        self.standard_modules.contains_key("math")
     }
 
     pub fn report<E>(
@@ -327,29 +337,41 @@ impl Project {
 
 struct StandardModule {
     source: &'static str,
-    native_source: Option<(&'static str, &'static str)>,
+    native_sources: &'static [(&'static str, &'static str)],
 }
 
 fn standard_module(name: &str) -> Option<StandardModule> {
-    const RUNTIME: Option<(&str, &str)> = Some(("std-io.c", include_str!("../stdlib/io.c")));
-    let (source, native_source) = match name {
-        "ascii" => (include_str!("../stdlib/ascii.ak"), None),
+    const IO: (&str, &str) = ("std-io.c", include_str!("../stdlib/io.c"));
+    const RUNTIME: &[(&str, &str)] = &[IO];
+    let (source, native_sources) = match name {
+        "ascii" => (include_str!("../stdlib/ascii.ak"), &[][..]),
+        "base64" => (include_str!("../stdlib/base64.ak"), RUNTIME),
+        "fmt" => (include_str!("../stdlib/fmt.ak"), RUNTIME),
         "fs" => (include_str!("../stdlib/fs.ak"), RUNTIME),
+        "http" => (
+            include_str!("../stdlib/http.ak"),
+            &[IO, ("std-http.c", include_str!("../stdlib/http.c"))][..],
+        ),
         "io" => (include_str!("../stdlib/io.ak"), RUNTIME),
         "bytes" => (include_str!("../stdlib/bytes.ak"), RUNTIME),
         "collections" => (include_str!("../stdlib/collections.ak"), RUNTIME),
-        "mem" => (include_str!("../stdlib/mem.ak"), None),
-        "num" => (include_str!("../stdlib/num.ak"), None),
+        "math" => (
+            include_str!("../stdlib/math.ak"),
+            &[("std-math.c", include_str!("../stdlib/math.c"))][..],
+        ),
+        "mem" => (include_str!("../stdlib/mem.ak"), &[][..]),
+        "num" => (include_str!("../stdlib/num.ak"), &[][..]),
         "process" => (include_str!("../stdlib/process.ak"), RUNTIME),
         "thread" => (
             include_str!("../stdlib/thread.ak"),
-            Some(("std-thread.c", include_str!("../stdlib/thread.c"))),
+            &[("std-thread.c", include_str!("../stdlib/thread.c"))][..],
         ),
+        "unicode" => (include_str!("../stdlib/unicode.ak"), RUNTIME),
         _ => return None,
     };
     Some(StandardModule {
         source,
-        native_source,
+        native_sources,
     })
 }
 

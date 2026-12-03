@@ -28,7 +28,7 @@ Native code in the prototype represents a payload-free enum with a 32-bit tag an
 
 ## C Imports
 
-On Linux x86-64, the prototype uses the target's C calling convention. Akrilogos `u32`, `u64`, and `usize` correspond to C `uint32_t`, `uint64_t`, and `size_t`, respectively. An Akrilogos return type of `unit` corresponds to C `void`. An `&'r u8` corresponds to `const uint8_t *`, with one readable byte guaranteed for the duration of the call.
+On Linux x86-64, the prototype uses the target's C calling convention. Akrilogos `u32`, `u64`, and `usize` correspond to C `uint32_t`, `uint64_t`, and `size_t`, respectively. Akrilogos `f32` and `f64` correspond to C `float` and `double`. An Akrilogos return type of `unit` corresponds to C `void`. An `&'r u8` corresponds to `const uint8_t *`, with one readable byte guaranteed for the duration of the call.
 
 Binding authors must match the C declaration to the target symbol's actual signature. The C implementation or adapter may read only the promised object range, must honor the shared borrow's read-only permission, and must stop using the pointer when it returns. The declared upper bound on effects must cover the implementation's behavior. Akrilogos checks the caller's types, borrows, and effects. Native integration tests verify the calling convention and data transfer on both sides. [C import syntax](syntax.md#c-imports)
 

@@ -37,7 +37,7 @@ Thread *ak_std_empty_thread(void) {
 }
 
 uint32_t ak_std_spawn_thread(Thread **slot, const Allocator *const *allocator,
-                             ThreadEntry entry, uint32_t input) {
+                             ThreadEntry entry, uint32_t input, size_t stack_size) {
     if (*slot != NULL) {
         return UINT32_MAX;
     }
@@ -50,13 +50,39 @@ uint32_t ak_std_spawn_thread(Thread **slot, const Allocator *const *allocator,
     thread->entry = entry;
     thread->input = input;
     atomic_init(&thread->owners, 2);
-    int error = pthread_create(&thread->id, NULL, run_thread, thread);
+    int error;
+    if (stack_size == 0) {
+        error = pthread_create(&thread->id, NULL, run_thread, thread);
+    } else {
+        pthread_attr_t attributes;
+        error = pthread_attr_init(&attributes);
+        if (error == 0) {
+            error = pthread_attr_setstacksize(&attributes, stack_size);
+            if (error == 0) {
+                error = pthread_create(&thread->id, &attributes, run_thread, thread);
+            }
+            pthread_attr_destroy(&attributes);
+        }
+    }
     if (error != 0) {
         release(thread);
         return (uint32_t)error;
     }
     *slot = thread;
     return 0;
+}
+
+uint32_t ak_std_detach_thread(Thread **slot) {
+    Thread *thread = *slot;
+    if (thread == NULL) {
+        return UINT32_MAX;
+    }
+    int error = pthread_detach(thread->id);
+    if (error == 0) {
+        *slot = NULL;
+        release_thread(thread);
+    }
+    return (uint32_t)error;
 }
 
 uint32_t ak_std_join_thread(Thread *thread, uint32_t *output) {

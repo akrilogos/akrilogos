@@ -322,6 +322,47 @@ fn integer_kind['src](source: &'src ByteBuffer, first: u32, after: u32, suffix: 
     }
 }
 
+fn scan_number['src, 'out](source: &'src ByteBuffer, start: u32, negative: bool, kind_out: &'out mut u32) -> u32 effects(foreign) {
+    let after: u32 = next(copy(start));
+    let integer_end: u32 = scan_digits['src](copy(source), copy(after));
+    var suffix: u32 = copy(integer_end);
+    var valid_float: bool = true;
+    if eq_u32(byte_at['src](copy(source), copy(suffix)), 46u32) {
+        let fraction: u32 = next(copy(suffix));
+        suffix = scan_digits['src](copy(source), copy(fraction));
+        valid_float = less_u32(copy(fraction), copy(suffix));
+    } else {}
+    let marker: u32 = byte_at['src](copy(source), copy(suffix));
+    var has_exponent: bool = eq_u32(copy(marker), 101u32);
+    if eq_u32(copy(marker), 69u32) { has_exponent = true; } else {}
+    if copy(has_exponent) {
+        var exponent: u32 = next(copy(suffix));
+        let sign: u32 = byte_at['src](copy(source), copy(exponent));
+        if eq_u32(copy(sign), 43u32) {
+            exponent = next(copy(exponent));
+        } else {
+            if eq_u32(copy(sign), 45u32) { exponent = next(copy(exponent)); } else {}
+        }
+        suffix = scan_digits['src](copy(source), copy(exponent));
+        if eq_u32(copy(suffix), copy(exponent)) { valid_float = false; } else {}
+    } else {}
+    let end: u32 = scan_ident['src](copy(source), copy(suffix));
+    if copy(valid_float) {
+        let code: u32 = word_code['src](copy(source), copy(suffix), copy(end));
+        // f32 and f64
+        if eq_u32(copy(code), 26525u32) { *kind_out = 11u32; return copy(end); } else {}
+        if eq_u32(copy(code), 26719u32) { *kind_out = 11u32; return copy(end); } else {}
+    } else {}
+    *kind_out = 7u32;
+    if copy(negative) {} else {
+        if eq_u32(copy(integer_end), copy(suffix)) {
+            let first: u32 = byte_at['src](copy(source), copy(start));
+            *kind_out = integer_kind['src](copy(source), copy(first), copy(after), copy(suffix), copy(end));
+        } else {}
+    }
+    return copy(end);
+}
+
 fn whitespace(byte: u32) -> bool {
     if eq_u32(copy(byte), 32u32) {
         return true;
@@ -364,6 +405,40 @@ fn symbol(byte: u32) -> bool {
     return eq_u32(copy(byte), 125u32);
 }
 
+fn string_escape(byte: u32) -> bool {
+    // Double quote, backslash, 0, n, r, t.
+    if eq_u32(copy(byte), 34u32) { return true; } else {}
+    if eq_u32(copy(byte), 92u32) { return true; } else {}
+    if eq_u32(copy(byte), 48u32) { return true; } else {}
+    if eq_u32(copy(byte), 110u32) { return true; } else {}
+    if eq_u32(copy(byte), 114u32) { return true; } else {}
+    return eq_u32(copy(byte), 116u32);
+}
+
+fn scan_string['src, 'out](source: &'src ByteBuffer, start: u32, kind_out: &'out mut u32) -> u32 effects(foreign) {
+    var pos: u32 = copy(start);
+    var escaped: bool = false;
+    var valid: bool = true;
+    *kind_out = 7u32;
+    loop {
+        let byte: u32 = byte_at['src](copy(source), copy(pos));
+        if eq_u32(copy(byte), 256u32) { return copy(pos); } else {}
+        if eq_u32(copy(byte), 10u32) { return copy(pos); } else {}
+        if eq_u32(copy(byte), 13u32) { return copy(pos); } else {}
+        pos = next(copy(pos));
+        if copy(escaped) {
+            if string_escape(copy(byte)) {} else { valid = false; }
+            escaped = false;
+        } else {
+            if eq_u32(copy(byte), 34u32) {
+                if copy(valid) { *kind_out = 10u32; } else {}
+                return copy(pos);
+            } else {}
+            escaped = eq_u32(copy(byte), 92u32);
+        }
+    }
+}
+
 fn scan_token['src, 'out](source: &'src ByteBuffer, start: u32, length: u32, kind_out: &'out mut u32) -> u32 effects(foreign) {
     let byte: u32 = byte_at['src](copy(source), copy(start));
     let after: u32 = next(copy(start));
@@ -377,11 +452,7 @@ fn scan_token['src, 'out](source: &'src ByteBuffer, start: u32, length: u32, kin
         return copy(end);
     } else {}
     if is_ascii_digit(copy(byte)) {
-        let suffix: u32 = scan_digits['src](copy(source), copy(after));
-        let end: u32 = scan_ident['src](copy(source), copy(suffix));
-        let kind: u32 = integer_kind['src](copy(source), copy(byte), copy(after), copy(suffix), copy(end));
-        *kind_out = copy(kind);
-        return copy(end);
+        return scan_number['src, 'out](copy(source), copy(start), false, move(kind_out));
     } else {}
     let lookahead: u32 = byte_at['src](copy(source), copy(after));
     // //
@@ -399,6 +470,9 @@ fn scan_token['src, 'out](source: &'src ByteBuffer, start: u32, length: u32, kin
             *kind_out = 5u32;
             return copy(end);
         } else {}
+        if is_ascii_digit(copy(lookahead)) {
+            return scan_number['src, 'out](copy(source), copy(after), true, move(kind_out));
+        } else {}
     } else {}
     // ::
     if eq_u32(copy(byte), 58u32) {
@@ -408,7 +482,7 @@ fn scan_token['src, 'out](source: &'src ByteBuffer, start: u32, length: u32, kin
             return copy(end);
         } else {}
     } else {}
-    // "c"
+    // String literals and the "c" ABI marker.
     if eq_u32(copy(byte), 34u32) {
         if eq_u32(copy(lookahead), 99u32) {
             let quote: u32 = next(copy(after));
@@ -418,6 +492,7 @@ fn scan_token['src, 'out](source: &'src ByteBuffer, start: u32, length: u32, kin
                 return copy(end);
             } else {}
         } else {}
+        return scan_string['src, 'out](copy(source), copy(after), move(kind_out));
     } else {}
     // '
     if eq_u32(copy(byte), 39u32) {

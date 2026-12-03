@@ -14,6 +14,260 @@ fn compiler(directory: &Path) -> Command {
 }
 
 #[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn appends_text_and_handles_textual_and_binary_integers() {
+    if Command::new("clang").arg("--version").output().is_err() {
+        return;
+    }
+    let directory =
+        std::env::temp_dir().join(format!("akrilogos-stdlib-fmt-{}", std::process::id()));
+    fs::create_dir(&directory).unwrap();
+    let source = r#"
+use std::bytes::AppendBytes;
+use std::bytes::AppendUint;
+use std::bytes::ByteOrder;
+use std::bytes::FindBytes;
+use std::bytes::ReadUint;
+use std::bytes::append_str;
+use std::bytes::append_uint;
+use std::bytes::byte_at;
+use std::bytes::byte_len;
+use std::bytes::empty_byte_buffer;
+use std::bytes::find_bytes;
+use std::bytes::read_uint;
+use std::bytes::release_allocator;
+use std::bytes::release_byte_buffer;
+use std::bytes::system_allocator;
+use std::fmt::AppendU64;
+use std::fmt::ParseU64;
+use std::fmt::append_u64;
+use std::fmt::parse_u64;
+use std::num::eq_u32;
+use std::num::eq_u64;
+
+fn result_code(result: ParseU64, expected: u64) -> u32 {
+    match copy(result) {
+        ParseU64::Value(value) {
+            if eq_u64(copy(value), copy(expected)) { return 0u32; } else { return 5u32; }
+        }
+        ParseU64::OutOfBounds { return 1u32; }
+        ParseU64::InvalidBase { return 2u32; }
+        ParseU64::InvalidDigit { return 3u32; }
+        ParseU64::Overflow { return 4u32; }
+    }
+}
+
+fn check_find['b](buffer: &'b ByteBuffer) -> u32 effects(foreign) {
+    match find_bytes['b, 'b](copy(buffer), 1u32, 25u32, copy(buffer), 2u32, 2u32) {
+        FindBytes::Found(offset) {
+            if eq_u32(copy(offset), 2u32) {} else { return 30u32; }
+        }
+        FindBytes::NotFound { return 31u32; }
+        FindBytes::OutOfBounds { return 32u32; }
+    }
+    match find_bytes['b, 'b](copy(buffer), 26u32, 0u32, copy(buffer), 26u32, 0u32) {
+        FindBytes::Found(offset) {
+            if eq_u32(copy(offset), 26u32) {} else { return 33u32; }
+        }
+        FindBytes::NotFound { return 34u32; }
+        FindBytes::OutOfBounds { return 35u32; }
+    }
+    match find_bytes['b, 'b](copy(buffer), 1u32, 2u32, copy(buffer), 2u32, 2u32) {
+        FindBytes::Found(offset) { return 36u32; }
+        FindBytes::NotFound {}
+        FindBytes::OutOfBounds { return 37u32; }
+    }
+    match find_bytes['b, 'b](copy(buffer), 0u32, 26u32, copy(buffer), 26u32, 4294967295u32) {
+        FindBytes::Found(offset) { return 38u32; }
+        FindBytes::NotFound { return 39u32; }
+        FindBytes::OutOfBounds { return 0u32; }
+    }
+}
+
+fn check_binary['a](allocator: &'a Allocator) -> u32 effects(allocate, foreign, release) {
+    var buffer: own ByteBuffer = empty_byte_buffer();
+    var status: u32 = 0u32;
+    region 'w {
+        match append_uint['w, 'a](borrow_mut['w](buffer), copy(allocator), 66051u64, 3u32, ByteOrder::Big) {
+            AppendUint::Complete {}
+            AppendUint::InvalidWidth { status = 1u32; }
+            AppendUint::LimitExceeded { status = 1u32; }
+            AppendUint::AllocationFailed { status = 1u32; }
+            AppendUint::ValueOutOfRange { status = 1u32; }
+        }
+    }
+    region 'w {
+        match append_uint['w, 'a](borrow_mut['w](buffer), copy(allocator), 256u64, 1u32, ByteOrder::Little) {
+            AppendUint::Complete { status = 2u32; }
+            AppendUint::InvalidWidth { status = 2u32; }
+            AppendUint::LimitExceeded { status = 2u32; }
+            AppendUint::AllocationFailed { status = 2u32; }
+            AppendUint::ValueOutOfRange {}
+        }
+    }
+    region 'r {
+        let view: &'r ByteBuffer = borrow['r](buffer);
+        if eq_u32(byte_len['r](copy(view)), 3u32) {} else { status = 3u32; }
+        if eq_u32(byte_at['r](copy(view), 0u32), 1u32) {} else { status = 4u32; }
+        match read_uint['r](copy(view), 0u32, 3u32, ByteOrder::Little) {
+            ReadUint::Value(value) {
+                if eq_u64(copy(value), 197121u64) {} else { status = 5u32; }
+            }
+            ReadUint::InvalidWidth { status = 6u32; }
+            ReadUint::OutOfBounds { status = 7u32; }
+        }
+        match read_uint['r](copy(view), 1u32, 3u32, ByteOrder::Big) {
+            ReadUint::Value(value) { status = 8u32; }
+            ReadUint::InvalidWidth { status = 9u32; }
+            ReadUint::OutOfBounds {}
+        }
+        match read_uint['r](copy(view), 0u32, 0u32, ByteOrder::Big) {
+            ReadUint::Value(value) { status = 15u32; }
+            ReadUint::InvalidWidth {}
+            ReadUint::OutOfBounds { status = 16u32; }
+        }
+    }
+    region 'w {
+        match append_uint['w, 'a](borrow_mut['w](buffer), copy(allocator), 72623859790382856u64, 8u32, ByteOrder::Little) {
+            AppendUint::Complete {}
+            AppendUint::InvalidWidth { status = 17u32; }
+            AppendUint::LimitExceeded { status = 17u32; }
+            AppendUint::AllocationFailed { status = 17u32; }
+            AppendUint::ValueOutOfRange { status = 17u32; }
+        }
+    }
+    region 'r {
+        let view: &'r ByteBuffer = borrow['r](buffer);
+        if eq_u32(byte_at['r](copy(view), 3u32), 8u32) {} else { status = 18u32; }
+        match read_uint['r](copy(view), 3u32, 8u32, ByteOrder::Little) {
+            ReadUint::Value(value) {
+                if eq_u64(copy(value), 72623859790382856u64) {} else { status = 19u32; }
+            }
+            ReadUint::InvalidWidth { status = 19u32; }
+            ReadUint::OutOfBounds { status = 19u32; }
+        }
+    }
+    release_byte_buffer(move(buffer));
+    return copy(status);
+}
+
+fn main() -> u32 effects(allocate, foreign, release) {
+    let allocator: own Allocator = system_allocator();
+    var buffer: own ByteBuffer = empty_byte_buffer();
+    var status: u32 = 0u32;
+    region 'append {
+        match append_str['append, 'append](borrow_mut['append](buffer), borrow['append](allocator), "é\0fF18446744073709551616z") {
+            AppendBytes::Complete {}
+            AppendBytes::OutOfBounds { status = 10u32; }
+            AppendBytes::LimitExceeded { status = 11u32; }
+            AppendBytes::AllocationFailed { status = 12u32; }
+        }
+    }
+    region 'read {
+        let input: &'read ByteBuffer = borrow['read](buffer);
+        if eq_u32(byte_at['read](copy(input), 0u32), 195u32) {} else { status = 13u32; }
+        if eq_u32(byte_at['read](copy(input), 2u32), 0u32) {} else { status = 14u32; }
+        CHECKS
+        if eq_u32(copy(status), 0u32) {
+            status = check_find['read](copy(input));
+        } else {}
+    }
+    FORMAT_CHECKS
+    release_byte_buffer(move(buffer));
+    if eq_u32(copy(status), 0u32) {
+        region 'binary {
+            status = check_binary['binary](borrow['binary](allocator));
+        }
+    } else {}
+    release_allocator(move(allocator));
+    return copy(status);
+}
+"#;
+    let mut checks = String::new();
+    for (index, (offset, count, base, value, code)) in [
+        (3, 2, 16, 255, 0),
+        (5, 19, 10, 1_844_674_407_370_955_161u64, 0),
+        (5, 20, 10, 0, 4),
+        (25, 1, 36, 35, 0),
+        (25, 1, 35, 0, 3),
+        (25, 2, 10, 0, 1),
+        (26, 0, 10, 0, 3),
+        (3, 2, 37, 0, 2),
+        (2, 1, 10, 0, 3),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        use std::fmt::Write as _;
+        writeln!(
+            checks,
+            "if eq_u32(result_code(parse_u64['read](copy(input), {offset}u32, {count}u32, {base}u32), {value}u64), {code}u32) {{}} else {{ status = {}u32; }}",
+            index + 20
+        )
+        .unwrap();
+    }
+    let mut format_checks = String::new();
+    let mut offset = 26;
+    let max_binary = "1".repeat(64);
+    for (base, value, digits) in [
+        (2, u64::MAX, Some(max_binary.as_str())),
+        (10, u64::MAX, Some("18446744073709551615")),
+        (16, 0, Some("0")),
+        (36, u64::MAX, Some("3w5e11264sgsf")),
+        (1, 9, None),
+        (37, 9, None),
+    ] {
+        use std::fmt::Write as _;
+        let (complete, invalid) = if digits.is_some() {
+            ("", "status = 40u32;")
+        } else {
+            ("status = 41u32;", "")
+        };
+        writeln!(
+            format_checks,
+            "region 'w {{
+                match append_u64['w, 'w](borrow_mut['w](buffer), borrow['w](allocator), {value}u64, {base}u32) {{
+                    AppendU64::Complete {{ {complete} }}
+                    AppendU64::InvalidBase {{ {invalid} }}
+                    AppendU64::LimitExceeded {{ status = 42u32; }}
+                    AppendU64::AllocationFailed {{ status = 43u32; }}
+                }}
+            }}
+            region 'r {{
+                let view: &'r ByteBuffer = borrow['r](buffer);"
+        )
+        .unwrap();
+        if let Some(digits) = digits {
+            writeln!(format_checks, "if eq_u32(result_code(parse_u64['r](copy(view), {offset}u32, {}u32, {base}u32), {value}u64), 0u32) {{}} else {{ status = 44u32; }}", digits.len()).unwrap();
+            for byte in digits.bytes() {
+                writeln!(format_checks, "if eq_u32(byte_at['r](copy(view), {offset}u32), {byte}u32) {{}} else {{ status = 45u32; }}").unwrap();
+                offset += 1;
+            }
+        }
+        writeln!(
+            format_checks,
+            "if eq_u32(byte_len['r](copy(view)), {offset}u32) {{}} else {{ status = 46u32; }}\n}}"
+        )
+        .unwrap();
+    }
+    fs::write(
+        directory.join("main.ak"),
+        source
+            .replace("FORMAT_CHECKS", &format_checks)
+            .replace("CHECKS", &checks),
+    )
+    .unwrap();
+    let built = compiler(&directory)
+        .args(["build", "main.ak", "-o", "program"])
+        .output()
+        .unwrap();
+    assert!(built.status.success(), "{built:?}");
+    let status = Command::new(directory.join("program")).status().unwrap();
+    assert!(status.success(), "{status}");
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
 fn resolves_standard_imports_and_checks_their_contracts() {
     let directory =
         std::env::temp_dir().join(format!("akrilogos-stdlib-check-{}", std::process::id()));
@@ -36,24 +290,66 @@ fn resolves_standard_imports_and_checks_their_contracts() {
     assert!(checked.status.success(), "{checked:?}");
 
     for (source, diagnostic) in [
-        ("use std::io::read_byte; fn main() -> u32 { return read_byte(); }", "E001"),
+        (
+            "use std::io::read_byte; fn main() -> u32 { return read_byte(); }",
+            "E001",
+        ),
         ("use std::io::ak_std_read_byte;", "is private"),
-        ("use std::missing::read_byte;", "unknown standard library module"),
-        ("fn main() -> bool { return primitive_eq_u32(0u32, 0u32); }", "unknown function"),
-        ("use std::mem::swap; fn main() -> unit { var x: u32 = 0u32; region 'r { swap['r, u32](borrow_mut['r](x), borrow_mut['r](x)); } return unit; }", "B002"),
-        ("use std::bytes::empty_byte_buffer; fn main() -> unit effects(foreign) { let buffer: own ByteBuffer = empty_byte_buffer(); return unit; }", "O003"),
-        ("use std::io::read_byte_from; fn main(input: own Stdin) -> unit { return unit; }", "O003"),
-        ("use std::io::read_byte_from; extern \"c\" fn forge() -> own Stdin effects(foreign);", "C002"),
-        ("use std::io::read_byte_from; use std::io::release_stdout; fn main(output: own Stdout) -> u32 effects(block, foreign, io, nondeterministic) { var byte: u32 = 0u32; region 'r { byte = read_byte_from['r](borrow['r](output)); } release_stdout(move(output)); return copy(byte); }", "T001"),
-        ("use std::bytes::byte_len; extern \"c\" fn forge() -> own ByteBuffer effects(foreign);", "C002"),
-        ("use std::fs::empty_file; fn main() -> unit effects(foreign) { let file: own File = empty_file(); return unit; }", "O003"),
-        ("use std::fs::empty_file; extern \"c\" fn forge() -> own File effects(foreign);", "C002"),
-        ("use std::io::release_stderr; extern \"c\" fn set['r](value: &'r mut u32) -> unit effects(foreign);", "C002"),
+        (
+            "use std::missing::read_byte;",
+            "unknown standard library module",
+        ),
+        (
+            "fn main() -> bool { return primitive_eq_u32(0u32, 0u32); }",
+            "unknown function",
+        ),
+        (
+            "use std::mem::swap; fn main() -> unit { var x: u32 = 0u32; region 'r { swap['r, u32](borrow_mut['r](x), borrow_mut['r](x)); } return unit; }",
+            "B002",
+        ),
+        (
+            "use std::bytes::empty_byte_buffer; fn main() -> unit effects(foreign) { let buffer: own ByteBuffer = empty_byte_buffer(); return unit; }",
+            "O003",
+        ),
+        (
+            "use std::io::read_byte_from; fn main(input: own Stdin) -> unit { return unit; }",
+            "O003",
+        ),
+        (
+            "use std::io::read_byte_from; extern \"c\" fn forge() -> own Stdin effects(foreign);",
+            "C002",
+        ),
+        (
+            "use std::io::read_byte_from; use std::io::release_stdout; fn main(output: own Stdout) -> u32 effects(block, foreign, io, nondeterministic) { var byte: u32 = 0u32; region 'r { byte = read_byte_from['r](borrow['r](output)); } release_stdout(move(output)); return copy(byte); }",
+            "T001",
+        ),
+        (
+            "use std::bytes::byte_len; extern \"c\" fn forge() -> own ByteBuffer effects(foreign);",
+            "C002",
+        ),
+        (
+            "use std::fs::empty_file; fn main() -> unit effects(foreign) { let file: own File = empty_file(); return unit; }",
+            "O003",
+        ),
+        (
+            "use std::fs::empty_file; extern \"c\" fn forge() -> own File effects(foreign);",
+            "C002",
+        ),
+        (
+            "use std::io::release_stderr; extern \"c\" fn set['r](value: &'r mut u32) -> unit effects(foreign);",
+            "C002",
+        ),
     ] {
         fs::write(directory.join("main.ak"), source).unwrap();
-        let checked = compiler(&directory).args(["check", "--json", "main.ak"]).output().unwrap();
+        let checked = compiler(&directory)
+            .args(["check", "--json", "main.ak"])
+            .output()
+            .unwrap();
         assert_eq!(checked.status.code(), Some(1), "{checked:?}");
-        assert!(String::from_utf8_lossy(&checked.stdout).contains(diagnostic), "{checked:?}");
+        assert!(
+            String::from_utf8_lossy(&checked.stdout).contains(diagnostic),
+            "{checked:?}"
+        );
     }
     fs::remove_dir_all(directory).unwrap();
 }
@@ -321,8 +617,8 @@ fn buffered_read_preserves_input_after_failed_growth() {
     fs::write(
         directory.join("fixture.c"),
         r#"
-#include <assert.h>
 #include "io.c"
+#include <assert.h>
 
 static unsigned allocation_attempts;
 
@@ -434,8 +730,14 @@ fn numeric_and_ascii_operations_match_reference_results() {
     check_integer!(usize);
 
     type AsciiPredicate = fn(u8) -> bool;
-    let classes: [(&str, AsciiPredicate); 8] = [
+    let classes: [(&str, AsciiPredicate); 12] = [
         ("is_ascii", |byte| byte.is_ascii()),
+        ("is_ascii_control", |byte| byte.is_ascii_control()),
+        ("is_ascii_printable", |byte| {
+            byte == b' ' || byte.is_ascii_graphic()
+        }),
+        ("is_ascii_graphical", |byte| byte.is_ascii_graphic()),
+        ("is_ascii_punctuation", |byte| byte.is_ascii_punctuation()),
         ("is_ascii_alphabetic", |byte| byte.is_ascii_alphabetic()),
         ("is_ascii_uppercase", |byte| byte.is_ascii_uppercase()),
         ("is_ascii_lowercase", |byte| byte.is_ascii_lowercase()),
@@ -866,10 +1168,16 @@ use std::bytes::release_byte_buffer;
 use std::bytes::system_allocator;
 use std::collections::StringHashMapNext;
 use std::collections::array_list_append;
+use std::collections::array_list_capacity;
+use std::collections::array_list_clear;
 use std::collections::array_list_get;
+use std::collections::array_list_insert;
 use std::collections::array_list_len;
+use std::collections::array_list_lower_bound;
+use std::collections::array_list_ordered_remove;
 use std::collections::array_list_pop;
 use std::collections::array_list_reserve;
+use std::collections::array_list_sort;
 use std::collections::empty_array_list;
 use std::collections::empty_hash_map;
 use std::collections::empty_string_hash_map;
@@ -878,6 +1186,7 @@ use std::collections::hash_map_len;
 use std::collections::hash_map_next;
 use std::collections::hash_map_put;
 use std::collections::hash_map_remove;
+use std::collections::hash_map_reserve;
 use std::collections::release_array_list;
 use std::collections::release_hash_map;
 use std::collections::release_string_hash_map;
@@ -886,6 +1195,7 @@ use std::collections::string_hash_map_len;
 use std::collections::string_hash_map_next;
 use std::collections::string_hash_map_put;
 use std::collections::string_hash_map_remove;
+use std::collections::string_hash_map_reserve;
 use std::num::eq_u32;
 use std::num::eq_u64;
 
@@ -893,6 +1203,13 @@ fn check_list['a](allocator: &'a Allocator) -> u32 effects(allocate, foreign, re
     var list: own ArrayList[u64] = empty_array_list[u64]();
     var output: u64 = 42u64;
     var status: u32 = 0u32;
+    var capacity: u32 = 0u32;
+    region 'r {
+        array_list_clear['r, u64](borrow_mut['r](list));
+    }
+    region 'r {
+        if eq_u32(array_list_capacity['r, u64](borrow['r](list)), 0u32) {} else { status = 42u32; }
+    }
     region 'r {
         if array_list_pop['r, 'r, u64](borrow_mut['r](list), borrow_mut['r](output)) { status = 1u32; } else {}
     }
@@ -910,8 +1227,62 @@ fn check_list['a](allocator: &'a Allocator) -> u32 effects(allocate, foreign, re
     }
     if eq_u64(copy(output), 18446744073709551615u64) {} else { status = 7u32; }
     region 'r {
+        if array_list_insert['r, 'a, u64](borrow_mut['r](list), copy(allocator), 2u32, 9u64) { status = 29u32; } else {}
+    }
+    region 'r {
+        if array_list_insert['r, 'a, u64](borrow_mut['r](list), copy(allocator), 0u32, 7u64) {} else { status = 30u32; }
+    }
+    region 'r {
+        if array_list_insert['r, 'a, u64](borrow_mut['r](list), copy(allocator), 2u32, 9u64) {} else { status = 31u32; }
+    }
+    region 'r {
+        if array_list_ordered_remove['r, 'r, u64](borrow_mut['r](list), 3u32, borrow_mut['r](output)) { status = 32u32; } else {}
+    }
+    if eq_u64(copy(output), 18446744073709551615u64) {} else { status = 33u32; }
+    region 'r {
+        if array_list_ordered_remove['r, 'r, u64](borrow_mut['r](list), 1u32, borrow_mut['r](output)) {} else { status = 34u32; }
+    }
+    if eq_u64(copy(output), 18446744073709551615u64) {} else { status = 35u32; }
+    region 'r {
+        if array_list_get['r, 'r, u64](borrow['r](list), 0u32, borrow_mut['r](output)) {} else { status = 36u32; }
+    }
+    if eq_u64(copy(output), 7u64) {} else { status = 37u32; }
+    region 'r {
+        if array_list_append['r, 'a, u64](borrow_mut['r](list), copy(allocator), 7u64) {} else { status = 48u32; }
+    }
+    region 'r {
+        array_list_sort['r, u64](borrow_mut['r](list));
+    }
+    region 'r {
+        let view: &'r ArrayList[u64] = borrow['r](list);
+        if eq_u32(array_list_lower_bound['r, u64](copy(view), 7u64), 0u32) {} else { status = 49u32; }
+        if eq_u32(array_list_lower_bound['r, u64](copy(view), 8u64), 2u32) {} else { status = 50u32; }
+        if eq_u32(array_list_lower_bound['r, u64](copy(view), 18446744073709551615u64), 3u32) {} else { status = 51u32; }
+    }
+    region 'r {
         if array_list_pop['r, 'r, u64](borrow_mut['r](list), borrow_mut['r](output)) {} else { status = 8u32; }
     }
+    if eq_u64(copy(output), 9u64) {} else { status = 38u32; }
+    region 'r {
+        capacity = array_list_capacity['r, u64](borrow['r](list));
+        if less_u32(copy(capacity), 3u32) { status = 43u32; } else {}
+    }
+    region 'r {
+        array_list_clear['r, u64](borrow_mut['r](list));
+    }
+    region 'r {
+        let view: &'r ArrayList[u64] = borrow['r](list);
+        if eq_u32(array_list_len['r, u64](copy(view)), 0u32) {} else { status = 44u32; }
+        if eq_u32(array_list_lower_bound['r, u64](copy(view), 7u64), 0u32) {} else { status = 52u32; }
+        if eq_u32(array_list_capacity['r, u64](copy(view)), copy(capacity)) {} else { status = 45u32; }
+    }
+    region 'r {
+        if array_list_append['r, 'a, u64](borrow_mut['r](list), copy(allocator), 99u64) {} else { status = 46u32; }
+    }
+    region 'r {
+        if array_list_get['r, 'r, u64](borrow['r](list), 0u32, borrow_mut['r](output)) {} else { status = 47u32; }
+    }
+    if eq_u64(copy(output), 99u64) {} else { status = 48u32; }
     release_array_list[u64](move(list));
     return copy(status);
 }
@@ -926,6 +1297,12 @@ fn check_map['a](allocator: &'a Allocator) -> u32 effects(allocate, foreign, rel
             if hash_map_put['r, 'a, u32, bool](borrow_mut['r](map), copy(allocator), copy(index), true) {} else { status = 9u32; }
         }
         index = add_wrapping_u32(copy(index), 1u32);
+    }
+    region 'r {
+        if hash_map_reserve['r, 'a, u32, bool](borrow_mut['r](map), copy(allocator), 200u32) {} else { status = 39u32; }
+    }
+    region 'r {
+        if hash_map_reserve['r, 'a, u32, bool](borrow_mut['r](map), copy(allocator), 4294967295u32) { status = 40u32; } else {}
     }
     region 'r {
         if hash_map_remove['r, u32, bool](borrow_mut['r](map), 0u32) {} else { status = 10u32; }
@@ -974,6 +1351,9 @@ fn check_strings['a](allocator: &'a Allocator) -> u32 effects(allocate, foreign,
     }
     region 'r {
         if string_hash_map_put['r, 'a, 'r, u8](borrow_mut['r](map), copy(allocator), borrow['r](key), 255u8) {} else { status = 19u32; }
+    }
+    region 'r {
+        if string_hash_map_reserve['r, 'a, u8](borrow_mut['r](map), copy(allocator), 200u32) {} else { status = 41u32; }
     }
     region 'r {
         clear_bytes['r](borrow_mut['r](key));
@@ -1063,6 +1443,10 @@ fn spawns_and_joins_native_threads_and_processes() {
     let directory =
         std::env::temp_dir().join(format!("akrilogos-concurrency-{}", std::process::id()));
     fs::create_dir(&directory).unwrap();
+    fs::create_dir(directory.join("child-dir")).unwrap();
+    fs::write(directory.join("child-dir/child-marker"), "").unwrap();
+    fs::create_dir(directory.join("wait-dir")).unwrap();
+    fs::write(directory.join("wait-dir/wait-marker"), "").unwrap();
 
     fs::write(
         directory.join("worker.ak"),
@@ -1079,24 +1463,63 @@ use std::bytes::system_allocator;
 use std::bytes::release_allocator;
 use std::thread::empty_thread;
 use std::thread::spawn;
+use std::thread::spawn_with_stack;
 use std::thread::join;
+use std::thread::detach;
+use std::thread::DetachThread;
 use std::thread::SpawnThread;
 use std::thread::ThreadExit;
 
 fn main() -> u32 effects(allocate, block, foreign, nondeterministic, release, spawn, sync) {
     var thread: own Thread = empty_thread();
+    var background: own Thread = empty_thread();
     let allocator: own Allocator = system_allocator();
     let entry: ThreadEntry = &worker;
     var started: SpawnThread = SpawnThread::Failed(0u32);
     var retry: SpawnThread = SpawnThread::Failed(0u32);
+    var bad_stack: SpawnThread = SpawnThread::Started;
+    var background_started: SpawnThread = SpawnThread::Failed(0u32);
+    var detached: DetachThread = DetachThread::Empty;
     region 'start {
         started = spawn['start, 'start](borrow_mut['start](thread), borrow['start](allocator), copy(entry), 4294967294u32);
     }
     region 'retry {
         retry = spawn['retry, 'retry](borrow_mut['retry](thread), borrow['retry](allocator), &worker, 0u32);
     }
+    region 'bad {
+        bad_stack = spawn_with_stack['bad, 'bad](borrow_mut['bad](background), borrow['bad](allocator), copy(entry), 1u32, 1usize);
+    }
+    region 'background {
+        background_started = spawn_with_stack['background, 'background](borrow_mut['background](background), borrow['background](allocator), copy(entry), 1u32, 1048576usize);
+    }
+    region 'detach {
+        detached = detach['detach](borrow_mut['detach](background));
+    }
     release_allocator(move(allocator));
     let result: ThreadExit = join(move(thread));
+    let background_result: ThreadExit = join(move(background));
+    match copy(bad_stack) {
+        SpawnThread::Failed(error) {
+            if eq_u32(copy(error), 22u32) {} else { return 8u32; }
+        }
+        SpawnThread::Started { return 9u32; }
+        SpawnThread::AlreadyRunning { return 10u32; }
+    }
+    match copy(background_started) {
+        SpawnThread::Started {}
+        SpawnThread::AlreadyRunning { return 11u32; }
+        SpawnThread::Failed(error) { return 12u32; }
+    }
+    match copy(detached) {
+        DetachThread::Detached {}
+        DetachThread::Empty { return 13u32; }
+        DetachThread::Failed(error) { return 14u32; }
+    }
+    match copy(background_result) {
+        ThreadExit::Empty {}
+        ThreadExit::Returned(value) { return 15u32; }
+        ThreadExit::Failed(error) { return 16u32; }
+    }
     match copy(started) {
         SpawnThread::Started {}
         SpawnThread::AlreadyRunning { return 1u32; }
@@ -1120,6 +1543,8 @@ fn main() -> u32 effects(allocate, block, foreign, nondeterministic, release, sp
         r#"
 use std::num::eq_u32;
 use std::bytes::append_byte;
+use std::bytes::append_str;
+use std::bytes::AppendBytes;
 use std::bytes::empty_byte_buffer;
 use std::bytes::release_byte_buffer;
 use std::bytes::system_allocator;
@@ -1129,10 +1554,14 @@ use std::process::push_arg;
 use std::process::release_command;
 use std::process::empty_child;
 use std::process::spawn;
+use std::process::spawn_in;
+use std::process::try_wait;
+use std::process::kill;
 use std::process::wait;
 use std::process::CommandArg;
 use std::process::SpawnChild;
 use std::process::ChildExit;
+use std::process::ChildPoll;
 
 fn main() -> u32 effects(allocate, block, foreign, io, nondeterministic, release, spawn, sync) {
     var command: own Command = empty_command();
@@ -1144,7 +1573,7 @@ fn main() -> u32 effects(allocate, block, foreign, io, nondeterministic, release
     for (index, arg) in [
         "/bin/sh",
         "-c",
-        "test \"$1\" = 'a b' && exit 42",
+        "if test -f wait-marker; then exec /bin/sleep 30; fi; if test -f child-marker; then exit 43; fi; test \"$1\" = 'a b' && exit 42",
         "sh",
         "a b",
     ]
@@ -1173,14 +1602,111 @@ fn main() -> u32 effects(allocate, block, foreign, io, nondeterministic, release
     }
     process_source.push_str(
         r#"
+    var directory: own ByteBuffer = empty_byte_buffer();
+    var wait_directory: own ByteBuffer = empty_byte_buffer();
+    var invalid_directory: SpawnChild = SpawnChild::Started;
+    region 'invalid {
+        invalid_directory = spawn_in['invalid, 'invalid, 'invalid](borrow['invalid](command), borrow_mut['invalid](child), borrow['invalid](directory));
+    }
+    region 'directory {
+        match append_str['directory, 'directory](borrow_mut['directory](directory), borrow['directory](allocator), "child-dir") {
+            AppendBytes::Complete {}
+            AppendBytes::OutOfBounds { args_ok = false; }
+            AppendBytes::LimitExceeded { args_ok = false; }
+            AppendBytes::AllocationFailed { args_ok = false; }
+        }
+        match append_str['directory, 'directory](borrow_mut['directory](wait_directory), borrow['directory](allocator), "wait-dir") {
+            AppendBytes::Complete {}
+            AppendBytes::OutOfBounds { args_ok = false; }
+            AppendBytes::LimitExceeded { args_ok = false; }
+            AppendBytes::AllocationFailed { args_ok = false; }
+        }
+    }
     release_allocator(move(allocator));
     var started: SpawnChild = SpawnChild::InvalidProgram;
     region 'start {
         started = spawn['start, 'start](borrow['start](command), borrow_mut['start](child));
     }
-    release_command(move(command));
     let result: ChildExit = wait(move(child));
+    var background: own Child = empty_child();
+    var directory_started: SpawnChild = SpawnChild::InvalidProgram;
+    region 'with_directory {
+        directory_started = spawn_in['with_directory, 'with_directory, 'with_directory](borrow['with_directory](command), borrow_mut['with_directory](background), borrow['with_directory](directory));
+    }
+    release_byte_buffer(move(directory));
+    match copy(directory_started) {
+        SpawnChild::Started {}
+        SpawnChild::AlreadyRunning { args_ok = false; }
+        SpawnChild::InvalidProgram { args_ok = false; }
+        SpawnChild::Failed(error) { args_ok = false; }
+    }
+    loop {
+        var polled: ChildPoll = ChildPoll::Empty;
+        region 'try {
+            polled = try_wait['try](borrow_mut['try](background));
+        }
+        match copy(polled) {
+            ChildPoll::Running { continue; }
+            ChildPoll::Empty { args_ok = false; }
+            ChildPoll::Exited(code) {
+                if eq_u32(copy(code), 43u32) {} else { args_ok = false; }
+            }
+            ChildPoll::Signaled(signal) { args_ok = false; }
+            ChildPoll::Failed(error) { args_ok = false; }
+        }
+        break;
+    }
+    var background_started: SpawnChild = SpawnChild::InvalidProgram;
+    region 'background {
+        background_started = spawn_in['background, 'background, 'background](borrow['background](command), borrow_mut['background](background), borrow['background](wait_directory));
+    }
+    release_byte_buffer(move(wait_directory));
+    release_command(move(command));
+    var running: ChildPoll = ChildPoll::Empty;
+    region 'poll {
+        running = try_wait['poll](borrow_mut['poll](background));
+    }
+    var killed: ChildExit = ChildExit::Empty;
+    region 'kill {
+        killed = kill['kill](borrow_mut['kill](background));
+    }
+    let after_kill: ChildExit = wait(move(background));
     if copy(args_ok) {} else { return 8u32; }
+    match copy(invalid_directory) {
+        SpawnChild::Failed(error) {
+            if eq_u32(copy(error), 22u32) {} else { return 9u32; }
+        }
+        SpawnChild::Started { return 10u32; }
+        SpawnChild::AlreadyRunning { return 11u32; }
+        SpawnChild::InvalidProgram { return 12u32; }
+    }
+    match copy(background_started) {
+        SpawnChild::Started {}
+        SpawnChild::AlreadyRunning { return 13u32; }
+        SpawnChild::InvalidProgram { return 14u32; }
+        SpawnChild::Failed(error) { return 15u32; }
+    }
+    match copy(running) {
+        ChildPoll::Running {}
+        ChildPoll::Empty { return 16u32; }
+        ChildPoll::Exited(code) { return 17u32; }
+        ChildPoll::Signaled(signal) { return 18u32; }
+        ChildPoll::Failed(error) { return 19u32; }
+    }
+    match copy(killed) {
+        ChildExit::Signaled(signal) {
+            if eq_u32(copy(signal), 9u32) {} else { return 20u32; }
+        }
+        ChildExit::Empty { return 21u32; }
+        ChildExit::Exited(code) { return 22u32; }
+        ChildExit::Failed(error) { return 23u32; }
+    }
+    match copy(after_kill) {
+        ChildExit::Empty {}
+        ChildExit::Exited(code) { return 24u32; }
+        ChildExit::Signaled(signal) { return 25u32; }
+        ChildExit::Failed(error) { return 26u32; }
+    }
     match copy(started) {
         SpawnChild::Started {}
         SpawnChild::AlreadyRunning { return 1u32; }
@@ -1209,7 +1735,10 @@ fn main() -> u32 effects(allocate, block, foreign, io, nondeterministic, release
             "{source}: {}",
             String::from_utf8_lossy(&built.stderr)
         );
-        let status = Command::new(directory.join("program")).status().unwrap();
+        let status = Command::new(directory.join("program"))
+            .current_dir(&directory)
+            .status()
+            .unwrap();
         assert!(status.success(), "{source}: {status}");
     }
 

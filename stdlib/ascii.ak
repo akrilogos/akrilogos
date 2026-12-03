@@ -14,6 +14,34 @@ pub fn is_ascii(byte: u32) -> bool {
     return less_u32(copy(byte), 128u32);
 }
 
+pub fn is_ascii_control(byte: u32) -> bool {
+    if less_u32(copy(byte), 32u32) {
+        return true;
+    } else {
+        return primitive_eq_u32(copy(byte), 127u32);
+    }
+}
+
+pub fn is_ascii_printable(byte: u32) -> bool {
+    return in_range(copy(byte), 32u32, 126u32);
+}
+
+pub fn is_ascii_graphical(byte: u32) -> bool {
+    return in_range(copy(byte), 33u32, 126u32);
+}
+
+pub fn is_ascii_punctuation(byte: u32) -> bool {
+    if is_ascii_graphical(copy(byte)) {
+        if is_ascii_alphanumeric(copy(byte)) {
+            return false;
+        } else {
+            return true;
+        }
+    } else {
+        return false;
+    }
+}
+
 pub fn is_ascii_digit(byte: u32) -> bool {
     return in_range(copy(byte), 48u32, 57u32);
 }

@@ -5,7 +5,7 @@ use std::{
 
 use crate::{
     ast::*,
-    checker::{check_functions, CheckOptions, IntegerOperator},
+    checker::{check_functions, CheckOptions, ScalarBits, ScalarOperator},
     diagnostics::{Diagnostic, Diagnostics, Span},
     parse_source,
     project::Functions,
@@ -109,6 +109,7 @@ pub(crate) fn compile_functions(
         FunctionIr::new(&mut module, &instance).emit(index, &mut ir);
         index += 1;
     }
+    ir.push_str(&module.string_globals);
 
     if let Some((function, entry)) = entry {
         let index = module.ids[&Instance {
@@ -161,6 +162,8 @@ struct Module<'a> {
     functions: &'a Functions<'a>,
     ids: BTreeMap<Instance<'a>, usize>,
     instances: Vec<Instance<'a>>,
+    strings: BTreeMap<&'a str, usize>,
+    string_globals: String,
 }
 
 impl<'a> Module<'a> {
@@ -169,6 +172,8 @@ impl<'a> Module<'a> {
             functions,
             ids: BTreeMap::new(),
             instances: Vec::new(),
+            strings: BTreeMap::new(),
+            string_globals: String::new(),
         }
     }
 
@@ -180,6 +185,30 @@ impl<'a> Module<'a> {
             self.instances.push(instance);
         }
         id
+    }
+
+    fn intern_string(&mut self, text: &'a str) -> Value {
+        let next = self.strings.len();
+        let id = *self.strings.entry(text).or_insert(next);
+        if id == next {
+            let size_type = scalar_type("usize");
+            let len = text.len();
+            // The native adapter reads the length followed by the UTF-8 bytes.
+            writeln!(
+                self.string_globals,
+                "@ak.str.{id} = private unnamed_addr constant {{ {size_type}, [{len} x i8] }} {{"
+            )
+            .unwrap();
+            write!(self.string_globals, "  {size_type} {len}, [{len} x i8] c\"").unwrap();
+            for byte in text.bytes() {
+                write!(self.string_globals, "\\{byte:02X}").unwrap();
+            }
+            writeln!(self.string_globals, "\"\n}}\n").unwrap();
+        }
+        Value {
+            ty: "ptr",
+            operand: format!("@ak.str.{id}"),
+        }
     }
 }
 
@@ -201,11 +230,14 @@ fn enum_type(decl: &EnumDecl) -> IrType {
 
 fn scalar_type(name: &str) -> IrType {
     match name {
+        "Str" => "ptr",
         "bool" => "i1",
         "unit" | "u8" => "i8",
         "u16" => "i16",
         "u32" => "i32",
         "u64" => "i64",
+        "f32" => "float",
+        "f64" => "double",
         "usize" => match usize::BITS {
             16 => "i16",
             32 => "i32",
@@ -265,10 +297,20 @@ struct Value {
 
 impl Value {
     fn constant(ty: IrType, number: u64) -> Self {
-        Self {
-            ty,
-            operand: number.to_string(),
-        }
+        let operand = if let Some(bits) = float_integer_type(ty) {
+            format!("bitcast ({bits} {number} to {ty})")
+        } else {
+            number.to_string()
+        };
+        Self { ty, operand }
+    }
+}
+
+fn float_integer_type(ty: IrType) -> Option<IrType> {
+    match ty {
+        "float" => Some("i32"),
+        "double" => Some("i64"),
+        _ => None,
     }
 }
 
@@ -403,6 +445,31 @@ impl<'a, 'm> FunctionIr<'a, 'm> {
         let operand = self.fresh_value();
         writeln!(self.body, "  {operand} = {instruction}").unwrap();
         Value { ty, operand }
+    }
+
+    fn cast(&mut self, value: Value, output: IrType, opcode: &str) -> Value {
+        if value.ty == output {
+            return value;
+        }
+        self.instruction(
+            output,
+            format_args!("{opcode} {} {} to {output}", value.ty, value.operand),
+        )
+    }
+
+    fn pack_scalar(&mut self, mut value: Value) -> Value {
+        if let Some(bits) = float_integer_type(value.ty) {
+            value = self.cast(value, bits, "bitcast");
+        }
+        self.cast(value, "i64", "zext")
+    }
+
+    fn unpack_scalar(&mut self, value: Value, output: IrType) -> Value {
+        if let Some(bits) = float_integer_type(output) {
+            let value = self.cast(value, bits, "trunc");
+            return self.cast(value, output, "bitcast");
+        }
+        self.cast(value, output, "trunc")
     }
 
     fn load(&mut self, ty: IrType, address: &str) -> Value {
@@ -576,14 +643,11 @@ impl<'a, 'm> FunctionIr<'a, 'm> {
             self.scopes.push(BTreeMap::new());
             if let (Some(binding), Some(payload)) = (&arm.binding, &variant.payload) {
                 let ty = scalar_type(payload);
-                let mut payload = self.instruction(
+                let payload = self.instruction(
                     "i64",
                     format_args!("extractvalue {TAGGED_VALUE} {}, 1", value.operand),
                 );
-                if ty != "i64" {
-                    payload =
-                        self.instruction(ty, format_args!("trunc i64 {} to {ty}", payload.operand));
-                }
+                let payload = self.unpack_scalar(payload, ty);
                 let slot = self.bind_slot(binding, ty, None);
                 self.store(&slot.address, &payload);
             }
@@ -649,15 +713,10 @@ impl<'a, 'm> FunctionIr<'a, 'm> {
                 if enum_type(decl) != TAGGED_VALUE {
                     return Value::constant("i32", index as u64);
                 }
-                let mut payload = payload
+                let payload = payload
                     .as_ref()
                     .map_or_else(|| Value::constant("i64", 0), |payload| self.expr(payload));
-                if payload.ty != "i64" {
-                    payload = self.instruction(
-                        "i64",
-                        format_args!("zext {} {} to i64", payload.ty, payload.operand),
-                    );
-                }
+                let payload = self.pack_scalar(payload);
                 self.instruction(
                     TAGGED_VALUE,
                     format_args!(
@@ -670,6 +729,10 @@ impl<'a, 'm> FunctionIr<'a, 'm> {
                 ty: scalar_type(ty),
                 operand: digits.clone(),
             },
+            ExprKind::Float { number, ty } => {
+                Value::constant(scalar_type(ty), finite_float_bits(number, ty).unwrap())
+            }
+            ExprKind::StringLiteral(text) => self.module.intern_string(text),
             ExprKind::Bool(value) => Value::constant("i1", u64::from(*value)),
             ExprKind::Unit => Value::constant("i8", 0),
         }
@@ -678,6 +741,7 @@ impl<'a, 'm> FunctionIr<'a, 'm> {
     fn compile_time_value(&self, expr: &Expr) -> u64 {
         match &expr.kind {
             ExprKind::Integer { digits, .. } => digits.parse().unwrap(),
+            ExprKind::Float { number, ty } => finite_float_bits(number, ty).unwrap(),
             ExprKind::Bool(value) => u64::from(*value),
             ExprKind::Copy(place) => self.constants[place.name.as_str()],
             _ => unreachable!("checker validated the comptime argument"),
@@ -693,17 +757,13 @@ impl<'a, 'm> FunctionIr<'a, 'm> {
             let [Actual::Type(ty)] = actuals else {
                 unreachable!()
             };
-            let (_, output) = conversion.types(resolve_type(&self.types, ty));
-            let output = scalar_type(output);
             let value = self.expr(&args[0].value);
-            if value.ty == output {
-                return value;
+            match conversion {
+                ScalarBits::Pack => return self.pack_scalar(value),
+                ScalarBits::Unpack => {
+                    return self.unpack_scalar(value, scalar_type(resolve_type(&self.types, ty)));
+                }
             }
-            let opcode = if output == "i64" { "zext" } else { "trunc" };
-            return self.instruction(
-                output,
-                format_args!("{opcode} {} {} to {output}", value.ty, value.operand),
-            );
         }
         if let Some(operation) = self
             .module
@@ -713,11 +773,16 @@ impl<'a, 'm> FunctionIr<'a, 'm> {
             let left = self.expr(&args[0].value);
             let right = self.expr(&args[1].value);
             let opcode = match operation.operator {
-                IntegerOperator::Less => "icmp ult",
-                IntegerOperator::Equal => "icmp eq",
-                IntegerOperator::Add => "add",
-                IntegerOperator::Subtract => "sub",
-                IntegerOperator::Multiply => "mul",
+                ScalarOperator::Less if float_integer_type(left.ty).is_some() => "fcmp olt",
+                ScalarOperator::Equal if float_integer_type(left.ty).is_some() => "fcmp oeq",
+                ScalarOperator::Less => "icmp ult",
+                ScalarOperator::Equal => "icmp eq",
+                ScalarOperator::Add => "add",
+                ScalarOperator::Subtract => "sub",
+                ScalarOperator::Multiply => "mul",
+                ScalarOperator::Divide => "udiv",
+                ScalarOperator::Remainder => "urem",
+                ScalarOperator::BitAnd => "and",
             };
             return self.instruction(
                 scalar_type(operation.result()),

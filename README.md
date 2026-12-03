@@ -40,7 +40,14 @@ The command line uses the host's `usize` width. When embedding the frontend, use
 
 The `main` entry point in the root file returns `unit` or `u32`. A `unit` result maps to exit status 0. The host system interprets a `u32` result as the process exit status. Programs that import `std::io` may also declare `own Stdin`, `own Stdout`, and `own Stderr` parameters on the entry point, with at most one of each. [Standard stream interfaces](stdlib/README.md#stdio)
 
-Save the following two files in the same directory, then run `cargo run -- build main.ak -o ./program`. Running `./program` produces exit status 42.
+Build and run the [Hello World example](examples/hello.ak) from the repository root.
+
+```bash
+cargo run -- build examples/hello.ak -o target/hello
+target/hello
+```
+
+The following example uses a second source module. Save both files in the same directory, then run `cargo run -- build main.ak -o ./program`. Running `./program` produces exit status 42.
 
 `main.ak`
 
@@ -77,17 +84,22 @@ The example passes a single byte through a read-only borrow. The C adapter uses 
 
 ## Standard Library
 
-Use `use std::<module>::<function>;` to import from the standard library bundled with the compiler. For example, `use std::num::min_u32;` brings `min_u32` into the current file. On Linux x86-64, `build` automatically links the C runtime and threading libraries required by imported standard library modules.
+Use `use std::<module>::<function>;` to import from the standard library bundled with the compiler. For example, `use std::num::min_u32;` brings `min_u32` into the current file. On Linux x86-64, `build` automatically links the native libraries required by imported standard library modules.
 
 | Module | Interface |
 | --- | --- |
 | `std::num` | Comparisons, minimum and maximum, wrapping addition, wrapping subtraction, wrapping multiplication, and saturating addition and subtraction for five unsigned integer types |
+| `std::math` | Checked unsigned arithmetic, GCD and LCM, roots and powers, clamping, and `f32` and `f64` rounding, trigonometry, exponentials, and logarithms |
 | `std::ascii` | ASCII character classification and case conversion |
 | `std::mem` | Swapping or replacing `Copy` values through exclusive borrows |
-| `std::bytes` | Explicit allocators, reusable byte buffers, bounds-checked indexing, range comparison, search, and bulk appends |
-| `std::collections` | Dynamic arrays and hash maps with scalar or string keys |
-| `std::io` | Standard stream handles, bulk reads, range writes, and short-write reporting |
-| `std::fs` | Opening files read-only by byte path, reading up to a limit, and explicit close |
+| `std::bytes` | Explicit allocators, reusable byte buffers, byte and subsequence search, bulk appends, and endian-aware integer encoding |
+| `std::base64` | Standard padded Base64 encoding and strict decoding |
+| `std::unicode` | UTF-8 validation, code point counting, scalar iteration, and scalar encoding |
+| `std::fmt` | Checked unsigned integer parsing and formatting in bases 2 through 36 |
+| `std::http` | HTTP/1.x message parsing, HTTP/1.1 formatting, and TCP client and server interfaces |
+| `std::collections` | Dynamic arrays with sorting and binary search, and hash maps with scalar or string keys |
+| `std::io` | UTF-8 line output through standard stream handles, bulk reads, range writes, and short-write reporting |
+| `std::fs` | File creation and truncation, bounded reads, range writes, seeking, flush, and explicit close |
 | `std::process` | Building argument lists, starting child processes by path, and waiting for them to exit |
 | `std::thread` | Starting native threads and waiting for their return values |
 
@@ -104,7 +116,7 @@ target/bootstrap-lexer < bootstrap/lexer.ak
 cargo test bootstrap_lexer_matches_the_rust_lexer
 ```
 
-The input is UTF-8 source code up to 2³²−2 bytes long. Each output line records `kind start end`, with byte offsets and an exclusive end. Kinds 0 through 9 represent EOF, identifiers, lifetimes, typed integers, keywords, arrows, path separators, invalid tokens, C ABI markers, and comments, respectively. Single-character symbols use their ASCII values. The source span provides the keyword text and integer suffix, while type checking validates integer ranges. The Rust test compares token kinds and spans one by one. Its corpus includes the bootstrap lexer's source and lexical edge cases. [Bootstrapping roadmap](docs/prototype-roadmap.md#phase-5-bootstrapping-and-a-self-implemented-backend)
+The input is UTF-8 source code up to 2³²−2 bytes long. Each output line records `kind start end`, with byte offsets and an exclusive end. Kinds 0 through 10 represent EOF, identifiers, lifetimes, typed integers, keywords, arrows, path separators, invalid tokens, C ABI markers, comments, and string literals, respectively. Single-character symbols use their ASCII values. The source span provides the keyword text and integer suffix, while type checking validates integer ranges. The Rust test compares token kinds and spans one by one. Its corpus includes the bootstrap lexer's source and lexical edge cases. [Bootstrapping roadmap](docs/prototype-roadmap.md#phase-5-bootstrapping-and-a-self-implemented-backend)
 
 Exit status 0 indicates success, 1 a read failure, 2 input beyond the limit, 3 an allocation failure, and 4 a write or flush failure.
 
