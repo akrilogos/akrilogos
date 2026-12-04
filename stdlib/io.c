@@ -171,6 +171,9 @@ struct ByteView {
     uint32_t length;
 };
 
+// The caller holds an exclusive loan for the lifetime of the returned range.
+// A nonempty view stays within the initialized prefix of one buffer allocation.
+// Empty views may use NULL. Their callers must skip pointer arithmetic and access.
 struct ByteView ak_std_view_bytes_mut(ByteBuffer *const *slot) {
     ByteBuffer *buffer = *slot;
     if (buffer == NULL || buffer->length == 0) {

@@ -5,6 +5,7 @@ pub mod checker;
 mod codegen;
 pub mod diagnostics;
 mod formatter;
+mod incremental;
 pub mod lexer;
 pub mod parser;
 mod project;
@@ -12,6 +13,7 @@ mod project;
 pub use checker::{CheckOptions, UsizeWidth};
 pub use codegen::{compile_source, CompileMode};
 pub use formatter::format_source;
+pub use incremental::{IncrementalCache, IncrementalStats};
 pub use project::Project;
 
 use ast::Program;

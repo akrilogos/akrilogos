@@ -19,6 +19,9 @@ pub fn format_source(source: &str) -> Result<String, Diagnostics> {
 
     let mut output = String::new();
     let mut depth = 0;
+    let mut braces = Vec::new();
+    let mut previous_unsafe_open = false;
+    let mut previous_unsafe_close = false;
     let mut previous: Option<&TokenKind> = None;
     let mut previous_end = 0;
     let mut comments = comments.into_iter().peekable();
@@ -46,12 +49,20 @@ pub fn format_source(source: &str) -> Result<String, Diagnostics> {
         }
 
         let current = &token.kind;
-        if *current == Symbol('}') {
+        let unsafe_open = *current == Symbol('{') && previous == Some(&Keyword("unsafe"));
+        let unsafe_close = if *current == Symbol('}') {
             depth -= 1;
-        }
+            braces.pop().expect("parser validated brace pairs")
+        } else {
+            false
+        };
         if let Some(last) = previous {
             if !output.ends_with('\n') {
                 match (last, current) {
+                    (Symbol('}'), Symbol(')' | ',' | ';')) if previous_unsafe_close => {}
+                    _ if previous_unsafe_open || previous_unsafe_close || unsafe_close => {
+                        output.push(' ')
+                    }
                     (Symbol('{'), Symbol('}')) => {}
                     (Symbol('}'), Keyword("else")) => output.push(' '),
                     (Symbol('}'), Keyword("fn" | "enum" | "extern" | "pub" | "mod" | "use"))
@@ -65,7 +76,7 @@ pub fn format_source(source: &str) -> Result<String, Diagnostics> {
                     | (_, Arrow | Symbol('=')) => output.push(' '),
                     (Keyword("mut"), Symbol('[')) => output.push(' '),
                     (_, PathSeparator | Symbol('(' | '[' | ')' | ']' | ',' | ';' | ':'))
-                    | (PathSeparator | Symbol('(' | '[' | '&' | '*'), _) => {}
+                    | (PathSeparator | Symbol('(' | '[' | '&' | '*' | '.'), _) => {}
                     _ => output.push(' '),
                 }
             }
@@ -76,7 +87,10 @@ pub fn format_source(source: &str) -> Result<String, Diagnostics> {
         output.push_str(&source[token.span.start..token.span.end]);
         if *current == Symbol('{') {
             depth += 1;
+            braces.push(unsafe_open);
         }
+        previous_unsafe_open = unsafe_open;
+        previous_unsafe_close = unsafe_close;
         previous = Some(current);
         previous_end = token.span.end;
     }

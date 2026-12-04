@@ -1,7 +1,8 @@
 use crate::diagnostics::Span;
+use serde::{Deserialize, Serialize};
 use std::fmt;
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Program {
     pub functions: Vec<Function>,
     pub enums: Vec<EnumDecl>,
@@ -10,7 +11,7 @@ pub struct Program {
     pub(crate) needs_std_bytes: bool,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct EnumDecl {
     pub name: String,
     pub public: bool,
@@ -18,21 +19,21 @@ pub struct EnumDecl {
     pub span: Span,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct VariantDecl {
     pub name: String,
     pub payload: Option<String>,
     pub span: Span,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct ModuleDecl {
     pub name: String,
     pub public: bool,
     pub span: Span,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Import {
     pub from_root: bool,
     pub modules: Vec<String>,
@@ -40,7 +41,7 @@ pub struct Import {
     pub span: Span,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Function {
     pub public: bool,
     pub name: String,
@@ -53,13 +54,13 @@ pub struct Function {
     pub span: Span,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub enum Formal {
     Lifetime(String),
     Type { name: String, bound: String },
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Param {
     pub name: String,
     pub ty: Type,
@@ -67,7 +68,7 @@ pub struct Param {
     pub span: Span,
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
 pub enum Type {
     Plain(String),
     Enum {
@@ -85,7 +86,7 @@ pub enum Type {
     },
 }
 
-#[derive(Clone, Debug, Eq, PartialEq)]
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
 pub struct TypeName {
     pub name: String,
     pub args: Vec<String>,
@@ -135,18 +136,18 @@ impl Type {
     }
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Block {
     pub statements: Vec<Stmt>,
     pub span: Span,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub enum Stmt {
     Bind {
         name: String,
         mutable: bool,
-        ty: Type,
+        ty: Option<Type>,
         value: Expr,
         span: Span,
     },
@@ -176,42 +177,50 @@ pub enum Stmt {
     Continue(Span),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct MatchArm {
-    pub ty: Option<String>,
+    pub qualifier: MatchQualifier,
     pub variant: String,
     pub bindings: Option<Vec<String>>,
     pub body: Block,
     pub span: Span,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub enum MatchQualifier {
+    Explicit(String),
+    Inferred,
+    Bare,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Place {
     pub name: String,
     pub deref: bool,
     pub span: Span,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub enum Actual {
     Lifetime(String),
     Type(String),
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Arg {
     pub comptime: bool,
     pub value: Expr,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Expr {
     pub kind: ExprKind,
     pub span: Span,
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, Deserialize, Serialize)]
 pub enum ExprKind {
+    Unsafe(Box<Expr>),
     ThreadEntry(String),
     Copy(Place),
     ViewPlace(String),
@@ -237,11 +246,24 @@ pub enum ExprKind {
     },
     Float {
         number: String,
-        ty: &'static str,
+        #[serde(deserialize_with = "deserialize_float_type")]
+        ty: FloatTypeName,
     },
     StringLiteral(String),
     Bool(bool),
     Unit,
+}
+
+type FloatTypeName = &'static str;
+
+fn deserialize_float_type<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<&'static str, D::Error> {
+    match <&str>::deserialize(deserializer)? {
+        "f32" => Ok("f32"),
+        "f64" => Ok("f64"),
+        _ => Err(serde::de::Error::custom("invalid float type")),
+    }
 }
 
 #[derive(Clone, Copy)]

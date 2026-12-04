@@ -44,7 +44,7 @@ The initial version reserves the following rule IDs. Each one identifies an acce
 
 | ID | Rule | Acceptance case | Rejection case |
 | --- | --- | --- | --- |
-| `S001` | Source code conforms to the core lexical rules and EBNF | Explicit `copy(x)` | Using a bare binding name `x` as a value |
+| `S001` | Source code conforms to the core lexical rules and EBNF | Terminating a return statement with a semicolon | Omitting the semicolon after a return value |
 | `N001` | Names resolve unambiguously and are visible | Referring to a declared local binding | Referring to a binding outside its visible scope |
 | `T001` | Types, literal ranges, generic arguments, and write permissions match their declarations | Initializing a `u32` with `1u32` | Initializing a `u32` with `1u8` |
 | `T002` | The compile-time marker and value match the parameter definition | Passing `comptime 16usize` to `comptime n: usize` | Passing a runtime binding to a `comptime` parameter |
@@ -52,6 +52,7 @@ The initial version reserves the following rule IDs. Each one identifies an acce
 | `T004` | Each `match` variant belongs to the enum being matched and appears exactly once, with a payload binding that matches its definition | Handling both `Byte(value)` and `Eof` | Omitting `Eof`, duplicating an arm, or omitting a payload binding |
 | `C001` | A native executable has a valid entry point | `fn main() -> unit` or `fn main() -> u32` | Missing `main` or using a signature that violates the entry point contract |
 | `C002` | Imports use supported C signatures, symbols, and targets | Importing a C function returning `u32` in a Linux x86-64 build | Using a mutable reference parameter in a C declaration or declaring the same C symbol twice |
+| `C003` | Calls to C declarations require an explicit unsafe expression | Calling a C declaration inside `unsafe { … }` with the correct effects | Calling a C declaration directly with only the `foreign` effect |
 | `O001` | An owned value can be moved out only once, and its binding must be readable | Moving an owned value out of a parameter and returning it | Moving from the same binding twice or copying an owned value |
 | `O002` | An owned binding holds no old resource when written | Explicitly filling a `var` after moving out its old value | Overwriting a `var` that still holds a resource |
 | `O003` | Resource obligations are discharged before leaving scope | Moving a resource out of scope or explicitly consuming it | Leaving scope with a live resource |

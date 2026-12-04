@@ -6,14 +6,15 @@ use std::{
     path::{Path, PathBuf},
     process::{self, Command},
     thread,
+    time::Instant,
 };
 
-use akrilogos::CompileMode;
+use akrilogos::{CompileMode, IncrementalCache};
 
 use crate::{
-    load_project,
+    load_build_sources,
     native_adapter::{fingerprint, optimization_flag, Fingerprint},
-    BuildOptions,
+    open_build_cache, BuildOptions,
 };
 
 type NativeAdapter = (&'static str, bool, bool, Fingerprint, &'static [u8]);
@@ -47,16 +48,95 @@ pub(super) fn build(options: BuildOptions, emit_llvm: bool) -> Result<Option<Pat
         release,
         c_sources,
         libraries,
+        no_incremental,
+        timings,
         output,
     } = options;
+    let mut timings = BuildTimings::new(timings);
     let mode = if emit_llvm {
         CompileMode::Module
     } else {
         CompileMode::Executable
     };
     let (source, package) = input.resolve()?;
-    let project = load_project(&source)?;
-    let ir = match project.compile(mode) {
+    let create_output_parent = output.is_none() && package.is_some();
+    let output = match (output, &package) {
+        (Some(path), _) => path,
+        (None, Some(package)) => {
+            let profile = if release { "release" } else { "debug" };
+            let directory = package.root().join("target").join(profile);
+            directory.join(format!("{}{}", package.name, output_suffix(mode)))
+        }
+        (None, None) => default_output(&source, mode),
+    };
+    let parent = output
+        .parent()
+        .filter(|path| !path.as_os_str().is_empty())
+        .unwrap_or_else(|| Path::new("."));
+    let mut cache = open_build_cache(&source, package.as_ref(), no_incremental);
+    timings.phase("build setup");
+
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    let build_cache =
+        if cache.is_some() && !emit_llvm && c_sources.is_empty() && libraries.is_empty() {
+            let build_cache =
+                crate::build_cache::BuildCache::probe(clang_command(release, false), release);
+            timings.phase("Clang driver probe");
+            let manifest_output = package.as_ref().is_some_and(|package| {
+                output
+                    .canonicalize()
+                    .ok()
+                    .zip(package.manifest.canonicalize().ok())
+                    .is_some_and(|(output, manifest)| output == manifest)
+            });
+            let artifact = build_cache
+                .as_ref()
+                .zip(cache.as_ref())
+                .filter(|_| !manifest_output)
+                .and_then(|(build_cache, cache)| build_cache.read(cache, &output));
+            timings.phase("executable cache lookup");
+            if let Some(artifact) = artifact {
+                use std::os::unix::fs::PermissionsExt;
+
+                validate_output(&output)?;
+                let mode = fs::symlink_metadata(&output)
+                    .ok()
+                    .filter(|metadata| metadata.is_file())
+                    .map(|metadata| metadata.permissions().mode() & 0o7777);
+                if mode == Some(artifact.mode)
+                    && fs::read(&output).is_ok_and(|bytes| bytes == artifact.bytes)
+                {
+                    up_to_date(&output, package.as_ref());
+                    timings.phase("existing executable");
+                    return Ok(Some(output));
+                }
+                if create_output_parent {
+                    create_directory(parent)?;
+                }
+                let scratch = BuildDir::new(&resolve(parent)?)?;
+                let path = scratch.0.join("program");
+                fs::write(&path, artifact.bytes)
+                    .and_then(|_| {
+                        fs::set_permissions(&path, fs::Permissions::from_mode(artifact.mode))
+                    })
+                    .map_err(|error| format!("restoring cached executable: {error}"))?;
+                let result = publish_output(&path, output, package.as_ref());
+                timings.phase("restore executable");
+                return result;
+            }
+            build_cache
+        } else {
+            None
+        };
+
+    let project = load_build_sources(&source, cache.as_mut())?;
+    timings.phase("source loading and parsing");
+    let compiled = match &mut cache {
+        Some(cache) => project.compile_incremental(mode, cache),
+        None => project.compile(mode),
+    };
+    timings.phase("checking and LLVM IR");
+    let ir = match compiled {
         Ok(ir) => ir,
         Err(diagnostics) => {
             for diagnostic in diagnostics.items {
@@ -68,18 +148,9 @@ pub(super) fn build(options: BuildOptions, emit_llvm: bool) -> Result<Option<Pat
             return Ok(None);
         }
     };
-
-    let output = match (output, &package) {
-        (Some(path), _) => path,
-        (None, Some(package)) => {
-            let profile = if release { "release" } else { "debug" };
-            let directory = package.root().join("target").join(profile);
-            fs::create_dir_all(&directory)
-                .map_err(|error| format!("{}: {error}", directory.display()))?;
-            directory.join(format!("{}{}", package.name, output_suffix(mode)))
-        }
-        (None, None) => default_output(&source, mode),
-    };
+    if create_output_parent {
+        create_directory(parent)?;
+    }
     let c_sources = c_sources
         .iter()
         .map(|path| resolve(path))
@@ -100,80 +171,296 @@ pub(super) fn build(options: BuildOptions, emit_llvm: bool) -> Result<Option<Pat
             return Err("output path refers to the package manifest".into());
         }
     }
-    match fs::metadata(&output) {
-        Ok(metadata) if !metadata.is_file() => {
-            return Err(format!(
-                "{}: output must be a regular file",
-                output.display()
-            ));
-        }
-        Err(error) if error.kind() != ErrorKind::NotFound => {
-            return Err(format!("{}: {error}", output.display()));
-        }
-        _ => {}
-    }
+    validate_output(&output)?;
 
-    let parent = output
-        .parent()
-        .filter(|path| !path.as_os_str().is_empty())
-        .unwrap_or_else(|| Path::new("."));
+    if emit_llvm {
+        if let Some(cache) = cache {
+            cache.save();
+            timings.phase("cache publication");
+            if fs::symlink_metadata(&output)
+                .is_ok_and(|metadata| metadata.is_file() && metadata.len() == ir.len() as u64)
+                && fs::read(&output).is_ok_and(|existing| existing == ir.as_bytes())
+            {
+                up_to_date(&output, package.as_ref());
+                return Ok(Some(output));
+            }
+        }
+        let scratch = BuildDir::new(&resolve(parent)?)?;
+        let path = scratch.0.join("program.ll");
+        fs::write(&path, ir).map_err(|error| format!("writing LLVM IR: {error}"))?;
+        let result = publish_output(&path, output, package.as_ref());
+        timings.phase("LLVM IR output");
+        return result;
+    }
     let scratch = BuildDir::new(&resolve(parent)?)?;
     let ir_path = scratch.0.join("program.ll");
-    fs::write(&ir_path, ir).map_err(|error| format!("writing LLVM IR: {error}"))?;
+    fs::write(&ir_path, &ir).map_err(|error| format!("writing LLVM IR: {error}"))?;
 
-    let artifact = match mode {
-        CompileMode::Module => ir_path,
-        CompileMode::Executable => {
-            let adapters = project.native_sources().collect::<Vec<_>>();
-            for &(name, source) in &adapters {
-                fs::write(scratch.0.join(name), source)
-                    .map_err(|error| format!("writing {name}: {error}"))?;
-            }
-            let pthread = project.needs_pthreads();
-            let precompiled = precompiled_adapters(&scratch.0, &adapters, release, pthread);
-            let executable = scratch
-                .0
-                .join(format!("program{}", env::consts::EXE_SUFFIX));
-            let mut clang = Command::new("clang");
-            if pthread {
-                clang.arg("-pthread");
-            }
-            clang
-                .arg(optimization_flag(release))
-                .args(["-Wno-override-module", "-x", "ir"])
-                .arg(&ir_path);
-            if !c_sources.is_empty() {
-                clang.args(["-x", "c"]).args(&c_sources);
-            }
-            if let Some(objects) = precompiled {
-                clang.args(["-x", "none"]).args(objects);
-            } else if !adapters.is_empty() {
-                clang
-                    .args(["-x", "c"])
-                    .args(adapters.iter().map(|(name, _)| scratch.0.join(name)));
-            }
-            clang.args(libraries.iter().map(|library| format!("-l{library}")));
-            if project.needs_libm() && !libraries.iter().any(|library| library == "m") {
-                clang.arg("-lm");
-            }
-            let status = clang
-                .arg("-o")
-                .arg(&executable)
-                .status()
-                .map_err(|error| format!("could not run clang: {error}"))?;
-            if !status.success() {
-                return Err(format!("clang failed ({status})"));
-            }
-            executable
+    let adapters = project.native_sources().collect::<Vec<_>>();
+    for &(name, source) in &adapters {
+        fs::write(scratch.0.join(name), source)
+            .map_err(|error| format!("writing {name}: {error}"))?;
+    }
+    let pthread = project.needs_pthreads();
+    let precompiled = precompiled_adapters(&scratch.0, &adapters, release, pthread);
+    let executable = scratch
+        .0
+        .join(format!("program{}", env::consts::EXE_SUFFIX));
+    timings.phase("native input preparation");
+    let object = cache
+        .as_mut()
+        .map(|cache| native_object(cache, &ir_path, &ir, release, pthread, &mut timings))
+        .transpose()?
+        .flatten();
+
+    let mut clang = clang_command(release, pthread);
+    if let Some(object) = object {
+        clang.arg(object);
+    } else {
+        clang.args(["-x", "ir"]).arg(&ir_path);
+    }
+    if !c_sources.is_empty() {
+        clang.args(["-x", "c"]).args(&c_sources);
+    }
+    if let Some(objects) = precompiled {
+        clang.args(["-x", "none"]).args(objects);
+    } else if !adapters.is_empty() {
+        clang
+            .args(["-x", "c"])
+            .args(adapters.iter().map(|(name, _)| scratch.0.join(name)));
+    }
+    clang.args(libraries.iter().map(|library| format!("-l{library}")));
+    if project.needs_libm() && !libraries.iter().any(|library| library == "m") {
+        clang.arg("-lm");
+    }
+    clang.arg("-o").arg(&executable);
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    let trace = build_cache.as_ref().filter(|build_cache| {
+        adapters.is_empty()
+            && !project.needs_libm()
+            && !pthread
+            && build_cache.supports_linker_trace()
+    });
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    if let Some(build_cache) = trace {
+        let result = clang
+            .arg("-Wl,--verbose")
+            .env("LC_ALL", "C")
+            .output()
+            .map_err(|error| format!("could not run clang: {error}"))?;
+        if !result.stderr.is_empty() {
+            eprint!("{}", String::from_utf8_lossy(&result.stderr));
         }
-    };
+        if !result.status.success() {
+            return Err(format!("clang failed ({})", result.status));
+        }
+        timings.phase("link");
+        if let Some(cache) = cache.as_mut().filter(|_| result.stderr.is_empty()) {
+            build_cache.save(cache, &project, &executable, &result.stdout);
+        }
+    } else {
+        run_clang(&mut clang)?;
+        timings.phase("link and remaining native compilation");
+    }
+    #[cfg(not(all(target_os = "linux", target_env = "gnu")))]
+    {
+        run_clang(&mut clang)?;
+        timings.phase("link and remaining native compilation");
+    }
 
+    let output = publish_output(&executable, output, package.as_ref())?;
+    if let Some(cache) = cache {
+        cache.save();
+    }
+    timings.phase("output and cache publication");
+    Ok(output)
+}
+
+fn up_to_date(output: &Path, package: Option<&crate::manifest::Package>) {
+    if let Some(package) = package {
+        eprintln!("    Up to date {} ({})", package.name, output.display());
+    }
+}
+
+fn validate_output(output: &Path) -> Result<(), String> {
+    match fs::metadata(output) {
+        Ok(metadata) if !metadata.is_file() => Err(format!(
+            "{}: output must be a regular file",
+            output.display()
+        )),
+        Err(error) if error.kind() != ErrorKind::NotFound => {
+            Err(format!("{}: {error}", output.display()))
+        }
+        _ => Ok(()),
+    }
+}
+
+fn create_directory(path: &Path) -> Result<(), String> {
+    fs::create_dir_all(path).map_err(|error| format!("{}: {error}", path.display()))
+}
+
+struct BuildTimings(Option<(Instant, Instant)>);
+
+impl BuildTimings {
+    fn new(enabled: bool) -> Self {
+        Self(enabled.then(|| {
+            let now = Instant::now();
+            (now, now)
+        }))
+    }
+
+    fn phase(&mut self, name: &str) {
+        if let Some((_, previous)) = &mut self.0 {
+            let now = Instant::now();
+            eprintln!(
+                "     Timing {name:<38} {:>8.2} ms",
+                (now - *previous).as_secs_f64() * 1000.0
+            );
+            *previous = now;
+        }
+    }
+}
+
+impl Drop for BuildTimings {
+    fn drop(&mut self) {
+        if let Some((start, _)) = self.0 {
+            eprintln!(
+                "     Timing {:<38} {:>8.2} ms",
+                "total",
+                start.elapsed().as_secs_f64() * 1000.0
+            );
+        }
+    }
+}
+
+fn publish_output(
+    artifact: &Path,
+    output: PathBuf,
+    package: Option<&crate::manifest::Package>,
+) -> Result<Option<PathBuf>, String> {
     // Publish only after the entire build has succeeded.
     fs::rename(artifact, &output).map_err(|error| format!("{}: {error}", output.display()))?;
     if let Some(package) = package {
         eprintln!("       Built {} ({})", package.name, output.display());
     }
     Ok(Some(output))
+}
+
+fn clang_command(release: bool, pthread: bool) -> Command {
+    let mut clang = Command::new("clang");
+    if pthread {
+        clang.arg("-pthread");
+    }
+    clang
+        .arg(optimization_flag(release))
+        .arg("-Wno-override-module");
+    clang
+}
+
+fn run_clang(clang: &mut Command) -> Result<(), String> {
+    let status = clang
+        .status()
+        .map_err(|error| format!("could not run clang: {error}"))?;
+    if status.success() {
+        Ok(())
+    } else {
+        Err(format!("clang failed ({status})"))
+    }
+}
+
+fn native_object(
+    cache: &mut IncrementalCache,
+    ir_path: &Path,
+    ir: &str,
+    release: bool,
+    pthread: bool,
+    timings: &mut BuildTimings,
+) -> Result<Option<PathBuf>, String> {
+    let fingerprint = object_fingerprint(ir, release, pthread);
+    timings.phase("LLVM object cache probe");
+    let Some(fingerprint) = fingerprint else {
+        return Ok(None);
+    };
+    let object = ir_path.with_extension("o");
+    if let Some(bytes) = cache.read_object(fingerprint.as_bytes()) {
+        fs::write(&object, bytes).map_err(|error| format!("writing LLVM object: {error}"))?;
+        timings.phase("restore LLVM object");
+    } else {
+        let input = fs::File::open(ir_path).map_err(|error| format!("reading LLVM IR: {error}"))?;
+        run_clang(
+            clang_command(release, pthread)
+                .args(["-x", "ir", "-c", "-"])
+                .stdin(input)
+                .arg("-o")
+                .arg(&object),
+        )?;
+        if let Ok(bytes) = fs::read(&object) {
+            cache.save_object(fingerprint.as_bytes(), bytes);
+        }
+        timings.phase("compile LLVM object");
+    }
+    Ok(Some(object))
+}
+
+#[cfg(target_os = "linux")]
+fn object_fingerprint(ir: &str, release: bool, pthread: bool) -> Option<String> {
+    use sha2::{Digest, Sha256};
+    use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+    // A custom driver configuration can change how inputs are compiled and linked.
+    let path = env::var_os("PATH")?;
+    if env::split_paths(&path).any(|dir| !dir.is_absolute())
+        || crate::native_adapter::COMPILER_ENV
+            .iter()
+            .any(|name| env::var_os(name).is_some())
+    {
+        return None;
+    }
+    let (compiler, metadata) = env::split_paths(&path).find_map(|dir| {
+        let compiler = dir.join("clang");
+        let metadata = fs::metadata(&compiler).ok()?;
+        (metadata.is_file() && metadata.permissions().mode() & 0o111 != 0)
+            .then_some((compiler, metadata))
+    })?;
+    // The object recipe reads IR from stdin and differs from this probe only
+    // in the output filename.
+    let probe = clang_command(release, pthread)
+        .args(["-###", "-x", "ir", "-c", "-", "-o", "program.o"])
+        .output()
+        .ok()?;
+    let driver = std::str::from_utf8(&probe.stderr).ok()?;
+    if !probe.status.success()
+        || !driver.starts_with("clang version ")
+        || driver.contains("Configuration file:")
+        || driver.contains("warning:")
+        || driver.contains("error:")
+    {
+        return None;
+    }
+    let compiler = compiler.canonicalize().ok()?;
+    let mut hash = Sha256::new();
+    for part in [
+        &b"akrilogos-native-object-v1"[..],
+        compiler.as_os_str().as_encoded_bytes(),
+        &metadata.dev().to_le_bytes(),
+        &metadata.ino().to_le_bytes(),
+        &metadata.len().to_le_bytes(),
+        &metadata.mtime().to_le_bytes(),
+        &metadata.mtime_nsec().to_le_bytes(),
+        &metadata.ctime().to_le_bytes(),
+        &metadata.ctime_nsec().to_le_bytes(),
+        &probe.stderr,
+        ir.as_bytes(),
+    ] {
+        hash.update((part.len() as u64).to_le_bytes());
+        hash.update(part);
+    }
+    Some(format!("{:x}", hash.finalize()))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn object_fingerprint(_ir: &str, _release: bool, _pthread: bool) -> Option<String> {
+    None
 }
 
 fn precompiled_adapters(
@@ -273,6 +560,8 @@ impl Drop for BuildDir {
 
 #[cfg(test)]
 mod tests {
+    use crate::load_project;
+
     use super::*;
     use akrilogos::compile_source;
     use clap::Parser;
@@ -426,8 +715,8 @@ use bindings::test_bridge_finish;
 fn main() -> u32 effects(foreign) {
     let byte: u8 = 42u8;
     region 'read {
-        test_bridge_finish();
-        return test_bridge_check['read](4294967297u64, 4294967298usize, borrow['read](byte));
+        unsafe { test_bridge_finish() };
+        return unsafe { test_bridge_check['read](4294967297u64, 4294967298usize, borrow['read](byte)) };
     }
 }
 "#,
@@ -566,7 +855,7 @@ fn main(output: own Stdout, error: own Stderr) -> u32 effects(block, foreign, io
         );
 
         let input = dir.0.join("source.ak");
-        let keywords = "pub extern fn enum mod use crate from effects comptime own mut unit let var if match else loop break continue return region copy move borrow borrow_mut true false";
+        let keywords = "pub extern unsafe fn enum mod use crate from effects comptime own mut unit let var if match else loop while break continue return region copy move borrow borrow_mut true false";
         let lifetime_keywords = keywords
             .split_whitespace()
             .map(|word| format!("'{word} "))
@@ -575,7 +864,7 @@ fn main(output: own Stdout, error: own Stderr) -> u32 effects(block, foreign, io
             "0u8 1u16 2u32 3u64 4usize 00u8 0 55 12u32x 12_U32 1U8 256u8 ",
             "0f32 -0.0f64 1.25f64 -0.03e+2f32 12e-3f64 1E5f32 1.f64 1e-f32 -5u32 3f32x ",
             "3usizeusize _ _r Upper9 borrow_mu borrow_mutated 'borrow_other 'ok '0 ",
-            "( ) { } [ ] : ; , = & * -> - > :: ::: \"c\" \"C\" / + \0 \x0b \x0c é 零 🦀\u{feff}",
+            "( ) { } [ ] : ; , . .Byte = & * -> - > :: ::: \"c\" \"C\" / + \0 \x0b \x0c é 零 🦀\u{feff}",
         );
         let across_buffer_growth = format!("//{}\nnext 42u32", "🦀".repeat(3_000));
         for source in [
@@ -818,8 +1107,8 @@ fn main(output: own Stdout, error: own Stderr) -> u32 effects(block, foreign, io
         let root = dir.0.join("main.ak");
         let math = dir.0.join("math.ak");
         let caller = dir.0.join("caller.ak");
-        let math_source = "pub fn perform(value: u32) -> unit effects(io) { return unit; } pub fn forward['r](value: &'r u8) -> &'r u8 from(value) { return copy(value); }";
-        let caller_source = "// 模块\nuse crate::math::perform; use crate::math::forward; fn run() -> unit { return perform(true); } fn invalid['r](left: &'r u8, right: &'r u8) -> &'r u8 from(left) { return forward['r](copy(right)); } fn incomplete() -> unit {}";
+        let math_source = "pub fn perform(value: u32) -> unit effects(io) { return unit; } pub fn forward['r](value: &'r u8) -> &'r u8 from(value) { return copy(value); } pub extern \"c\" fn native_status() -> u32 effects(foreign);";
+        let caller_source = "// 模块\nuse crate::math::perform; use crate::math::forward; fn run() -> unit { return perform(true); } fn invalid['r](left: &'r u8, right: &'r u8) -> &'r u8 from(left) { return forward['r](copy(right)); } fn incomplete() -> unit {} use crate::math::native_status; fn status() -> u32 effects(foreign) { return native_status(); }";
         fs::write(
             &root,
             "mod math; mod caller; fn main() -> unit { return unit; }",
@@ -840,12 +1129,13 @@ fn main(output: own Stdout, error: own Stderr) -> u32 effects(block, foreign, io
         };
         let before = report();
         let items = before["diagnostics"].as_array().unwrap();
-        assert_eq!(items.len(), 4);
+        assert_eq!(items.len(), 5);
         for (code, primary) in [
             ("E001", "perform(true)"),
             ("T001", "true"),
             ("B001", "forward['r](copy(right))"),
             ("T003", "}"),
+            ("C003", "native_status()"),
         ] {
             let item = items.iter().find(|item| item["rule_id"] == code).unwrap();
             assert_eq!(item["primary"]["path"], "caller.ak");
@@ -853,6 +1143,8 @@ fn main(output: own Stdout, error: own Stderr) -> u32 effects(block, foreign, io
             let end = item["primary"]["end"].as_u64().unwrap() as usize;
             assert_eq!(&caller_source[start..end], primary);
         }
+        let foreign_call = items.iter().find(|item| item["rule_id"] == "C003").unwrap();
+        assert_eq!(foreign_call["related"][0]["path"], "math.ak");
         fs::write(math, format!("{math_source}\n")).unwrap();
         let after = report();
         assert_eq!(before["diagnostics"], after["diagnostics"]);

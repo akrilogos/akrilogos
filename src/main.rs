@@ -1,5 +1,6 @@
 use akrilogos::{
-    check_source, check_source_with_options, format_source, CheckOptions, Project, UsizeWidth,
+    check_source, check_source_with_options, format_source, CheckOptions, IncrementalCache,
+    Project, UsizeWidth,
 };
 use clap::{Args, Parser, Subcommand};
 use serde_json::{json, Value};
@@ -12,6 +13,8 @@ use std::{
 };
 
 mod build;
+#[cfg(all(target_os = "linux", target_env = "gnu"))]
+mod build_cache;
 mod manifest;
 mod native_adapter;
 
@@ -42,6 +45,10 @@ enum Command {
         /// Print machine-readable diagnostics
         #[arg(long)]
         json: bool,
+
+        /// Check without reading or writing the incremental cache
+        #[arg(long)]
+        no_incremental: bool,
     },
     /// Build a package or source file
     #[command(visible_alias = "b")]
@@ -109,6 +116,14 @@ struct BuildOptions {
     #[arg(long = "link-lib", value_name = "NAME", value_parser = parse_library)]
     libraries: Vec<String>,
 
+    /// Build without reading or writing the incremental cache
+    #[arg(long)]
+    no_incremental: bool,
+
+    /// Print build phase timings to stderr
+    #[arg(long)]
+    timings: bool,
+
     /// Write the build artifact to this path
     #[arg(short = 'o', long, value_name = "PATH")]
     output: Option<PathBuf>,
@@ -141,9 +156,13 @@ fn run(command: Command) -> Result<i32, String> {
             manifest::create(&path)?;
             Ok(0)
         }
-        Command::Check { input, json } => {
+        Command::Check {
+            input,
+            json,
+            no_incremental,
+        } => {
             let (file, package) = input.resolve()?;
-            check(&file, package.as_ref(), json)
+            check(&file, package.as_ref(), json, no_incremental)
         }
         Command::Build { options, emit_llvm } => {
             let artifact = build::build(options, emit_llvm)?;
@@ -167,7 +186,7 @@ fn run(command: Command) -> Result<i32, String> {
             let source = read(&file)?;
             let report = check_source(&source).report(&path, &source);
             print_json(
-                &json!({"snapshot_version": 1, "path": path, "source": source, "usize_bits": usize::BITS, "expected": report}),
+                &json!({"snapshot_version": 2, "path": path, "source": source, "usize_bits": usize::BITS, "expected": report}),
             )?;
             Ok(0)
         }
@@ -175,21 +194,37 @@ fn run(command: Command) -> Result<i32, String> {
     }
 }
 
-fn check(file: &Path, package: Option<&manifest::Package>, json: bool) -> Result<i32, String> {
-    if json {
+fn check(
+    file: &Path,
+    package: Option<&manifest::Package>,
+    json: bool,
+    no_incremental: bool,
+) -> Result<i32, String> {
+    let report_root = if json {
         let root = match package {
             Some(package) => package.root().to_owned(),
             None => env::current_dir().map_err(|error| error.to_string())?,
         };
         report_path_from(file, &root)?;
-        let project = load_project(file)?;
-        let diagnostics = project.check();
+        Some(root)
+    } else {
+        None
+    };
+
+    let (project, mut cache) = load_build_project(file, package, no_incremental)?;
+    let diagnostics = match &mut cache {
+        Some(cache) => project.check_incremental(cache),
+        None => project.check(),
+    };
+    if diagnostics.is_empty() {
+        if let Some(cache) = cache {
+            cache.save();
+        }
+    }
+    if let Some(root) = report_root {
         print_json(&project.report(&diagnostics, |path| report_path_from(path, &root))?)?;
         return Ok(i32::from(!diagnostics.is_empty()));
     }
-
-    let project = load_project(file)?;
-    let diagnostics = project.check();
     if diagnostics.is_empty() {
         if let Some(package) = package {
             eprintln!("    Checked {}", package.name);
@@ -217,6 +252,56 @@ fn read(file: &Path) -> Result<String, String> {
 
 fn load_project(file: &Path) -> Result<Project, String> {
     Project::load(file).map_err(|error| format!("{}: {error}", file.display()))
+}
+
+fn load_build_project(
+    file: &Path,
+    package: Option<&manifest::Package>,
+    no_incremental: bool,
+) -> Result<(Project, Option<IncrementalCache>), String> {
+    let mut cache = open_build_cache(file, package, no_incremental);
+    let project = load_build_sources(file, cache.as_mut())?;
+    Ok((project, cache))
+}
+
+fn open_build_cache(
+    file: &Path,
+    package: Option<&manifest::Package>,
+    no_incremental: bool,
+) -> Option<IncrementalCache> {
+    let directory = if no_incremental {
+        None
+    } else if let Some(package) = package {
+        Some(package.root().join("target").join("ak-incremental"))
+    } else {
+        user_cache_directory().map(|root| root.join("akrilogos").join("incremental"))
+    };
+    directory.map(|directory| IncrementalCache::open(Some(&directory), file))
+}
+
+fn load_build_sources(
+    file: &Path,
+    cache: Option<&mut IncrementalCache>,
+) -> Result<Project, String> {
+    match cache {
+        Some(cache) => Project::load_incremental(file, cache)
+            .map_err(|error| format!("{}: {error}", file.display())),
+        None => load_project(file),
+    }
+}
+
+fn user_cache_directory() -> Option<PathBuf> {
+    let absolute_env = |name| {
+        env::var_os(name)
+            .map(PathBuf::from)
+            .filter(|path| path.is_absolute())
+    };
+    if cfg!(windows) {
+        absolute_env("LOCALAPPDATA")
+    } else {
+        absolute_env("XDG_CACHE_HOME")
+            .or_else(|| absolute_env("HOME").map(|home| home.join(".cache")))
+    }
 }
 
 fn print_json(value: &Value) -> Result<(), String> {
@@ -256,9 +341,11 @@ fn report_path_from(path: &Path, root: &Path) -> Result<String, String> {
 
 fn replay(snapshot: &str) -> Result<i32, String> {
     let snapshot: Value = serde_json::from_str(snapshot).map_err(|error| error.to_string())?;
-    if snapshot["snapshot_version"].as_u64() != Some(1) {
-        return Err("unsupported snapshot version".into());
-    }
+    let legacy = match snapshot["snapshot_version"].as_u64() {
+        Some(1) => true,
+        Some(2) => false,
+        _ => return Err("unsupported snapshot version".into()),
+    };
     let path = snapshot["path"]
         .as_str()
         .ok_or("snapshot is missing its path")?;
@@ -281,7 +368,14 @@ fn replay(snapshot: &str) -> Result<i32, String> {
         usize_bits,
         ..CheckOptions::default()
     };
-    let actual = check_source_with_options(source, &options).report(path, source);
+    let mut diagnostics = check_source_with_options(source, &options);
+    // Version 1 snapshots were recorded with empty related spans.
+    if legacy {
+        for diagnostic in &mut diagnostics.items {
+            diagnostic.related.clear();
+        }
+    }
+    let actual = diagnostics.report(path, source);
     if &actual == expected {
         println!("replayed {path}");
         Ok(0)

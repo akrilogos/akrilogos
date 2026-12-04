@@ -38,3 +38,12 @@ Rewrite the frontend and interface serializer in Akrilogos and use the Rust fron
 ## Phase 6 Stabilization
 
 General compile-time evaluation, explicit dictionary passing, and concurrency boundaries enter language versions independently under the same extension acceptance criteria. Before a stable release, finalize the published ABI versioning and symbol policies and freeze the verification contract. Replay conformance cases, compatibility cases, isolation and optimization cases, build feedback benchmarks, and reproducible build cases. Publish performance comparisons against C by target platform.
+
+## Native Memory Control Milestone
+
+Support a freestanding build on an explicitly selected target. Let the program select its entry point and linker section placement. Define how compiler-generated helper calls such as `memcpy` are supplied in a build that links without libc startup code or C adapters. [Native memory operations](language-core.md#native-memory-operations-extension)
+
+Demonstrate the capability on one documented target with two programs written in Akrilogos.
+
+- Implement an arena allocator over caller-supplied storage. Verify object layout, allocation alignment, and exhaustion, and check that the allocator only uses the supplied region for allocation.
+- Implement a minimal memory-mapped I/O driver. Exercise it on hardware or an emulator and inspect the optimized machine code for the specified access width and ordering, including any required barriers.

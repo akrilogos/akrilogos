@@ -1,6 +1,7 @@
 use crate::{
     ast::*,
     diagnostics::{Diagnostic, Diagnostics, Span},
+    incremental::{function_key, Key},
     lexer::{Token, TokenKind},
 };
 
@@ -120,6 +121,13 @@ impl<'a> Parser<'a> {
     }
 
     pub fn parse_program(&mut self) -> Program {
+        self.parse_program_with_keys(None)
+    }
+
+    pub(crate) fn parse_program_with_keys(
+        &mut self,
+        mut keys: Option<(&str, &mut Vec<Option<Key>>)>,
+    ) -> Program {
         let mut program = Program {
             functions: Vec::new(),
             enums: Vec::new(),
@@ -141,9 +149,14 @@ impl<'a> Parser<'a> {
                 TokenKind::Keyword("enum") => self
                     .enum_decl(start, public)
                     .map(|decl| program.enums.push(decl)),
-                _ => self
-                    .function(start, public)
-                    .map(|function| program.functions.push(function)),
+                _ => self.function(start, public).map(|function| {
+                    if let Some((source, keys)) = keys.as_mut() {
+                        keys.push(function_key(self.tokens[position..self.pos].iter().map(
+                            |token| &source.as_bytes()[token.span.start..token.span.end],
+                        )));
+                    }
+                    program.functions.push(function);
+                }),
             };
             if parsed.is_none() {
                 if self.pos == position {
@@ -363,8 +376,11 @@ impl<'a> Parser<'a> {
             TokenKind::Keyword("let" | "var") => {
                 let mutable = *self.bump() == TokenKind::Keyword("var");
                 let name = self.ident()?;
-                self.symbol(':')?;
-                let ty = self.ty()?;
+                let ty = if self.eat(TokenKind::Symbol(':')) {
+                    Some(self.ty()?)
+                } else {
+                    None
+                };
                 self.symbol('=')?;
                 let value = self.expr()?;
                 Stmt::Bind {
@@ -390,12 +406,21 @@ impl<'a> Parser<'a> {
                 self.bump();
                 let condition = self.expr()?;
                 let yes = self.block()?;
-                self.expect(TokenKind::Keyword("else"), "`else`")?;
-                return Some(Stmt::If {
-                    condition,
-                    yes,
-                    no: self.block()?,
-                });
+                let no = if !self.eat(TokenKind::Keyword("else")) {
+                    Block {
+                        statements: Vec::new(),
+                        span: self.tokens[self.pos - 1].span,
+                    }
+                } else if *self.peek() == TokenKind::Keyword("if") {
+                    let start = self.span();
+                    Block {
+                        statements: vec![self.statement()?],
+                        span: self.since(start),
+                    }
+                } else {
+                    self.block()?
+                };
+                return Some(Stmt::If { condition, yes, no });
             }
             TokenKind::Keyword("match") => {
                 self.bump();
@@ -421,6 +446,20 @@ impl<'a> Parser<'a> {
                 self.bump();
                 return Some(Stmt::Loop(self.block()?));
             }
+            TokenKind::Keyword("while") => {
+                self.bump();
+                let condition = self.expr()?;
+                let yes = self.block()?;
+                // The condition runs inside the loop so continue rechecks it.
+                let no = Block {
+                    statements: vec![Stmt::Break(start)],
+                    span: self.tokens[self.pos - 1].span,
+                };
+                return Some(Stmt::Loop(Block {
+                    span: self.since(start),
+                    statements: vec![Stmt::If { condition, yes, no }],
+                }));
+            }
             TokenKind::Keyword("region") => {
                 self.bump();
                 let lifetime = self.lifetime()?;
@@ -442,11 +481,14 @@ impl<'a> Parser<'a> {
 
     fn match_arm(&mut self) -> Option<MatchArm> {
         let start = self.span();
+        let inferred = self.eat(TokenKind::Symbol('.'));
         let name = self.ident()?;
-        let (ty, variant) = if self.eat(TokenKind::PathSeparator) {
-            (Some(name), self.ident()?)
+        let (qualifier, variant) = if inferred {
+            (MatchQualifier::Inferred, name)
+        } else if self.eat(TokenKind::PathSeparator) {
+            (MatchQualifier::Explicit(name), self.ident()?)
         } else {
-            (None, name)
+            (MatchQualifier::Bare, name)
         };
         let bindings = if self.eat(TokenKind::Symbol('(')) {
             Some(self.list(')', true, Self::ident)?)
@@ -454,7 +496,7 @@ impl<'a> Parser<'a> {
             None
         };
         Some(MatchArm {
-            ty,
+            qualifier,
             variant,
             bindings,
             body: self.block()?,
@@ -511,6 +553,13 @@ impl<'a> Parser<'a> {
     fn expr(&mut self) -> Option<Expr> {
         let start = self.span();
         let kind = match self.peek() {
+            TokenKind::Keyword("unsafe") => {
+                self.bump();
+                self.symbol('{')?;
+                let value = self.expr()?;
+                self.symbol('}')?;
+                ExprKind::Unsafe(Box::new(value))
+            }
             TokenKind::Symbol('&') => {
                 self.bump();
                 ExprKind::ThreadEntry(self.ident()?)
@@ -552,6 +601,17 @@ impl<'a> Parser<'a> {
                             payload,
                         },
                         span: self.since(start),
+                    });
+                }
+                if !matches!(self.peek(), TokenKind::Symbol('(' | '[')) {
+                    let span = self.since(start);
+                    return Some(Expr {
+                        kind: ExprKind::Copy(Place {
+                            name,
+                            deref: false,
+                            span,
+                        }),
+                        span,
                     });
                 }
                 let actuals = if self.eat(TokenKind::Symbol('[')) {

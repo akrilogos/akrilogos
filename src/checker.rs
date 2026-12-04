@@ -3,8 +3,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use crate::{
     ast::*,
     diagnostics::{Diagnostic, Diagnostics, Span},
+    incremental::{key, Interfaces, Key, TaskKind},
     lexer::{FLOAT_TYPES, INTEGER_TYPES},
     project::Functions,
+    IncrementalCache,
 };
 
 mod liveness;
@@ -49,9 +51,16 @@ const EFFECTS: &[&str] = &[
 ];
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+struct LoanId(Span);
+
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 enum Origin {
     Param(String),
-    Local { binding: String, mutable: bool },
+    Local {
+        loan: LoanId,
+        binding: String,
+        mutable: bool,
+    },
 }
 
 #[derive(Clone)]
@@ -86,7 +95,7 @@ struct Env {
     bindings: BTreeMap<String, Binding>,
     regions: BTreeMap<String, usize>,
     depth: usize,
-    argument_origins: BTreeSet<Origin>,
+    operand_origins: BTreeMap<Origin, Span>,
     indexed_views: BTreeSet<String>,
 }
 
@@ -120,13 +129,14 @@ pub fn check_with_options(
     diagnostics: &mut Diagnostics,
 ) {
     let functions = Functions::single(program, diagnostics);
-    check_functions(&functions, options, diagnostics);
+    check_functions(&functions, options, diagnostics, None);
 }
 
 pub(crate) fn check_functions(
     functions: &Functions<'_>,
     options: &CheckOptions,
     diagnostics: &mut Diagnostics,
+    mut incremental: Option<(&mut IncrementalCache, &[Option<Key>], Interfaces)>,
 ) {
     for decl in &functions.enums {
         if scalar(&decl.name)
@@ -158,7 +168,10 @@ pub(crate) fn check_functions(
         }
     }
     let mut foreign_symbols = BTreeSet::from([BYTE_VIEW_ADAPTER]);
-    for &function in &functions.definitions {
+    let context = incremental
+        .as_ref()
+        .map(|_| key((options.usize_bits as u8, &options.resource_types)));
+    for (index, &function) in functions.definitions.iter().enumerate() {
         if function.body.is_none() && !foreign_symbols.insert(&function.name) {
             diagnostics.push(Diagnostic::error(
                 function.span,
@@ -166,14 +179,34 @@ pub(crate) fn check_functions(
                 format!("duplicate C symbol `{}`", function.name),
             ));
         }
-        FunctionCheck {
-            function,
-            functions,
-            options,
-            diagnostics,
-            liveness: Liveness::default(),
+        let mut check = || {
+            let before = diagnostics.items.len();
+            FunctionCheck {
+                function,
+                functions,
+                options,
+                diagnostics,
+                liveness: Liveness::default(),
+                in_unsafe: false,
+            }
+            .run();
+            before == diagnostics.items.len()
+        };
+        if let Some((cache, inputs, interfaces)) = &mut incremental {
+            if let Some(body) = inputs[index] {
+                let file = function.span.file;
+                cache.task(
+                    TaskKind::Check,
+                    (functions.module_key(file), body, context),
+                    functions,
+                    interfaces,
+                    || ((), check()),
+                );
+                continue;
+            }
+            cache.recomputed(TaskKind::Check);
         }
-        .run();
+        check();
     }
 }
 
@@ -183,6 +216,7 @@ struct FunctionCheck<'a> {
     options: &'a CheckOptions,
     diagnostics: &'a mut Diagnostics,
     liveness: Liveness<'a>,
+    in_unsafe: bool,
 }
 
 impl FunctionCheck<'_> {
@@ -608,11 +642,20 @@ impl FunctionCheck<'_> {
                 value,
                 span,
             } => {
-                let valid_type = self.check_type(env, ty, *span);
-                let ty = self.resolve_type(ty);
-                let value_info = self
-                    .expr(env, value, reachable)
-                    .filter(|info| valid_type && self.require(info, &ty, value.span));
+                let annotation = ty
+                    .as_ref()
+                    .map(|ty| (self.check_type(env, ty, *span), self.resolve_type(ty)));
+                let value_info = self.expr(env, value, reachable);
+                let (ty, value_info) = if let Some((valid_type, ty)) = annotation {
+                    let info =
+                        value_info.filter(|info| valid_type && self.require(info, &ty, value.span));
+                    (ty, info)
+                } else {
+                    let Some(info) = value_info else {
+                        return StatementFlow::Next;
+                    };
+                    (info.ty.clone(), Some(info))
+                };
                 if env.bindings.contains_key(name) {
                     self.error(*span, "N001", format!("duplicate binding `{name}`"));
                 } else {
@@ -757,15 +800,22 @@ impl FunctionCheck<'_> {
         let mut seen = BTreeSet::new();
         let mut flow = Flow::default();
         for arm in arms {
-            let ty = arm.ty.as_deref().unwrap_or_default();
-            if self.functions.find_enum(self.function.span.file, ty) != Some(id) {
-                self.error(
-                    arm.span,
-                    "T004",
-                    format!("expected a variant of `{}`", decl.name),
-                );
-                continue;
-            }
+            let ty = match &arm.qualifier {
+                MatchQualifier::Inferred => &decl.name,
+                MatchQualifier::Explicit(ty)
+                    if self.functions.find_enum(self.function.span.file, ty) == Some(id) =>
+                {
+                    ty
+                }
+                _ => {
+                    self.error(
+                        arm.span,
+                        "T004",
+                        format!("expected a variant of `{}`", decl.name),
+                    );
+                    continue;
+                }
+            };
             let Some(variant) = decl
                 .variants
                 .iter()
@@ -853,11 +903,11 @@ impl FunctionCheck<'_> {
         for arm in arms {
             let mut branch = env.clone();
             match (
-                arm.ty.as_deref(),
+                &arm.qualifier,
                 arm.variant.as_str(),
                 arm.bindings.as_deref(),
             ) {
-                (None, "Split", Some([left, right])) if left != right => {
+                (MatchQualifier::Bare, "Split", Some([left, right])) if left != right => {
                     if let Some(source) = &source {
                         // The split consumes one permission and partitions it. Both
                         // children keep the root loan, including when a range is empty.
@@ -883,7 +933,7 @@ impl FunctionCheck<'_> {
                         branch.depth -= 1;
                     }
                 }
-                (None, "OutOfBounds", None) => {}
+                (MatchQualifier::Bare, "OutOfBounds", None) => {}
                 _ => {
                     self.error(
                         arm.span,
@@ -973,24 +1023,52 @@ impl FunctionCheck<'_> {
         if !reachable {
             return true;
         }
-        let conflicts = self
+        let live_origins = self
             .liveness
             .before(span)
-            .filter_map(|name| env.bindings.get(name))
-            .flat_map(|binding| &binding.origins)
-            .chain(&env.argument_origins)
-            .any(|origin| {
-                matches!(origin, Origin::Local { binding, mutable } if binding == name && (*mutable || exclusive))
+            .filter_map(|(name, use_span)| Some((env.bindings.get(name)?, use_span)))
+            .flat_map(|(binding, use_span)| {
+                binding.origins.iter().map(move |origin| (origin, use_span))
             });
-        if conflicts {
-            self.error(
-                span,
-                "B002",
-                format!("active borrow conflicts with access to `{name}`"),
+        let operands = env
+            .operand_origins
+            .iter()
+            .map(|(origin, &span)| (origin, span));
+        let mut diagnostic = None;
+        for (origin, use_span) in live_origins.chain(operands) {
+            let Origin::Local {
+                loan: LoanId(issued_at),
+                binding,
+                mutable,
+            } = origin
+            else {
+                continue;
+            };
+            if binding != name || !(*mutable || exclusive) {
+                continue;
+            }
+            let diagnostic = diagnostic.get_or_insert_with(|| {
+                Diagnostic::error(
+                    span,
+                    "B002",
+                    format!("active borrow conflicts with access to `{name}`"),
+                )
+            });
+            diagnostic.add_related(
+                *issued_at,
+                if *mutable {
+                    "exclusive borrow starts here"
+                } else {
+                    "shared borrow starts here"
+                },
             );
-            return false;
+            diagnostic.add_related(use_span, "this use keeps the borrow active");
         }
-        true
+        let Some(diagnostic) = diagnostic else {
+            return true;
+        };
+        self.diagnostics.push(diagnostic);
+        false
     }
 
     fn assign(
@@ -1061,6 +1139,12 @@ impl FunctionCheck<'_> {
     fn expr(&mut self, env: &mut Env, expr: &Expr, reachable: bool) -> Option<Value> {
         let span = expr.span;
         match &expr.kind {
+            ExprKind::Unsafe(value) => {
+                let enclosing = std::mem::replace(&mut self.in_unsafe, true);
+                let result = self.expr(env, value, reachable);
+                self.in_unsafe = enclosing;
+                result
+            }
             ExprKind::ThreadEntry(name) => {
                 let Some(index) = self.functions.find(self.function.span.file, name) else {
                     self.error(span, "N001", format!("unknown function `{name}`"));
@@ -1240,6 +1324,7 @@ impl FunctionCheck<'_> {
                 };
                 Some(Value {
                     origins: BTreeSet::from([Origin::Local {
+                        loan: LoanId(span),
                         binding: name.clone(),
                         mutable: *mutable,
                     }]),
@@ -1302,16 +1387,22 @@ impl FunctionCheck<'_> {
             return self.byte_view_call(env, operation, actuals, args, span, reachable);
         }
         // Earlier argument values remain in use while later arguments evaluate.
-        let enclosing_origins = env.argument_origins.clone();
+        let enclosing_origins = env.operand_origins.clone();
         let mut values = Vec::with_capacity(args.len());
         for arg in args {
             let value = self.expr(env, &arg.value, reachable);
             if let Some(value) = &value {
-                env.argument_origins.extend(value.origins.iter().cloned());
+                env.operand_origins.extend(
+                    value
+                        .origins
+                        .iter()
+                        .cloned()
+                        .map(|origin| (origin, arg.value.span)),
+                );
             }
             values.push(value);
         }
-        env.argument_origins = enclosing_origins;
+        env.operand_origins = enclosing_origins;
         if let Some(conversion) = self.functions.scalar_bits(self.function.span.file, name) {
             let ([Actual::Type(ty)], [arg]) = (actuals, args) else {
                 self.error(span, "T001", "incorrect scalar conversion arguments");
@@ -1349,6 +1440,15 @@ impl FunctionCheck<'_> {
             return None;
         };
         let callee = self.functions.definitions[index];
+        if callee.body.is_none() && !self.in_unsafe {
+            let mut diagnostic = Diagnostic::error(
+                span,
+                "C003",
+                format!("call to foreign function `{name}` requires an `unsafe` expression"),
+            );
+            diagnostic.add_related(callee.span, "foreign function declared here");
+            self.diagnostics.push(diagnostic);
+        }
         if callee
             .effects
             .iter()
@@ -1525,8 +1625,13 @@ impl FunctionCheck<'_> {
                 if !self.access(env, &binding, name, place.value.span, false, reachable) {
                     return None;
                 }
-                let enclosing_origins = env.argument_origins.clone();
-                env.argument_origins.extend(binding.origins);
+                let enclosing_origins = env.operand_origins.clone();
+                env.operand_origins.extend(
+                    binding
+                        .origins
+                        .into_iter()
+                        .map(|origin| (origin, place.value.span)),
+                );
                 let newly_indexed = env.indexed_views.insert(name.clone());
                 let mut valid = true;
                 for (arg, operand) in args.iter().zip(operands) {
@@ -1537,7 +1642,7 @@ impl FunctionCheck<'_> {
                 if newly_indexed {
                     env.indexed_views.remove(name);
                 }
-                env.argument_origins = enclosing_origins;
+                env.operand_origins = enclosing_origins;
                 valid.then(|| Value::new(result))
             }
         }
@@ -1576,10 +1681,16 @@ impl FunctionCheck<'_> {
             );
             return None;
         }
-        let enclosing_origins = env.argument_origins.clone();
-        env.argument_origins.extend(value.origins.iter().cloned());
+        let enclosing_origins = env.operand_origins.clone();
+        env.operand_origins.extend(
+            value
+                .origins
+                .iter()
+                .cloned()
+                .map(|origin| (origin, source.value.span)),
+        );
         let position = self.view_operand(env, at, &plain("u32"), reachable);
-        env.argument_origins = enclosing_origins;
+        env.operand_origins = enclosing_origins;
         position.map(|_| value)
     }
 

@@ -2,9 +2,8 @@
 
 Akrilogos is a systems programming language designed from the ground up for AI-assisted code generation, editing, and verification. Source code, module interfaces, and machine-readable diagnostics form a contract for tools. Given the function to change and the interfaces it directly depends on, a tool should be able to determine which constraints the change must satisfy and use reproducible check results to guide further edits.
 
-- **Designed for AI.** Each core operation has one canonical form. Interfaces are explicit, rule IDs are stable, and diagnostics are structured.
-- **No implicit semantics.** Types, copies, moves, borrows, dereferences, releases, and error control flow are visible in source.
-- **No syntactic sugar.** Each core construct has distinct semantics, and the formatter emits its canonical form.
+- **Designed for AI.** Interfaces are explicit, rule IDs are stable, and diagnostics are structured. The formatter normalizes source layout.
+- **Syntactic sugar with predictable semantics.** Concise forms reduce repetition in common code. The language rules, function body, and direct interfaces make ownership transfers, borrows, resource release, failure paths, and effects visible. [Design overview](docs/overview.md#syntactic-sugar)
 - **No garbage collection.** Ownership determines who is responsible for a resource, and release is explicit.
 - **Strong static constraints.** The compiler checks types, ownership, borrowing, and interface declarations, then accepts or rejects programs according to explicit language rules.
 - **Strong local isolation and predictable local semantics.** A function body and its direct dependency interfaces determine what state it can read or write, what resources it can consume, where its returned references come from, and what external effects it and its downstream calls may produce.
@@ -86,7 +85,7 @@ The current backend supports core scalars, local variables, control flow, cross-
 
 ### Calling C Libraries
 
-The Linux x86-64 prototype supports C function declarations using `extern "c" fn`. Native builds can use `--c-source <path>` multiple times to compile adapters and use `--link-lib <name>` to link libraries from the system search paths. Paths are relative to the current working directory. Supply the library name as it would appear after the `-l` linker option.
+The Linux x86-64 prototype supports C function declarations using `extern "c" fn`. Calls to these declarations require an explicit `unsafe { expr }` and the `foreign` effect. Native builds can use `--c-source <path>` multiple times to compile adapters and use `--link-lib <name>` to link libraries from the system search paths. Paths are relative to the current working directory. Supply the library name as it would appear after the `-l` linker option.
 
 After installing the zlib development headers and library, build and run the CRC-32 example from the repository root. The program checks the results for empty input and for the byte `a` and exits with status 0 on success.
 

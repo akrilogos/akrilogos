@@ -73,6 +73,7 @@ fn both_index['r](a: &'r mut [u8], at: u32) -> bool { return true; }
                 diagnostics.items
             );
         }
+        diagnostics
     };
     for (body, rule, snippet) in cases {
         let source = format!(
@@ -98,9 +99,8 @@ fn exercise(input: own ByteBuffer) -> unit effects(foreign, release) {{
     var buffer: own ByteBuffer = move(input);
     region 'r {{"
     );
-    check(
-        &format!(
-            "{prefix}
+    let split_during_operand_evaluation = format!(
+        "{prefix}
         let view: &'r mut [u8] = view_bytes_mut['r](borrow_mut['r](buffer));
         match split_bytes_mut(move(view), index_buffer['r](borrow_mut['r](buffer))) {{
             Split(left, right) {{}}
@@ -110,9 +110,26 @@ fn exercise(input: own ByteBuffer) -> unit effects(foreign, release) {{
     }}
     return unit;
 }}"
-        ),
+    );
+    let diagnostics = check(
+        &split_during_operand_evaluation,
         "B002",
         "borrow_mut['r](buffer)",
+    );
+    let conflict = diagnostics.items.iter().find(|d| d.code == "B002").unwrap();
+    assert_eq!(
+        conflict
+            .related
+            .iter()
+            .map(|related| (
+                &split_during_operand_evaluation[related.span.start..related.span.end],
+                related.message
+            ))
+            .collect::<Vec<_>>(),
+        [
+            ("borrow_mut['r](buffer)", "exclusive borrow starts here"),
+            ("move(view)", "this use keeps the borrow active"),
+        ]
     );
     check(
         &format!(

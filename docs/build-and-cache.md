@@ -2,6 +2,18 @@
 
 Modules are the unit of name resolution and interface publication. Functions are the unit of incremental checking and code generation. The build system records the dependencies each task actually reads and propagates changes through the dependency graph. Name resolution records the namespace and the result of each lookup, including lookups for missing names. Measurements for cold builds, no-op builds, and local edits are described in the [prototype roadmap](prototype-roadmap.md).
 
+## Current Compiler
+
+`ak check`, `ak build`, and `ak run` use incremental compilation by default. Pass `--no-incremental` to bypass the cache. Packages store their cache under `target/ak-incremental`. Standalone sources use `$XDG_CACHE_HOME/akrilogos/incremental` or `~/.cache/akrilogos/incremental` on Unix and `%LOCALAPPDATA%/akrilogos/incremental` on Windows.
+
+Each invocation reads the current sources and discovers modules. Files of at least 4 KiB can reuse a successful parse when their source bytes and diagnostic file number match. Projects with at least 4 KiB of source can reuse a successful check or assembled LLVM IR when the complete source snapshot matches. The cache keeps one parse per module, one successful check per project, and one assembled IR artifact per compile mode.
+
+After edits, functions with at least 128 tokens or 4 KiB of token text can reuse successful checks and LLVM IR fragments by function content and recorded dependencies. Module and declaration identities let unchanged functions retain their results when unrelated modules or declarations shift position. Each generic instance has a separate entry keyed by its type and compile-time arguments. Smaller functions are checked and lowered directly when the project snapshot changes. The compiler assembles the resulting fragments in the same order as a full build.
+
+On GNU/Linux, builds using Clang and GNU ld can also reuse a finished executable when the source contents, Clang driver recipe, and linker inputs match. The build records selected linker inputs and unsuccessful library search paths so a newly installed library can invalidate the result. A hit skips source parsing, checking, code generation, and linking after the Clang driver probe. This path covers builds with the default runtime libraries and no C inputs or native adapters. Other builds use the object cache for unchanged LLVM IR when supported, then compile C inputs and link. Use `ak build --timings` or `ak run --timings` to see which phases ran and how long they took.
+
+Each cache directory holds up to 64 MiB of committed entries and at most 2,048 entries. Successful lookups refresh recency, and publication evicts the least recently used entries first. A file lock serializes publication and eviction. Readers verify each entry's digest, and a missing or damaged entry is recomputed as needed.
+
 ## Invalidation Rules
 
 | Change | Work to recompute |

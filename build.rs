@@ -3,6 +3,7 @@ use std::{
     env,
     fmt::Write,
     fs,
+    hash::{DefaultHasher, Hash, Hasher},
     path::{Path, PathBuf},
     thread,
 };
@@ -13,6 +14,17 @@ mod native_adapter;
 use native_adapter::{adapter_clang, fingerprint, Fingerprint, COMPILER_ENV};
 
 fn main() {
+    let mut compiler = DefaultHasher::new();
+    env::var("TARGET").unwrap().hash(&mut compiler);
+    hash_sources(Path::new("src"), &["rs"], &mut compiler);
+    hash_sources(Path::new("stdlib"), &["ak", "c"], &mut compiler);
+    fs::read("Cargo.lock").unwrap().hash(&mut compiler);
+    println!("cargo:rerun-if-changed=Cargo.lock");
+    println!(
+        "cargo:rustc-env=AK_COMPILER_FINGERPRINT={:016x}",
+        compiler.finish()
+    );
+
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=src/native_adapter.rs");
     println!("cargo:rerun-if-env-changed=PATH");
@@ -89,4 +101,25 @@ fn build_adapter(directory: &Path, adapter: &str) -> (Vec<String>, BTreeSet<Path
         }
     }
     (objects, dependencies)
+}
+
+fn hash_sources(directory: &Path, extensions: &[&str], digest: &mut DefaultHasher) {
+    println!("cargo:rerun-if-changed={}", directory.display());
+    let mut paths = fs::read_dir(directory)
+        .unwrap()
+        .map(|entry| entry.unwrap().path())
+        .collect::<Vec<_>>();
+    paths.sort();
+    for path in paths {
+        if path.is_dir() {
+            hash_sources(&path, extensions, digest);
+        } else if path
+            .extension()
+            .and_then(|extension| extension.to_str())
+            .is_some_and(|extension| extensions.contains(&extension))
+        {
+            path.hash(digest);
+            fs::read(path).unwrap().hash(digest);
+        }
+    }
 }

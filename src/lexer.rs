@@ -25,6 +25,7 @@ pub struct Token {
 const KEYWORDS: &[&str] = &[
     "pub",
     "extern",
+    "unsafe",
     "fn",
     "enum",
     "mod",
@@ -42,6 +43,7 @@ const KEYWORDS: &[&str] = &[
     "match",
     "else",
     "loop",
+    "while",
     "break",
     "continue",
     "return",
@@ -115,9 +117,8 @@ pub(crate) fn lex_with_comments(
                 TokenKind::CAbi
             }
             b'"' => scan_string(source, &mut pos),
-            b'(' | b')' | b'{' | b'}' | b'[' | b']' | b':' | b';' | b',' | b'=' | b'&' | b'*' => {
-                TokenKind::Symbol(char::from(byte))
-            }
+            b'(' | b')' | b'{' | b'}' | b'[' | b']' | b':' | b';' | b',' | b'.' | b'=' | b'&'
+            | b'*' => TokenKind::Symbol(char::from(byte)),
             b'0'..=b'9' => scan_number(source, start, &mut pos),
             b'-' if bytes.get(pos).is_some_and(u8::is_ascii_digit) => {
                 scan_number(source, start, &mut pos)

@@ -18,12 +18,20 @@ Safe code has no mutable global state, thread-local singletons, or default runti
 
 ## Core Constraints
 
-- **No implicit semantics.** Declarations specify types, and calls specify type and lifetime arguments. Reading a value from a binding requires an explicit copy or move, and borrows and dereferences have their own constructs. Allocators, resource release, overflow policies, and error propagation are expressed through operations or interfaces.
-- **No syntactic sugar.** Source code provides one canonical form for each operation. Core control flow uses `if`, `loop`, and explicit jumps. Arithmetic and comparisons use operations with explicit types and overflow semantics. The compiler provides a canonical format for generating, checking, and exchanging source code.
 - **No garbage collection.** The core runtime uses static ownership and explicit release. The caller supplies an explicit allocation interface for heap allocation. Shared resources are an extension, with explicit operations to acquire and relinquish shared handles.
 - **Strong static constraints.** The compiler checks types, initialization, resource transfer, release, borrowing, and boundary permissions at compile time. Types and control flow express ordinary runtime failures. Interfaces and verification cases cover external code and runtime effects.
 - **Fast compilation.** Routine checks depend on local control flow and interfaces. Functions are the unit of incremental checking and code generation. Global cross-module optimization is off by default. Cold builds, no-op builds, and edits to a single function each have their own benchmarks. [Builds and caching](build-and-cache.md) · [Prototype roadmap](prototype-roadmap.md)
 - **Automated verification and revision.** Each candidate change produces stable check results that drive revision and subsequent verification. Acceptance covers conformance, affected behavior, and required build and ABI compatibility checks. [Automated verification](verification.md)
+
+## Syntactic Sugar
+
+Use concise surface syntax for common operations whose meaning follows from the language rules, the function body, and its direct interfaces. Define each form in terms of core operations, including evaluation order and control flow. Apply the same static checks and report diagnostics at the source that the author wrote. Keep ownership transfers, borrow creation, allocation, release, external effects, and decisions about failure or overflow visible where they occur.
+
+The prototype infers local binding types from initializers, reads copyable bindings by name, and infers the enum type of a `.Variant` pattern from the matched expression. A read by name follows the same rules as `copy`. A `while` loop tests its condition before the first iteration and again after the body falls through or executes `continue`. [Core syntax](syntax.md)
+
+## Native Memory Control
+
+Akrilogos aims to provide C-level control over memory as a native language capability. For a specified target, developers should be able to determine and control object representation, storage placement, and hardware-visible memory accesses from Akrilogos source and its declared target contracts. This is a planned extension for writing allocators, page-table code, and device drivers directly in Akrilogos. The compiler may choose register allocation and stack slots for ordinary locals while preserving the memory behavior specified by the program. [Native memory operations](language-core.md#native-memory-operations-extension) · [Implementation milestone](prototype-roadmap.md#native-memory-control-milestone)
 
 ## Runtime Performance at Least as Good as C
 

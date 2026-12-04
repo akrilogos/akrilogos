@@ -1,9 +1,10 @@
 use std::fmt;
 
+use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 
-#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd)]
+#[derive(Clone, Copy, Debug, Eq, Ord, PartialEq, PartialOrd, Deserialize, Serialize)]
 pub struct Span {
     pub file: usize,
     pub start: usize,
@@ -24,6 +25,13 @@ pub struct Diagnostic {
     pub span: Span,
     pub code: &'static str,
     pub message: String,
+    pub related: Vec<RelatedSpan>,
+}
+
+#[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
+pub struct RelatedSpan {
+    pub span: Span,
+    pub message: &'static str,
 }
 impl Diagnostic {
     pub fn error(span: Span, code: &'static str, message: impl Into<String>) -> Self {
@@ -31,7 +39,12 @@ impl Diagnostic {
             span,
             code,
             message: message.into(),
+            related: Vec::new(),
         }
+    }
+
+    pub(crate) fn add_related(&mut self, span: Span, message: &'static str) {
+        self.related.push(RelatedSpan { span, message });
     }
 }
 impl fmt::Display for Diagnostic {
@@ -40,7 +53,15 @@ impl fmt::Display for Diagnostic {
             f,
             "{}:{}-{}: {}",
             self.code, self.span.start, self.span.end, self.message
-        )
+        )?;
+        for related in &self.related {
+            write!(
+                f,
+                "\n  {}-{}: {}",
+                related.span.start, related.span.end, related.message
+            )?;
+        }
+        Ok(())
     }
 }
 
@@ -59,7 +80,18 @@ impl Diagnostics {
         self.items.sort_by(|left, right| {
             (left.span, left.code, &left.message).cmp(&(right.span, right.code, &right.message))
         });
-        self.items.dedup();
+        self.items.dedup_by(|later, first| {
+            if (later.span, later.code, &later.message) != (first.span, first.code, &first.message)
+            {
+                return false;
+            }
+            first.related.append(&mut later.related);
+            true
+        });
+        for diagnostic in &mut self.items {
+            diagnostic.related.sort();
+            diagnostic.related.dedup();
+        }
     }
 
     pub fn report(&self, path: &str, source: &str) -> Value {
@@ -97,7 +129,12 @@ impl Diagnostics {
             "severity": "error",
             "message": diagnostic.message,
             "primary": {"path": sources[diagnostic.span.file].0, "start": diagnostic.span.start, "end": diagnostic.span.end},
-            "related": [],
+            "related": diagnostic.related.iter().map(|related| json!({
+                "path": sources[related.span.file].0,
+                "start": related.span.start,
+                "end": related.span.end,
+                "message": related.message,
+            })).collect::<Vec<_>>(),
         })).collect();
         json!({
             "schema_version": 1,

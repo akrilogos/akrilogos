@@ -1,4 +1,5 @@
 use std::{
+    cell::RefCell,
     collections::{BTreeMap, BTreeSet},
     fs, io,
     path::{Path, PathBuf},
@@ -9,10 +10,17 @@ use serde_json::Value;
 use crate::{
     ast::{ByteViewOp, EnumDecl, Function, Import, Program, Type},
     checker::{check_functions, intrinsic, Intrinsic, ScalarBits},
-    codegen::compile_functions,
+    codegen::{compile_functions, compile_functions_incremental},
     diagnostics::{Diagnostic, Diagnostics, Span},
-    parse_source, CheckOptions, CompileMode,
+    incremental::{digest, key, Interfaces, Key, Lookup},
+    lexer::lex_file,
+    parse_source, CheckOptions, CompileMode, IncrementalCache, Parser,
 };
+
+const MIN_CACHED_SOURCE_BYTES: usize = 4096;
+const PROJECT_CHECK_SLOT: Key = [0; 32];
+const MODULE_IR_SLOT: Key = [0; 32];
+const EXECUTABLE_IR_SLOT: Key = [1; 32];
 
 /// A root source file and the modules declared by its sources.
 pub struct Project {
@@ -26,6 +34,9 @@ struct SourceFile {
     canonical: Option<PathBuf>,
     source: String,
     program: Program,
+    function_keys: Vec<Option<Key>>,
+    module_key: Key,
+    source_key: Option<Key>,
     parent: Option<usize>,
     children: BTreeMap<String, ChildModule>,
 }
@@ -37,6 +48,14 @@ struct ChildModule {
 
 impl Project {
     pub fn load(root: &Path) -> io::Result<Self> {
+        Self::load_with_cache(root, None)
+    }
+
+    pub fn load_incremental(root: &Path, cache: &mut IncrementalCache) -> io::Result<Self> {
+        Self::load_with_cache(root, Some(cache))
+    }
+
+    fn load_with_cache(root: &Path, mut cache: Option<&mut IncrementalCache>) -> io::Result<Self> {
         let canonical = root.canonicalize()?;
         let source = fs::read_to_string(&canonical)?;
         let directory = root.parent().unwrap_or(Path::new(""));
@@ -45,8 +64,15 @@ impl Project {
             diagnostics: Diagnostics::default(),
             standard_modules: BTreeMap::new(),
         };
-        project.load_file(root.to_owned(), Some(canonical), source, directory, None);
-        project.load_standard_modules();
+        project.load_file(
+            root.to_owned(),
+            Some(canonical),
+            source,
+            directory,
+            None,
+            &mut cache,
+        );
+        project.load_standard_modules(&mut cache);
         Ok(project)
     }
 
@@ -57,10 +83,41 @@ impl Project {
         source: String,
         directory: &Path,
         parent: Option<usize>,
+        cache: &mut Option<&mut IncrementalCache>,
     ) -> usize {
         let file = self.files.len();
+        let module_key = if let Some(parent) = parent {
+            digest([
+                self.files[parent].module_key.as_slice(),
+                path.file_name().unwrap().as_encoded_bytes(),
+            ])
+        } else if canonical.is_none() {
+            digest([b"stdlib".as_slice(), path.as_os_str().as_encoded_bytes()])
+        } else {
+            digest([b"root"])
+        };
         let mut diagnostics = Diagnostics::default();
-        let program = parse_source(&source, file, &mut diagnostics);
+        let source_key = cache.as_ref().map(|_| digest([source.as_bytes()]));
+        let (program, function_keys) = if let Some(cache) = cache {
+            let parse_key = source_key
+                .filter(|_| source.len() >= MIN_CACHED_SOURCE_BYTES)
+                .map(|source_key| key((file, source_key)));
+            if let Some(parsed) = parse_key.and_then(|key| cache.read("parse", &module_key, &key)) {
+                parsed
+            } else {
+                cache.parsed();
+                let tokens = lex_file(&source, file, &mut diagnostics);
+                let mut keys = Vec::new();
+                let program = Parser::new(tokens, &mut diagnostics)
+                    .parse_program_with_keys(Some((&source, &mut keys)));
+                if let Some(key) = parse_key.filter(|_| diagnostics.is_empty()) {
+                    cache.store("parse", &module_key, &key, (&program, &keys));
+                }
+                (program, keys)
+            }
+        } else {
+            (parse_source(&source, file, &mut diagnostics), Vec::new())
+        };
         let parsed = diagnostics.is_empty();
         self.diagnostics.items.extend(diagnostics.items);
         self.files.push(SourceFile {
@@ -68,17 +125,25 @@ impl Project {
             canonical,
             source,
             program,
+            function_keys,
+            module_key,
+            source_key,
             parent,
             children: BTreeMap::new(),
         });
 
         if parsed {
-            self.load_children(file, directory);
+            self.load_children(file, directory, cache);
         }
         file
     }
 
-    fn load_children(&mut self, file: usize, directory: &Path) {
+    fn load_children(
+        &mut self,
+        file: usize,
+        directory: &Path,
+        cache: &mut Option<&mut IncrementalCache>,
+    ) {
         let mut declared = BTreeSet::new();
         for module in self.files[file].program.modules.clone() {
             if !declared.insert(module.name.clone()) {
@@ -107,7 +172,8 @@ impl Project {
             });
             match input {
                 Ok((canonical, source)) => {
-                    let child = self.load_file(path, Some(canonical), source, &stem, Some(file));
+                    let child =
+                        self.load_file(path, Some(canonical), source, &stem, Some(file), cache);
                     self.files[file].children.insert(
                         module.name,
                         ChildModule {
@@ -139,7 +205,7 @@ impl Project {
             && !self.files[file].children.contains_key("std")
     }
 
-    fn load_standard_modules(&mut self) {
+    fn load_standard_modules(&mut self, cache: &mut Option<&mut IncrementalCache>) {
         let mut requested = BTreeSet::new();
         for (file, source) in self.files.iter().enumerate() {
             if source.program.needs_std_bytes {
@@ -161,7 +227,7 @@ impl Project {
                 continue;
             };
             let path = Path::new("<stdlib>").join(&name).with_extension("ak");
-            let file = self.load_file(path, None, module.source.into(), Path::new(""), None);
+            let file = self.load_file(path, None, module.source.into(), Path::new(""), None, cache);
             for import in &self.files[file].program.imports {
                 if let [_, dependency, ..] = import.modules.as_slice() {
                     if self.is_standard_import(file, import) {
@@ -203,7 +269,10 @@ impl Project {
         Ok(file)
     }
 
-    fn checked_functions(&self) -> Result<Functions<'_>, Diagnostics> {
+    fn checked_functions(
+        &self,
+        mut cache: Option<&mut IncrementalCache>,
+    ) -> Result<Functions<'_>, Diagnostics> {
         let mut diagnostics = self.diagnostics.clone();
         if !diagnostics.is_empty() {
             diagnostics.sort();
@@ -213,7 +282,7 @@ impl Project {
         let mut functions = Functions::new(
             self.files
                 .iter()
-                .map(|file| (&file.program, file.canonical.is_none())),
+                .map(|file| (&file.program, file.canonical.is_none(), file.module_key)),
             &mut diagnostics,
         );
         if let Some(&file) = self.standard_modules.get("bytes") {
@@ -280,7 +349,12 @@ impl Project {
                     .resource_types
                     .extend(["ArrayList", "HashMap", "StringHashMap"].map(String::from));
             }
-            check_functions(&functions, &options, &mut diagnostics);
+            let inputs = self.function_keys();
+            let incremental = cache
+                .take()
+                .filter(|_| inputs.len() == functions.definitions.len())
+                .map(|cache| (cache, &inputs[..], Interfaces::new(&functions)));
+            check_functions(&functions, &options, &mut diagnostics, incremental);
         }
         if diagnostics.is_empty() {
             Ok(functions)
@@ -291,11 +365,80 @@ impl Project {
     }
 
     pub fn check(&self) -> Diagnostics {
-        self.checked_functions().err().unwrap_or_default()
+        self.checked_functions(None).err().unwrap_or_default()
     }
 
     pub fn compile(&self, mode: CompileMode) -> Result<String, Diagnostics> {
-        compile_functions(&self.checked_functions()?, mode)
+        compile_functions(&self.checked_functions(None)?, mode)
+    }
+
+    fn function_keys(&self) -> Vec<Option<Key>> {
+        self.files
+            .iter()
+            .flat_map(|file| file.function_keys.iter().copied())
+            .collect()
+    }
+
+    fn snapshot_key(&self) -> Option<Key> {
+        if !self.diagnostics.is_empty()
+            || self
+                .files
+                .iter()
+                .map(|file| file.source.len())
+                .sum::<usize>()
+                < MIN_CACHED_SOURCE_BYTES
+        {
+            return None;
+        }
+        let sources = self
+            .files
+            .iter()
+            .map(|file| Some((file.module_key, file.source_key?)))
+            .collect::<Option<Vec<_>>>()?;
+        Some(key(sources))
+    }
+
+    pub fn check_incremental(&self, cache: &mut IncrementalCache) -> Diagnostics {
+        let snapshot = self.snapshot_key();
+        if snapshot
+            .and_then(|key| cache.read::<()>("project-check", &PROJECT_CHECK_SLOT, &key))
+            .is_some()
+        {
+            return Diagnostics::default();
+        }
+        if let Err(diagnostics) = self.checked_functions(Some(cache)) {
+            return diagnostics;
+        }
+        if let Some(key) = snapshot {
+            cache.store("project-check", &PROJECT_CHECK_SLOT, &key, ());
+        }
+        Diagnostics::default()
+    }
+
+    pub fn compile_incremental(
+        &self,
+        mode: CompileMode,
+        cache: &mut IncrementalCache,
+    ) -> Result<String, Diagnostics> {
+        let snapshot = self.snapshot_key();
+        let ir_slot = match mode {
+            CompileMode::Module => MODULE_IR_SLOT,
+            CompileMode::Executable => EXECUTABLE_IR_SLOT,
+        };
+        if let Some(ir) = snapshot.and_then(|key| cache.read("project-ir", &ir_slot, &key)) {
+            return Ok(ir);
+        }
+        let functions = self.checked_functions(Some(cache))?;
+        let inputs = self.function_keys();
+        if inputs.len() != functions.definitions.len() {
+            return compile_functions(&functions, mode);
+        }
+        let ir = compile_functions_incremental(&functions, mode, cache, &inputs)?;
+        if let Some(snapshot) = snapshot {
+            cache.store("project-check", &PROJECT_CHECK_SLOT, &snapshot, ());
+            cache.store("project-ir", &ir_slot, &snapshot, &ir);
+        }
+        Ok(ir)
     }
 
     pub fn path_for(&self, span: Span) -> &Path {
@@ -310,6 +453,17 @@ impl Project {
         self.files
             .iter()
             .any(|file| file.canonical.as_deref() == Some(canonical))
+    }
+
+    #[doc(hidden)]
+    pub fn source_inputs(&self) -> impl Iterator<Item = (&Path, &Path, &[u8])> {
+        self.files.iter().filter_map(|file| {
+            Some((
+                file.path.as_path(),
+                file.canonical.as_deref()?,
+                file.source.as_bytes(),
+            ))
+        })
     }
 
     /// C sources needed to link a native executable using the imported standard modules.
@@ -398,24 +552,29 @@ enum Export {
 /// Declarations and the names available in each source module.
 pub(crate) struct Functions<'a> {
     pub definitions: Vec<&'a Function>,
+    module_keys: Vec<Key>,
+    files_by_key: BTreeMap<Key, usize>,
     scopes: Vec<BTreeMap<&'a str, usize>>,
     pub enums: Vec<&'a EnumDecl>,
     enum_scopes: Vec<BTreeMap<&'a str, usize>>,
     standard_start: usize,
     byte_load: Option<usize>,
+    lookups: RefCell<Option<BTreeSet<Lookup>>>,
 }
 
 impl<'a> Functions<'a> {
     fn new(
-        programs: impl IntoIterator<Item = (&'a Program, bool)>,
+        programs: impl IntoIterator<Item = (&'a Program, bool, Key)>,
         diagnostics: &mut Diagnostics,
     ) -> Self {
         let mut definitions = Vec::new();
         let mut scopes = Vec::new();
+        let mut module_keys = Vec::new();
         let mut standard_start = None;
         let mut enums = Vec::new();
         let mut enum_scopes = Vec::new();
-        for (program, standard) in programs {
+        for (program, standard, module_key) in programs {
+            module_keys.push(module_key);
             if standard {
                 standard_start.get_or_insert(scopes.len());
             }
@@ -454,11 +613,14 @@ impl<'a> Functions<'a> {
         let standard_start = standard_start.unwrap_or(scopes.len());
         Self {
             definitions,
+            files_by_key: module_keys.iter().copied().zip(0..).collect(),
+            module_keys,
             scopes,
             enums,
             enum_scopes,
             standard_start,
             byte_load: None,
+            lookups: RefCell::default(),
         }
     }
 
@@ -475,7 +637,7 @@ impl<'a> Functions<'a> {
                 "modules require a project root file",
             ));
         }
-        let mut functions = Self::new([(program, false)], diagnostics);
+        let mut functions = Self::new([(program, false, Key::default())], diagnostics);
         if program.needs_std_bytes {
             static BYTE_LOAD: std::sync::OnceLock<EnumDecl> = std::sync::OnceLock::new();
             functions.byte_load = Some(functions.enums.len());
@@ -495,7 +657,20 @@ impl<'a> Functions<'a> {
     }
 
     pub fn find(&self, file: usize, name: &str) -> Option<usize> {
-        self.scopes[file].get(name).copied()
+        self.record(|| Lookup::Function(self.module_key(file), name.into()));
+        self.lookup_function(file, name)
+    }
+
+    pub(crate) fn module_key(&self, file: usize) -> Key {
+        self.module_keys[file]
+    }
+
+    pub(crate) fn file_for_key(&self, key: &Key) -> Option<usize> {
+        self.files_by_key.get(key).copied()
+    }
+
+    pub(crate) fn lookup_function(&self, file: usize, name: &str) -> Option<usize> {
+        self.scopes.get(file)?.get(name).copied()
     }
 
     fn export(&self, file: usize, name: &str) -> Result<Export, String> {
@@ -535,10 +710,32 @@ impl<'a> Functions<'a> {
     }
 
     pub fn find_enum(&self, file: usize, name: &str) -> Option<usize> {
-        self.enum_scopes[file].get(name).copied()
+        self.record(|| Lookup::Enum(self.module_key(file), name.into()));
+        self.lookup_enum(file, name)
+    }
+
+    pub(crate) fn lookup_enum(&self, file: usize, name: &str) -> Option<usize> {
+        self.enum_scopes.get(file)?.get(name).copied()
+    }
+
+    pub(crate) fn byte_load_index(&self) -> Option<usize> {
+        self.byte_load
+    }
+
+    pub(crate) fn trace<T>(&self, task: impl FnOnce() -> T) -> (T, BTreeSet<Lookup>) {
+        self.lookups.replace(Some(BTreeSet::new()));
+        let result = task();
+        (result, self.lookups.take().unwrap())
+    }
+
+    fn record(&self, lookup: impl FnOnce() -> Lookup) {
+        if let Some(lookups) = self.lookups.borrow_mut().as_mut() {
+            lookups.insert(lookup());
+        }
     }
 
     pub fn byte_load(&self) -> (usize, &'a EnumDecl) {
+        self.record(|| Lookup::ByteLoad);
         let id = self
             .byte_load
             .expect("load_byte requires the standard enum");

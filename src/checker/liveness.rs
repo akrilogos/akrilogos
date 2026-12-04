@@ -1,11 +1,20 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use crate::{
     ast::{Block, Expr, ExprKind, Stmt},
     diagnostics::Span,
 };
 
-type LiveBindings<'a> = BTreeSet<&'a str>;
+// Each live binding carries a use reachable before its next definition.
+type LiveBindings<'a> = BTreeMap<&'a str, Span>;
+
+fn merge_uses<'a>(live: &mut LiveBindings<'a>, incoming: LiveBindings<'a>) {
+    for (name, span) in incoming {
+        // Choose a deterministic witness at a join, including loop back edges.
+        let witness = live.entry(name).or_insert(span);
+        *witness = (*witness).min(span);
+    }
+}
 
 struct LoopTargets<'a, 'live> {
     on_break: &'live LiveBindings<'a>,
@@ -24,8 +33,12 @@ impl<'a> Liveness<'a> {
         liveness
     }
 
-    pub(super) fn before(&self, span: Span) -> impl Iterator<Item = &'a str> + '_ {
-        self.before_access.get(&span).into_iter().flatten().copied()
+    pub(super) fn before(&self, span: Span) -> impl Iterator<Item = (&'a str, Span)> + '_ {
+        self.before_access
+            .get(&span)
+            .into_iter()
+            .flatten()
+            .map(|(&name, &use_span)| (name, use_span))
     }
 
     fn block(
@@ -42,7 +55,7 @@ impl<'a> Liveness<'a> {
                 }
                 Stmt::Assign { place, value } => {
                     if place.deref {
-                        live.insert(&place.name);
+                        live.insert(&place.name, place.span);
                     } else {
                         live.remove(place.name.as_str());
                     }
@@ -58,7 +71,7 @@ impl<'a> Liveness<'a> {
                 Stmt::If { condition, yes, no } => {
                     let yes = self.block(yes, live.clone(), targets);
                     live = self.block(no, live, targets);
-                    live.extend(yes);
+                    merge_uses(&mut live, yes);
                     self.expr(condition, &mut live);
                 }
                 Stmt::Match { value, arms, .. } => {
@@ -68,7 +81,7 @@ impl<'a> Liveness<'a> {
                         for binding in arm.bindings.iter().flatten() {
                             before_arm.remove(binding.as_str());
                         }
-                        live.extend(before_arm);
+                        merge_uses(&mut live, before_arm);
                     }
                     self.expr(value, &mut live);
                 }
@@ -108,12 +121,13 @@ impl<'a> Liveness<'a> {
 
     fn expr(&mut self, expr: &'a Expr, live: &mut LiveBindings<'a>) {
         match &expr.kind {
+            ExprKind::Unsafe(value) => self.expr(value, live),
             ExprKind::Copy(place) => {
-                live.insert(&place.name);
+                live.insert(&place.name, place.span);
                 self.before_access.insert(place.span, live.clone());
             }
             ExprKind::Move(name) | ExprKind::Borrow { name, .. } | ExprKind::ViewPlace(name) => {
-                live.insert(name);
+                live.insert(name, expr.span);
                 self.before_access.insert(expr.span, live.clone());
             }
             ExprKind::Call { args, .. } => {

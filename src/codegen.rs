@@ -3,12 +3,17 @@ use std::{
     fmt::Write,
 };
 
+use serde::{Deserialize, Serialize};
+
 use crate::{
     ast::*,
     checker::{check_functions, CheckOptions, ScalarBits, ScalarOperator},
     diagnostics::{Diagnostic, Diagnostics, Span},
+    incremental::{Interfaces, Key, TaskKind},
+    lexer::{FLOAT_TYPES, INTEGER_TYPES},
     parse_source,
     project::Functions,
+    IncrementalCache,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -25,7 +30,7 @@ pub fn compile_source(source: &str, mode: CompileMode) -> Result<String, Diagnos
     let program = parse_source(source, 0, &mut diagnostics);
     if diagnostics.is_empty() {
         let functions = Functions::single(&program, &mut diagnostics);
-        check_functions(&functions, &CheckOptions::default(), &mut diagnostics);
+        check_functions(&functions, &CheckOptions::default(), &mut diagnostics, None);
         if diagnostics.is_empty() {
             return compile_functions(&functions, mode);
         }
@@ -37,6 +42,27 @@ pub fn compile_source(source: &str, mode: CompileMode) -> Result<String, Diagnos
 pub(crate) fn compile_functions(
     functions: &Functions<'_>,
     mode: CompileMode,
+) -> Result<String, Diagnostics> {
+    compile_module(functions, mode, None)
+}
+
+pub(crate) fn compile_functions_incremental(
+    functions: &Functions<'_>,
+    mode: CompileMode,
+    cache: &mut IncrementalCache,
+    inputs: &[Option<Key>],
+) -> Result<String, Diagnostics> {
+    compile_module(
+        functions,
+        mode,
+        Some((cache, inputs, Interfaces::new(functions))),
+    )
+}
+
+fn compile_module(
+    functions: &Functions<'_>,
+    mode: CompileMode,
+    mut incremental: Option<(&mut IncrementalCache, &[Option<Key>], Interfaces)>,
 ) -> Result<String, Diagnostics> {
     let main = functions
         .definitions
@@ -106,6 +132,27 @@ pub(crate) fn compile_functions(
     }
     let mut index = 0;
     while let Some(instance) = module.instances.get(index).cloned() {
+        if let Some((cache, inputs, interfaces)) = &mut incremental {
+            if let Some(body) = inputs[instance.function] {
+                let file = functions.definitions[instance.function].span.file;
+                let fragment = cache.task(
+                    TaskKind::Generate,
+                    (
+                        functions.module_key(file),
+                        body,
+                        &instance.types,
+                        &instance.constants,
+                    ),
+                    functions,
+                    interfaces,
+                    || (Fragment::generate(functions, &instance), true),
+                );
+                fragment.append(&mut module, index, &mut ir);
+                index += 1;
+                continue;
+            }
+            cache.recomputed(TaskKind::Generate);
+        }
         FunctionIr::new(&mut module, &instance).emit(index, &mut ir);
         index += 1;
     }
@@ -155,17 +202,17 @@ fn entry_stream(ty: &Type) -> Option<&'static str> {
 }
 
 #[derive(Clone, PartialEq, Eq, PartialOrd, Ord)]
-struct Instance<'a> {
+struct Instance {
     function: usize,
-    types: Vec<&'a str>,
+    types: Vec<&'static str>,
     constants: Vec<u64>,
 }
 
 struct Module<'a> {
     functions: &'a Functions<'a>,
-    ids: BTreeMap<Instance<'a>, usize>,
-    instances: Vec<Instance<'a>>,
-    strings: BTreeMap<&'a str, usize>,
+    ids: BTreeMap<Instance, usize>,
+    instances: Vec<Instance>,
+    strings: BTreeMap<String, usize>,
     string_globals: String,
     uses_view_adapter: bool,
 }
@@ -182,7 +229,7 @@ impl<'a> Module<'a> {
         }
     }
 
-    fn intern(&mut self, instance: Instance<'a>) -> usize {
+    fn intern(&mut self, instance: Instance) -> usize {
         // Reserve the symbol before emitting the body so recursion reuses it.
         let next = self.instances.len();
         let id = *self.ids.entry(instance.clone()).or_insert(next);
@@ -192,9 +239,9 @@ impl<'a> Module<'a> {
         id
     }
 
-    fn intern_string(&mut self, text: &'a str) -> Value {
+    fn intern_string(&mut self, text: &str) -> Value {
         let next = self.strings.len();
-        let id = *self.strings.entry(text).or_insert(next);
+        let id = *self.strings.entry(text.to_owned()).or_insert(next);
         if id == next {
             let size_type = scalar_type("usize");
             let len = text.len();
@@ -210,11 +257,110 @@ impl<'a> Module<'a> {
             }
             writeln!(self.string_globals, "\"\n}}\n").unwrap();
         }
-        Value {
-            ty: "ptr",
-            operand: format!("@ak.str.{id}"),
+        Value::new("ptr", format!("@ak.str.{id}"))
+    }
+}
+
+// Persist fragment-local symbol numbers so cache hits keep the same ordering
+// and reachability as an uninterrupted code generation pass.
+#[derive(Deserialize, Serialize)]
+pub(crate) struct Fragment {
+    ir: String,
+    callees: Vec<StoredInstance>,
+    strings: Vec<String>,
+    uses_view_adapter: bool,
+}
+
+#[derive(Deserialize, Serialize)]
+struct StoredInstance {
+    module: Key,
+    name: String,
+    types: Vec<String>,
+    constants: Vec<u64>,
+}
+
+impl Fragment {
+    fn generate(functions: &Functions<'_>, instance: &Instance) -> Self {
+        let mut module = Module::new(functions);
+        module.intern(instance.clone());
+        let mut ir = String::new();
+        FunctionIr::new(&mut module, instance).emit(0, &mut ir);
+        let callees = module
+            .instances
+            .into_iter()
+            .skip(1)
+            .map(|callee| {
+                let function = functions.definitions[callee.function];
+                StoredInstance {
+                    module: functions.module_key(function.span.file),
+                    name: function.name.clone(),
+                    types: callee.types.into_iter().map(String::from).collect(),
+                    constants: callee.constants,
+                }
+            })
+            .collect();
+        let mut strings = module.strings.into_iter().collect::<Vec<_>>();
+        strings.sort_unstable_by_key(|(_, id)| *id);
+        Self {
+            ir,
+            callees,
+            strings: strings.into_iter().map(|(text, _)| text).collect(),
+            uses_view_adapter: module.uses_view_adapter,
         }
     }
+
+    fn append(&self, module: &mut Module<'_>, index: usize, output: &mut String) {
+        let mut symbols = vec![index];
+        symbols.extend(self.callees.iter().map(|callee| {
+            let file = module.functions.file_for_key(&callee.module).unwrap();
+            let function = module
+                .functions
+                .lookup_function(file, &callee.name)
+                .unwrap();
+            module.intern(Instance {
+                function,
+                types: callee.types.iter().map(|ty| instance_type(ty)).collect(),
+                constants: callee.constants.clone(),
+            })
+        }));
+        let strings = self
+            .strings
+            .iter()
+            .map(|text| module.intern_string(text))
+            .collect::<Vec<_>>();
+        module.uses_view_adapter |= self.uses_view_adapter;
+
+        // All @ak.* references in a function body are emitted by this backend.
+        // Foreign identifiers cannot contain dots and literal bytes live in globals.
+        let mut remaining = self.ir.as_str();
+        while let Some((before, symbol)) = remaining.split_once("@ak.") {
+            output.push_str(before);
+            let (is_string, number) = match symbol.strip_prefix("str.") {
+                Some(number) => (true, number),
+                None => (false, symbol),
+            };
+            let end = number
+                .find(|ch: char| !ch.is_ascii_digit())
+                .unwrap_or(number.len());
+            let id: usize = number[..end].parse().unwrap();
+            if is_string {
+                output.push_str(&strings[id].operand);
+            } else {
+                write!(output, "@ak.{}", symbols[id]).unwrap();
+            }
+            remaining = &number[end..];
+        }
+        output.push_str(remaining);
+    }
+}
+
+fn instance_type(ty: &str) -> &'static str {
+    ["unit", "bool"]
+        .into_iter()
+        .chain(INTEGER_TYPES.iter().copied())
+        .chain(FLOAT_TYPES.iter().copied())
+        .find(|name| *name == ty)
+        .expect("instantiated type satisfies Copy")
 }
 
 type IrType = &'static str;
@@ -301,16 +447,37 @@ fn type_arguments(function: &Function) -> impl Iterator<Item = &str> {
 struct Value {
     ty: IrType,
     operand: String,
+    kind: ValueKind,
+}
+
+#[derive(Clone, Copy)]
+enum ValueKind {
+    Plain,
+    Enum(usize),
+    Reference(IrType),
 }
 
 impl Value {
+    fn new(ty: IrType, operand: String) -> Self {
+        Self {
+            ty,
+            operand,
+            kind: ValueKind::Plain,
+        }
+    }
+
+    fn with_kind(mut self, kind: ValueKind) -> Self {
+        self.kind = kind;
+        self
+    }
+
     fn constant(ty: IrType, number: u64) -> Self {
         let operand = if let Some(bits) = float_integer_type(ty) {
             format!("bitcast ({bits} {number} to {ty})")
         } else {
             number.to_string()
         };
-        Self { ty, operand }
+        Self::new(ty, operand)
     }
 }
 
@@ -325,6 +492,7 @@ fn float_integer_type(ty: IrType) -> Option<IrType> {
 fn collect_borrowed_names<'a>(block: &'a Block, names: &mut BTreeSet<&'a str>) {
     fn visit_expr<'a>(expr: &'a Expr, names: &mut BTreeSet<&'a str>) {
         match &expr.kind {
+            ExprKind::Unsafe(value) => visit_expr(value, names),
             ExprKind::Borrow { name, .. } => {
                 names.insert(name);
             }
@@ -365,10 +533,10 @@ fn collect_borrowed_names<'a>(block: &'a Block, names: &mut BTreeSet<&'a str>) {
 }
 
 #[derive(Clone)]
-struct Local<'a> {
+struct Local {
     ty: IrType,
     storage: Storage,
-    target: Option<&'a str>,
+    kind: ValueKind,
 }
 
 #[derive(Clone)]
@@ -397,7 +565,7 @@ struct FunctionIr<'a, 'm> {
     function: &'a Function,
     types: BTreeMap<&'a str, &'a str>,
     constants: BTreeMap<&'a str, u64>,
-    scopes: Vec<BTreeMap<&'a str, Local<'a>>>,
+    scopes: Vec<BTreeMap<&'a str, Local>>,
     borrowed_names: BTreeSet<&'a str>,
     loops: Vec<LoopTargets>,
     allocas: String,
@@ -407,7 +575,7 @@ struct FunctionIr<'a, 'm> {
 }
 
 impl<'a, 'm> FunctionIr<'a, 'm> {
-    fn new(module: &'m mut Module<'a>, instance: &Instance<'a>) -> Self {
+    fn new(module: &'m mut Module<'a>, instance: &Instance) -> Self {
         let function = module.functions.definitions[instance.function];
         Self {
             module,
@@ -445,9 +613,10 @@ impl<'a, 'm> FunctionIr<'a, 'm> {
             } else {
                 let operand = format!("%arg{}", params.len());
                 params.push(format!("{ty} {operand}"));
-                Value { ty, operand }
+                Value::new(ty, operand)
             };
-            self.bind(&param.name, &param.ty, value, false);
+            let kind = self.value_kind(self.function.span.file, &self.types, &param.ty);
+            self.bind_local(&param.name, value.with_kind(kind), false);
         }
         assert!(
             !self.block(body),
@@ -465,12 +634,27 @@ impl<'a, 'm> FunctionIr<'a, 'm> {
         writeln!(ir, "}}\n").unwrap();
     }
 
-    fn bind(&mut self, name: &'a str, ty: &'a Type, value: Value, mutable: bool) {
-        let target = match ty {
-            Type::Ref { target, .. } => Some(resolve_type(&self.types, &target.name)),
-            _ => None,
-        };
-        self.bind_local(name, value, target, mutable)
+    fn value_kind(&self, file: usize, types: &BTreeMap<&str, &str>, ty: &Type) -> ValueKind {
+        match ty {
+            Type::Plain(name) => self
+                .module
+                .functions
+                .find_enum(file, name)
+                .map_or(ValueKind::Plain, ValueKind::Enum),
+            Type::Ref { target, .. } => {
+                let name = resolve_type(types, &target.name);
+                if target.args.is_empty()
+                    && (matches!(name, "Str" | "unit" | "bool")
+                        || INTEGER_TYPES.contains(&name)
+                        || FLOAT_TYPES.contains(&name))
+                {
+                    ValueKind::Reference(scalar_type(name))
+                } else {
+                    ValueKind::Plain
+                }
+            }
+            _ => ValueKind::Plain,
+        }
     }
 
     fn local_type(&self, ty: &Type) -> IrType {
@@ -482,7 +666,7 @@ impl<'a, 'm> FunctionIr<'a, 'm> {
         )
     }
 
-    fn bind_local(&mut self, name: &'a str, value: Value, target: Option<&'a str>, mutable: bool) {
+    fn bind_local(&mut self, name: &'a str, value: Value, mutable: bool) {
         let storage = if mutable || self.borrowed_names.contains(name) {
             let address = self.fresh_value();
             // Reserve stack slots in the entry block, including locals used in loops.
@@ -497,12 +681,12 @@ impl<'a, 'm> FunctionIr<'a, 'm> {
             Local {
                 ty: value.ty,
                 storage,
-                target,
+                kind: value.kind,
             },
         );
     }
 
-    fn binding(&self, name: &str) -> &Local<'a> {
+    fn binding(&self, name: &str) -> &Local {
         self.scopes
             .iter()
             .rev()
@@ -513,16 +697,16 @@ impl<'a, 'm> FunctionIr<'a, 'm> {
     fn read_local(&mut self, name: &str) -> Value {
         let local = self.binding(name).clone();
         match local.storage {
-            Storage::Value(operand) => Value {
-                ty: local.ty,
-                operand,
-            },
+            Storage::Value(operand) => Value::new(local.ty, operand),
             Storage::Stack(address) => self.load(local.ty, &address),
         }
+        .with_kind(local.kind)
     }
 
     fn dereference(&mut self, name: &str) -> (IrType, String) {
-        let ty = scalar_type(self.binding(name).target.unwrap());
+        let ValueKind::Reference(ty) = self.binding(name).kind else {
+            unreachable!("checked dereference requires a scalar reference")
+        };
         (ty, self.read_local(name).operand)
     }
 
@@ -535,7 +719,7 @@ impl<'a, 'm> FunctionIr<'a, 'm> {
     fn instruction(&mut self, ty: IrType, instruction: std::fmt::Arguments<'_>) -> Value {
         let operand = self.fresh_value();
         writeln!(self.body, "  {operand} = {instruction}").unwrap();
-        Value { ty, operand }
+        Value::new(ty, operand)
     }
 
     fn cast(&mut self, value: Value, output: IrType, opcode: &str) -> Value {
@@ -616,13 +800,12 @@ impl<'a, 'm> FunctionIr<'a, 'm> {
         match stmt {
             Stmt::Bind {
                 name,
-                ty,
                 value,
                 mutable,
                 ..
             } => {
                 let value = self.expr(value);
-                self.bind(name, ty, value, *mutable);
+                self.bind_local(name, value, *mutable);
             }
             Stmt::Assign { place, value } => {
                 let value = self.expr(value);
@@ -709,7 +892,10 @@ impl<'a, 'm> FunctionIr<'a, 'm> {
     }
 
     fn match_arms(&mut self, value: Value, arms: &'a [MatchArm]) -> bool {
-        let decl = self.enum_decl(arms[0].ty.as_deref().unwrap());
+        let ValueKind::Enum(id) = value.kind else {
+            unreachable!("checked match requires an enum")
+        };
+        let decl = self.module.functions.enums[id];
         let tag = if value.ty == TAGGED_VALUE {
             self.instruction(
                 "i32",
@@ -743,7 +929,7 @@ impl<'a, 'm> FunctionIr<'a, 'm> {
                     format_args!("extractvalue {TAGGED_VALUE} {}, 1", value.operand),
                 );
                 let payload = self.unpack_scalar(payload, ty);
-                self.bind_local(binding, payload, None, false);
+                self.bind_local(binding, payload, false);
             }
             if self.block(&arm.body) {
                 self.jump(join);
@@ -797,8 +983,8 @@ impl<'a, 'm> FunctionIr<'a, 'm> {
             unreachable!()
         };
         self.scopes.push(BTreeMap::new());
-        self.bind_local(left_name, left, None, false);
-        self.bind_local(right_name, right, None, false);
+        self.bind_local(left_name, left, false);
+        self.bind_local(right_name, right, false);
         let yes = self.block(&success_arm.body);
         self.scopes.pop();
         if yes {
@@ -858,13 +1044,9 @@ impl<'a, 'm> FunctionIr<'a, 'm> {
         .operand
     }
 
-    fn enum_decl(&self, name: &str) -> &'a EnumDecl {
-        let functions = self.module.functions;
-        functions.enums[functions.find_enum(self.function.span.file, name).unwrap()]
-    }
-
     fn expr(&mut self, expr: &'a Expr) -> Value {
         match &expr.kind {
+            ExprKind::Unsafe(value) => self.expr(value),
             ExprKind::ThreadEntry(name) => {
                 let function = self
                     .module
@@ -876,10 +1058,7 @@ impl<'a, 'm> FunctionIr<'a, 'm> {
                     types: Vec::new(),
                     constants: Vec::new(),
                 });
-                Value {
-                    ty: "ptr",
-                    operand: format!("@ak.{id}"),
-                }
+                Value::new("ptr", format!("@ak.{id}"))
             }
             ExprKind::Copy(place) if place.deref => {
                 let (ty, address) = self.dereference(&place.name);
@@ -887,10 +1066,11 @@ impl<'a, 'm> FunctionIr<'a, 'm> {
             }
             ExprKind::Copy(Place { name, .. }) | ExprKind::Move(name) => self.read_local(name),
             ExprKind::ViewPlace(_) => unreachable!("view places are lowered by their operation"),
-            ExprKind::Borrow { name, .. } => Value {
-                ty: "ptr",
-                operand: self.binding(name).storage.address().to_owned(),
-            },
+            ExprKind::Borrow { name, .. } => {
+                let local = self.binding(name);
+                Value::new("ptr", local.storage.address().to_owned())
+                    .with_kind(ValueKind::Reference(local.ty))
+            }
             ExprKind::Call {
                 name,
                 actuals,
@@ -901,10 +1081,13 @@ impl<'a, 'm> FunctionIr<'a, 'm> {
                 variant,
                 payload,
             } => {
-                let decl = self.enum_decl(ty);
+                let functions = self.module.functions;
+                let id = functions.find_enum(self.function.span.file, ty).unwrap();
+                let decl = functions.enums[id];
                 let index = variant_index(decl, variant);
+                let kind = ValueKind::Enum(id);
                 if enum_type(decl) != TAGGED_VALUE {
-                    return Value::constant("i32", index as u64);
+                    return Value::constant("i32", index as u64).with_kind(kind);
                 }
                 let payload = payload
                     .as_ref()
@@ -917,11 +1100,9 @@ impl<'a, 'm> FunctionIr<'a, 'm> {
                         payload.operand
                     ),
                 )
+                .with_kind(kind)
             }
-            ExprKind::Integer { digits, ty } => Value {
-                ty: scalar_type(ty),
-                operand: digits.clone(),
-            },
+            ExprKind::Integer { digits, ty } => Value::new(scalar_type(ty), digits.clone()),
             ExprKind::Float { number, ty } => {
                 Value::constant(scalar_type(ty), finite_float_bits(number, ty).unwrap())
             }
@@ -933,6 +1114,7 @@ impl<'a, 'm> FunctionIr<'a, 'm> {
 
     fn compile_time_value(&self, expr: &Expr) -> u64 {
         match &expr.kind {
+            ExprKind::Unsafe(value) => self.compile_time_value(value),
             ExprKind::Integer { digits, .. } => digits.parse().unwrap(),
             ExprKind::Float { number, ty } => finite_float_bits(number, ty).unwrap(),
             ExprKind::Bool(value) => u64::from(*value),
@@ -995,16 +1177,18 @@ impl<'a, 'm> FunctionIr<'a, 'm> {
         let types: Vec<_> = actuals
             .iter()
             .filter_map(|actual| match actual {
-                Actual::Type(ty) => Some(resolve_type(&self.types, ty)),
+                Actual::Type(ty) => Some(instance_type(resolve_type(&self.types, ty))),
                 Actual::Lifetime(_) => None,
             })
             .collect();
+        let type_map = type_arguments(callee).zip(types.iter().copied()).collect();
         let result = function_type(
             self.module.functions,
             callee.span.file,
-            &type_arguments(callee).zip(types.iter().copied()).collect(),
+            &type_map,
             &callee.result,
         );
+        let kind = self.value_kind(callee.span.file, &type_map, &callee.result);
         let mut constants = Vec::new();
         let mut runtime = Vec::new();
         // Lower each runtime argument before proceeding to the next.
@@ -1027,7 +1211,9 @@ impl<'a, 'm> FunctionIr<'a, 'm> {
                 writeln!(self.body, "  {call}").unwrap();
                 return Value::constant(result, 0);
             }
-            return self.instruction(result, format_args!("{call}"));
+            return self
+                .instruction(result, format_args!("{call}"))
+                .with_kind(kind);
         }
         let id = self.module.intern(Instance {
             function: index,
@@ -1038,6 +1224,7 @@ impl<'a, 'm> FunctionIr<'a, 'm> {
             result,
             format_args!("call {result} @ak.{id}({})", runtime.join(", ")),
         )
+        .with_kind(kind)
     }
 
     fn byte_view_call(&mut self, operation: ByteViewOp, args: &'a [Arg]) -> Value {
@@ -1081,7 +1268,7 @@ impl<'a, 'm> FunctionIr<'a, 'm> {
             return valid;
         }
 
-        let (_, decl) = self.module.functions.byte_load();
+        let (id, decl) = self.module.functions.byte_load();
         let byte_tag = variant_index(decl, "Byte");
         let failure_tag = variant_index(decl, "OutOfBounds");
         let byte = self.load("i8", &address);
@@ -1100,7 +1287,7 @@ impl<'a, 'm> FunctionIr<'a, 'm> {
         self.instruction(TAGGED_VALUE, format_args!(
             "phi {TAGGED_VALUE} [ {}, %bb{inside} ], [ {{ i32 {failure_tag}, i64 0 }}, %bb{outside} ]",
             loaded.operand
-        ))
+        )).with_kind(ValueKind::Enum(id))
     }
 }
 

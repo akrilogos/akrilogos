@@ -8,7 +8,7 @@ Source files use UTF-8. Identifiers match `[A-Za-z_][A-Za-z0-9_]*` and are case-
 
 A `typed_float` starts with an optional minus sign and one or more decimal digits. It may have a fractional part with a dot and one or more digits, followed by an optional exponent. The exponent starts with `e` or `E`, has an optional sign, and ends with one or more digits. Finish the token with the suffix `f32` or `f64`, as in `-0.5f32`, `6.02e23f64`, or `1f64`. The compiler rounds the literal to the specified IEEE 754 format and rejects literals that overflow to infinity.
 
-ASCII spaces, tabs, CR, and LF, along with comments starting with `//` and extending to the end of the line, can separate tokens. Newlines serve only as token separators. Module declarations, imports, foreign function declarations, binding declarations, assignments, expression statements, and jumps end with a semicolon. Control flow statements end with the matching closing brace. The keywords are `pub extern fn enum mod use crate from effects comptime own mut unit let var if match else loop break continue return region copy move borrow borrow_mut true false`.
+ASCII spaces, tabs, CR, and LF, along with comments starting with `//` and extending to the end of the line, can separate tokens. Newlines serve only as token separators. Module declarations, imports, foreign function declarations, binding declarations, assignments, expression statements, and jumps end with a semicolon. Control flow statements end with the matching closing brace. The keywords are `pub extern unsafe fn enum mod use crate from effects comptime own mut unit let var if match else loop while break continue return region copy move borrow borrow_mut true false`.
 
 A double-quoted string literal can contain UTF-8 text directly, as in `"你好，世界！"`. Within the quotes, `\"` represents a double quote, `\\` a backslash, `\0` a NUL byte, `\n` LF, `\r` CR, and `\t` a tab. Raw line breaks and unknown escapes are lexical errors.
 
@@ -34,16 +34,18 @@ type        = plain_type | "own" ident | "&" lifetime [ "mut" ] plain_type
             | "&" lifetime "mut" "[" "u8" "]" ;
 plain_type  = ident | "unit" ;
 block       = "{" { statement } "}" ;
-statement   = ( "let" | "var" ) ident ":" type "=" expr ";"
+statement   = ( "let" | "var" ) ident [ ":" type ] "=" expr ";"
             | place "=" expr ";" | expr ";"
             | "return" expr ";" | ( "break" | "continue" ) ";"
-            | "if" expr block "else" block
+            | if_stmt
             | "match" expr "{" match_arm { match_arm } "}"
             | "match" "split_bytes_mut" "(" "move" "(" ident ")" "," expr ")" "{" split_arm split_arm "}"
-            | "loop" block | "region" lifetime block ;
-match_arm   = ident "::" ident [ "(" ident ")" ] block ;
+            | "loop" block | "while" expr block | "region" lifetime block ;
+if_stmt     = "if" expr block [ "else" ( block | if_stmt ) ] ;
+match_arm   = ( ident "::" ident | "." ident ) [ "(" ident ")" ] block ;
 split_arm   = "Split" "(" ident "," ident ")" block | "OutOfBounds" block ;
-expr        = "copy" "(" place ")" | "move" "(" ident ")"
+expr        = ident | "copy" "(" place ")" | "move" "(" ident ")"
+            | "unsafe" "{" expr "}"
             | ( "borrow" | "borrow_mut" ) "[" lifetime "]" "(" ident ")"
             | "&" ident
             | ident [ actuals ] "(" [ args ] ")"
@@ -58,7 +60,11 @@ args        = arg { "," arg } ;
 arg         = [ "comptime" ] expr ;
 ```
 
-`let` creates a binding that cannot be reassigned, while `var` permits reassignment. An `if` condition has type `bool`, and both the true and false paths require blocks. Use an empty block for a path that does no work. A `loop` starts by executing its body. `break` exits the innermost loop, and `continue` starts its next iteration. Reaching the end of the loop body normally also starts the next iteration. Every path that can leave a function requires an explicit `return`. Operations with no result use the type and value `unit`. Expression statements accept only expressions of type `unit`. In the grammar, `*ref` designates a borrowed target and `copy(*ref)` reads its value. A binding name cannot be used directly as a value. [Core language model](language-core.md)
+`let` creates a binding that cannot be reassigned, while `var` permits reassignment. Without an annotation, the initializer determines the binding's type, including ownership and reference lifetimes. A binding name `x` used as a value means `copy(x)`. Transferring owned resources and exclusive references requires `move(x)`. In the grammar, `*ref` designates a borrowed target and `copy(*ref)` reads its value. Every path that can leave a function requires an explicit `return`. Operations with no result use the type and value `unit`. Expression statements accept only expressions of type `unit`. [Core language model](language-core.md)
+
+An `if` condition has type `bool`. Omitting `else` is equivalent to writing `else {}`. An `else if` places another `if` inside the `else` block, so its condition is evaluated only when the preceding condition is false.
+
+A `loop` starts by executing its body. A `while` evaluates its `bool` condition before each iteration, including the first. `while cond { ... }` is equivalent to `loop { if cond { ... } else { break; } }`. `break` exits the innermost loop. Both `continue` and reaching the end of the body start the next iteration, which rechecks the condition in a `while`.
 
 The expression `&worker` resolves `worker` in the function namespace and produces a `ThreadEntry`. [Thread interface](../stdlib/README.md#stdthread)
 
@@ -79,6 +85,8 @@ Standard library imports use the project commands `check` and `build`. The singl
 ## C Imports
 
 `extern "c" fn read_byte['r](byte: &'r u8) -> u32 effects(foreign);` declares a foreign function. The function name is used verbatim as the C linker symbol. Each project declares a given C symbol once, and `main` is reserved for the native entry point. A foreign declaration must include the `foreign` effect, and the caller's upper bound must cover all declared effects.
+
+Every call to a C declaration must appear inside an `unsafe { expr }` expression. The expression yields the value of its operand and applies the ordinary type, ownership, borrow, and effect rules to it. For example, `return unsafe { read_byte['r](borrow['r](byte)) };` calls C using a live borrow. An ordinary Akrilogos wrapper can establish the C function's preconditions and make the call inside its own unsafe expression. Calling that wrapper follows the usual call rules.
 
 Parameters support runtime `u32`, `u64`, `usize`, `f32`, and `f64` values, as well as shared references to `u8` with explicit lifetimes. Results support the same numeric types and `unit`. Lifetime parameters are erased from machine code. [C boundary contract](modules-and-abi.md#c-imports)
 
@@ -166,9 +174,9 @@ The standard library's generic containers retain type arguments in owned and bor
 
 ### Enums and Exhaustive Branching
 
-An enum has at least one variant, and variant names are unique within the enum. A variant can carry one `bool` or unsigned integer. Use `Type::Variant` to construct a value without a payload or `Type::Variant(expression)` to construct a value with a payload. Enum identity comes from its declaration, even when enums in different modules have identical names and variants. Constructing or matching a public enum from outside its module requires explicitly importing its type.
+An enum has at least one variant, and variant names are unique within the enum. A variant can carry one `bool` or unsigned integer. Use `Type::Variant` to construct a value without a payload or `Type::Variant(expression)` to construct a value with a payload. Enum identity comes from its declaration, even when enums in different modules have identical names and variants. To name a public enum outside its defining module, import it explicitly. A match arm can use `.Variant` or `.Variant(binding)` to resolve the variant directly against the type of the matched expression.
 
-`match` evaluates the expression once and executes one block based on the variant. Each variant must appear exactly once. An arm with a payload introduces a binding inside the block that cannot be reassigned. Every arm is subject to the usual control flow, borrowing, and resource checks. The prototype supports passing enums by value and explicitly copying them. Enum payloads are limited to scalars. Generic arguments, references, and C imports each retain their currently supported set of types.
+`match` evaluates the expression once and executes one block based on the variant. Each variant must appear exactly once. An arm with a payload introduces a binding inside the block that cannot be reassigned. Every arm is subject to the usual control flow, borrowing, and resource checks. The prototype supports passing and copying enums by value. Enum payloads are limited to scalars. Generic arguments, references, and C imports each retain their currently supported set of types.
 
 A `match split_bytes_mut(move(view), at)` has one `Split(left, right)` arm and one `OutOfBounds` arm in either order. `view_len`, `load_byte`, and `store_byte` take a binding name as their first argument. `view_bytes_mut['r]` uses ordinary call syntax. [Mutable byte views](mutable-byte-views.md)
 
@@ -178,11 +186,12 @@ enum ReadStatus {
 }
 
 fn byte_or_zero(result: ReadStatus) -> u32 {
-    match copy(result) {
-        ReadStatus::Byte(byte) {
-            return copy(byte);
+    let status = result;
+    match status {
+        .Byte(byte) {
+            return byte;
         }
-        ReadStatus::Eof {
+        .Eof {
             return 0u32;
         }
     }

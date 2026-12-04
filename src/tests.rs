@@ -43,6 +43,27 @@ fn checks_examples_directly_from_the_spec() {
 }
 
 #[test]
+fn checks_conditional_sugar_with_the_existing_control_flow_rules() {
+    accept("fn f() -> u32 { if false { return 1u32; } else if true { return 2u32; } else { return 3u32; } }");
+    reject("fn f() -> unit { if true { return unit; } }", "T003", "}");
+    reject(
+        "fn f() -> unit { while true { return unit; } }",
+        "T003",
+        "}",
+    );
+    reject(
+        "fn f() -> unit { while 1u32 { break; } return unit; }",
+        "T001",
+        "1u32",
+    );
+    reject(
+        "fn consume(item: own Item) -> unit { return consume(move(item)); } fn f(item: own Item) -> unit { if true { consume(move(item)); } consume(move(item)); return unit; }",
+        "O004",
+        "}",
+    );
+}
+
+#[test]
 fn checks_syntax_names_and_literal_ranges() {
     accept("fn f() -> u8 { let a: u8 = 255u8; return copy(a); }");
     reject("fn f() -> u8 { return 256u8; }", "T001", "256u8");
@@ -61,7 +82,8 @@ fn checks_syntax_names_and_literal_ranges() {
     reject("fn f() -> u8 { return 01u8; }", "S001", "01u8");
     reject("fn f() -> u8 { return 1u8x; }", "S001", "1u8x");
     reject("fn f() -> u8 { return 零; }", "S001", "零");
-    reject("fn f(a: u8) -> u8 { return a; }", "S001", ";");
+    accept("fn f(a: u8) -> u8 { return a; }");
+    reject("fn f() -> u8 { return a; }", "N001", "a");
     reject(
         "fn f() -> u8 { if true { let a: u8 = 1u8; } else {} return copy(a); }",
         "N001",
@@ -77,6 +99,37 @@ fn checks_syntax_names_and_literal_ranges() {
 }
 
 #[test]
+fn checks_local_inference_and_bare_reads() {
+    accept("fn f(x: own Item) -> own Item { let local = move(x); return move(local); }");
+    reject("fn f(x: own Item) -> own Item { return x; }", "O001", "x");
+    reject(
+        "fn f['r](x: &'r mut u8) -> u8 { let y = x; return 0u8; }",
+        "B002",
+        "x",
+    );
+    reject(
+        "fn f() -> u8 { let x = 1u8; x = 2u8; return x; }",
+        "T001",
+        "x",
+    );
+    reject(
+        "fn f() -> u8 { var x = 1u8; x = 2u32; return x; }",
+        "T001",
+        "2u32",
+    );
+    reject(
+        "fn f(x: own Item) -> unit { let local = move(x); return unit; }",
+        "O003",
+        "return",
+    );
+    reject(
+        "fn f() -> u8 { var x = 1u8; region 'r { let loan = borrow_mut['r](x); let y = x; *loan = 3u8; return y; } }",
+        "B002",
+        "x",
+    );
+}
+
+#[test]
 fn checks_enum_construction_and_match_flow() {
     let declaration = "enum Status { Value(u32), Empty }";
     reject(
@@ -84,19 +137,19 @@ fn checks_enum_construction_and_match_flow() {
         "T001",
         "true",
     );
-    let missing = "match copy(status) { Status::Value(value) { return copy(value); } }";
+    let missing = "match status { .Value(value) { return value; } }";
     reject(
         &format!("{declaration} fn f(status: Status) -> u32 {{ {missing} }}"),
         "T004",
         missing,
     );
-    let duplicate = "Status::Empty {}";
+    let duplicate = ".Empty {}";
     reject(
         &format!("{declaration} fn f(status: Status) -> unit {{ match copy(status) {{ Status::Value(value) {{}} Status::Empty {{}} {duplicate} }} return unit; }}"),
         "T004",
         duplicate,
     );
-    let wrong_payload = "Status::Value {}";
+    let wrong_payload = ".Value {}";
     reject(
         &format!("{declaration} fn f(status: Status) -> unit {{ match copy(status) {{ {wrong_payload} Status::Empty {{}} }} return unit; }}"),
         "T004",
@@ -111,6 +164,11 @@ fn checks_enum_construction_and_match_flow() {
         &format!("{declaration} fn f(item: own Item, status: Status) -> own Item {{ match copy(status) {{ Status::Value(value) {{ let other: own Item = move(item); }} Status::Empty {{}} }} return move(item); }}"),
         "O003",
         "}",
+    );
+    reject(
+        &format!("{declaration} fn f(status: Status) -> unit {{ match status {{ .Missing {{}} .Value(value) {{}} .Empty {{}} }} return unit; }}"),
+        "T004",
+        ".Missing {}",
     );
     reject("enum Status { Value, Value }", "N001", "Value");
     reject(
@@ -142,16 +200,27 @@ fn checks_compile_time_arguments_and_effect_bounds() {
 #[test]
 fn checks_c_import_contracts() {
     let declaration = r#"extern "c" fn read_byte['r](byte: &'r u8) -> u32 effects(foreign);"#;
-    let caller = "fn f() -> u32 effects(foreign) { let byte: u8 = 42u8; region 'read { return read_byte['read](borrow['read](byte)); } }";
-    accept(&format!("{declaration}\n{caller}"));
-    assert_eq!(
-        format_source(declaration).unwrap(),
-        format!("{declaration}\n")
+    let call = "read_byte['read](borrow['read](byte))";
+    let source = |result: &str, effects: &str| {
+        format!("{declaration}\nfn f() -> u32 {effects} {{ let byte: u8 = 42u8; region 'read {{ return {result}; }} }}")
+    };
+    let guarded = format!("unsafe {{ unsafe {{ {call} }} }}");
+    let accepted = source(&guarded, "effects(foreign)");
+    accept(&accepted);
+    let formatted = format_source(&accepted).unwrap();
+    assert!(formatted.contains(&format!("return {guarded};")));
+    assert_eq!(format_source(&formatted).unwrap(), formatted);
+    reject(&source(call, "effects(foreign)"), "C003", call);
+    reject(&source(&guarded, ""), "E001", call);
+    reject(
+        &format!("{declaration}\nfn f() -> u32 effects(foreign) {{ let byte: u8 = 42u8; region 'read {{ let first: u32 = {guarded}; return {call}; }} }}"),
+        "C003",
+        call,
     );
     reject(
-        &format!("{declaration}\n{}", caller.replace(" effects(foreign)", "")),
-        "E001",
-        "read_byte['read](borrow['read](byte))",
+        &format!("{declaration}\nfn f() -> u32 effects(foreign) {{ var byte: u8 = 42u8; region 'read {{ let view: &'read u8 = borrow['read](byte); byte = 1u8; return unsafe {{ read_byte['read](copy(view)) }}; }} }}"),
+        "B002",
+        "byte",
     );
     let missing_effect = r#"extern "c" fn missing() -> unit;"#;
     reject(missing_effect, "E001", missing_effect);
@@ -256,6 +325,95 @@ fn first(a: u8, b: u8) -> u8 { return copy(a); }
 }
 
 #[test]
+fn reports_distinct_borrows_at_a_control_flow_join() {
+    let source = "
+fn f(flag: bool) -> u8 {
+    var x: u8 = 1u8;
+    region 'r {
+        var view: &'r u8 = borrow['r](x);
+        if copy(flag) { view = borrow['r](x); } else {}
+        x = 2u8;
+        return copy(*view);
+    }
+}";
+    reject(source, "B002", "x");
+    let diagnostics = check_source(source);
+    assert_eq!(diagnostics.items.len(), 1);
+    let diagnostic = &diagnostics.items[0];
+    let expected = source
+        .match_indices("borrow['r](x)")
+        .map(|(start, text)| (start, start + text.len(), "shared borrow starts here"))
+        .chain(source.match_indices("*view").map(|(start, text)| {
+            (
+                start,
+                start + text.len(),
+                "this use keeps the borrow active",
+            )
+        }))
+        .collect::<Vec<_>>();
+    let actual = diagnostic
+        .related
+        .iter()
+        .map(|related| (related.span.start, related.span.end, related.message))
+        .collect::<Vec<_>>();
+    assert_eq!(actual, expected);
+
+    let report = diagnostics.report("src/main.ak", source);
+    assert_eq!(
+        report["diagnostics"][0]["related"],
+        serde_json::json!(expected
+            .into_iter()
+            .map(|(start, end, message)| serde_json::json!({
+                "path": "src/main.ak",
+                "start": start,
+                "end": end,
+                "message": message,
+            }))
+            .collect::<Vec<_>>())
+    );
+}
+
+#[test]
+fn reports_the_use_that_holds_an_exclusive_borrow() {
+    for (body, conflict, use_site) in [
+        ("loop { *view = 2u8; x = 3u8; continue; }", "x", "*view"),
+        (
+            "return pair['r](move(view), borrow['r](x));",
+            "borrow['r](x)",
+            "move(view)",
+        ),
+    ] {
+        let source = format!(
+            "fn pair['r](a: &'r mut u8, b: &'r u8) -> u8 {{ return copy(*b); }}
+             fn f() -> u8 {{
+                 var x: u8 = 1u8;
+                 region 'r {{ let view: &'r mut u8 = borrow_mut['r](x); {body} }}
+             }}"
+        );
+        reject(&source, "B002", conflict);
+        let diagnostics = check_source(&source);
+        assert_eq!(diagnostics.items.len(), 1);
+        let related = diagnostics.items[0]
+            .related
+            .iter()
+            .map(|related| {
+                (
+                    &source[related.span.start..related.span.end],
+                    related.message,
+                )
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(
+            related,
+            [
+                ("borrow_mut['r](x)", "exclusive borrow starts here"),
+                (use_site, "this use keeps the borrow active"),
+            ]
+        );
+    }
+}
+
+#[test]
 fn checks_return_reference_provenance() {
     accept("fn f['r](left: &'r u8, right: &'r u8) -> &'r u8 from(left, right) { var view: &'r u8 = copy(left); if true { view = copy(right); } else {} return copy(view); }");
     reject("fn f['r](left: &'r u8, right: &'r u8) -> &'r u8 from(left) { var view: &'r u8 = copy(left); if true { view = copy(right); } else {} return copy(view); }", "B001", "copy(view)");
@@ -290,6 +448,14 @@ fn rejects_compile_fail_fixtures() {
         "E001",
         "forward()",
     );
+}
+
+#[test]
+fn formats_local_inference_and_short_enum_patterns() {
+    let spaced = "fn f(x: Status)->u8{let y=x;match y{. Byte(n){return n;} . End{return 0u8;}}}";
+    let canonical = "fn f(x: Status) -> u8 {\n    let y = x;\n    match y {\n        .Byte(n) {\n            return n;\n        }\n        .End {\n            return 0u8;\n        }\n    }\n}\n";
+    assert_eq!(format_source(spaced).unwrap(), canonical);
+    assert_eq!(format_source(canonical).unwrap(), canonical);
 }
 
 #[test]
