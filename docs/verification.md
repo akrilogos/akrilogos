@@ -51,7 +51,7 @@ The initial version reserves the following rule IDs. Each one identifies an acce
 | `T003` | Control flow follows return and jump rules | Explicit returns on all paths that can exit a `unit` function | Falling through the end of a function or using `break` outside a loop |
 | `T004` | Each `match` variant belongs to the enum being matched and appears exactly once, with a payload binding that matches its definition | Handling both `Byte(value)` and `Eof` | Omitting `Eof`, duplicating an arm, or omitting a payload binding |
 | `C001` | A native executable has a valid entry point | `fn main() -> unit` or `fn main() -> u32` | Missing `main` or using a signature that violates the entry point contract |
-| `C002` | Imports use supported C signatures, symbols, and targets | Importing a C function returning `u32` in a Linux x86-64 build | Using a mutable reference parameter in a C declaration or declaring the same C symbol twice |
+| `C002` | Imports use supported C signatures, symbols, and targets | Importing a C function returning `u32` in a Linux x86-64 or arm64 build | Using a mutable reference parameter in a C declaration or declaring the same C symbol twice |
 | `C003` | Calls to C declarations require an explicit unsafe expression | Calling a C declaration inside `unsafe { … }` with the correct effects | Calling a C declaration directly with only the `foreign` effect |
 | `O001` | An owned value can be moved out only once, and its binding must be readable | Moving an owned value out of a parameter and returning it | Moving from the same binding twice or copying an owned value |
 | `O002` | An owned binding holds no old resource when written | Explicitly filling a `var` after moving out its old value | Overwriting a `var` that still holds a resource |

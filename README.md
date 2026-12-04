@@ -85,7 +85,7 @@ The current backend supports core scalars, local variables, control flow, cross-
 
 ### Calling C Libraries
 
-The Linux x86-64 prototype supports C function declarations using `extern "c" fn`. Calls to these declarations require an explicit `unsafe { expr }` and the `foreign` effect. Native builds can use `--c-source <path>` multiple times to compile adapters and use `--link-lib <name>` to link libraries from the system search paths. Paths are relative to the current working directory. Supply the library name as it would appear after the `-l` linker option.
+64-bit Linux x86-64 or arm64 and macOS x86-64 or arm64 support C function declarations using `extern "c" fn`. Calls to these declarations require an explicit `unsafe { expr }` and the `foreign` effect. Native builds can use `--c-source <path>` multiple times to compile adapters and use `--link-lib <name>` to link libraries from the system search paths. Paths are relative to the current working directory. Supply the library name as it would appear after the `-l` linker option.
 
 After installing the zlib development headers and library, build and run the CRC-32 example from the repository root. The program checks the results for empty input and for the byte `a` and exits with status 0 on success.
 
@@ -98,7 +98,7 @@ The example passes a single byte through a read-only borrow. The C adapter uses 
 
 ## Standard Library
 
-Use `use std::<module>::<function>;` to import from the standard library bundled with the compiler. For example, `use std::num::min_u32;` brings `min_u32` into the current file. On Linux x86-64, `build` automatically links the native libraries required by imported standard library modules.
+Use `use std::<module>::<function>;` to import from the standard library bundled with the compiler. For example, `use std::num::min_u32;` brings `min_u32` into the current file. On supported 64-bit Linux and macOS targets, `build` automatically links the native libraries required by imported standard library modules.
 
 | Module | Interface |
 | --- | --- |
@@ -121,7 +121,7 @@ Use `use std::<module>::<function>;` to import from the standard library bundled
 
 ## Bootstrapping Experiment
 
-Bootstrapping starts with a lexer written in Akrilogos. The Rust compiler implementation builds it. The lexer uses the standard library to buffer input, scan bytes, and write tokens. On Linux x86-64, build the lexer with Clang and then feed it its own source code.
+Bootstrapping starts with a lexer written in Akrilogos. The Rust compiler implementation builds it. The lexer uses the standard library to buffer input, scan bytes, and write tokens. On Linux x86-64 or arm64, build the lexer with Clang and then feed it its own source code.
 
 ```bash
 cargo build

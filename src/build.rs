@@ -695,8 +695,16 @@ fn read['r, T: Copy](view: &'r T) -> T {
 
     #[test]
     #[cfg(all(
-        target_os = "linux",
-        target_arch = "x86_64",
+        any(
+            all(
+                target_os = "linux",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            ),
+            all(
+                target_os = "macos",
+                any(target_arch = "x86_64", target_arch = "aarch64")
+            )
+        ),
         target_pointer_width = "64"
     ))]
     fn calls_c_symbols_from_native_builds() {
@@ -758,7 +766,10 @@ uint32_t test_bridge_check(uint64_t wide, size_t length, const uint8_t *byte) {
     }
 
     #[test]
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
     fn prints_utf8_literals_and_reports_flush_failure() {
         if let Err(error) = Command::new("clang").arg("--version").output() {
             assert_eq!(error.kind(), ErrorKind::NotFound);
@@ -830,7 +841,10 @@ fn main(output: own Stdout, error: own Stderr) -> u32 effects(block, foreign, io
     }
 
     #[test]
-    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
     fn bootstrap_lexer_matches_the_rust_lexer() {
         use akrilogos::{
             diagnostics::Diagnostics,

@@ -1,6 +1,6 @@
 # Mutable Byte Views
 
-Mutable byte views give Akrilogos code indexed access to the initialized bytes of a borrowed `ByteBuffer` on Linux x86-64. A checked split divides an exclusive view into two views that can be used together. [Core borrowing model](language-core.md#borrowing-and-lifetimes) · [Buffer interface](../stdlib/README.md#stdbytes)
+Mutable byte views give Akrilogos code indexed access to the initialized bytes of a borrowed `ByteBuffer` on Linux x86-64 or arm64. A checked split divides an exclusive view into two views that can be used together. [Core borrowing model](language-core.md#borrowing-and-lifetimes) · [Buffer interface](../stdlib/README.md#stdbytes)
 
 ## Operations
 
@@ -77,7 +77,7 @@ Lower indexing to a length comparison followed by a direct byte load or store on
 
 Permit LLVM to remove an indexed check when a dominating fact proves the index in range on every path to the access. For example, a loop with an index starting at zero, advanced once per iteration after a successful `index < len` comparison, establishes the needed range for that view. Keep the observable out-of-bounds result wherever the optimizer cannot establish the condition. Disjointness from a split applies to the two derived byte ranges. The initial lowering can omit LLVM alias metadata. Any later metadata must respect the proven access ranges and LLVM scopes.
 
-Imported Akrilogos functions expose view permission and lifetime in their parameter types. On Linux x86-64, the internal LLVM call passes a `{ ptr, i32 }` view value. The aggregate has size 16, alignment 8, and member offsets 0 and 8. The prototype regenerates callers and callees together. When per-module artifacts are implemented, their dependency fingerprints must include the view parameter layout and calling convention. [Module interfaces](modules-and-abi.md) · [Artifact dependencies](build-and-cache.md)
+Imported Akrilogos functions expose view permission and lifetime in their parameter types. On Linux x86-64 or arm64, the internal LLVM call passes a `{ ptr, i32 }` view value. The aggregate has size 16, alignment 8, and member offsets 0 and 8. The prototype regenerates callers and callees together. When per-module artifacts are implemented, their dependency fingerprints must include the view parameter layout and calling convention. [Module interfaces](modules-and-abi.md) · [Artifact dependencies](build-and-cache.md)
 
 ## Acceptance Cases
 

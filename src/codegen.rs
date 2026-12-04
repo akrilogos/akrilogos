@@ -94,15 +94,23 @@ fn compile_module(
     for (index, function) in functions.definitions.iter().enumerate() {
         if function.body.is_none() {
             if !cfg!(all(
-                target_os = "linux",
-                target_arch = "x86_64",
-                target_pointer_width = "64"
+                target_pointer_width = "64",
+                any(
+                    all(
+                        target_os = "linux",
+                        any(target_arch = "x86_64", target_arch = "aarch64")
+                    ),
+                    all(
+                        target_os = "macos",
+                        any(target_arch = "x86_64", target_arch = "aarch64")
+                    )
+                )
             )) {
                 return Err(Diagnostics {
                     items: vec![Diagnostic::error(
                         function.span,
                         "C002",
-                        "C ABI imports currently target Linux x86-64",
+                        "C ABI imports currently target Linux x86-64 or arm64 and macOS x86-64 or arm64",
                     )],
                 });
             }

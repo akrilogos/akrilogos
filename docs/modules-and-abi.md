@@ -26,11 +26,11 @@ Opaque types cross module boundaries only through handles or pointers with fully
 
 Native code in the prototype represents a payload-free enum with a 32-bit tag and an enum with a payload using a 32-bit tag and a 64-bit payload. Tags are numbered from zero in variant declaration order. Reordering variants causes code that depends on the layout to be regenerated with the program. C imports use the types specified in the next section.
 
-An Akrilogos parameter of type `&'r mut [u8]` exposes exclusive permission and lifetime `'r` in its source signature. On Linux x86-64, its layout entry is a pointer and a `u32` count passed by value as a `{ ptr, i32 }` aggregate using LLVM's default calling convention. C imports cannot declare view parameters or results. [Mutable byte views](mutable-byte-views.md#native-lowering)
+An Akrilogos parameter of type `&'r mut [u8]` exposes exclusive permission and lifetime `'r` in its source signature. On Linux x86-64 or arm64, its layout entry is a pointer and a `u32` count passed by value as a `{ ptr, i32 }` aggregate using LLVM's default calling convention. C imports cannot declare view parameters or results. [Mutable byte views](mutable-byte-views.md#native-lowering)
 
 ## C Imports
 
-On Linux x86-64, the prototype uses the target's C calling convention. Akrilogos `u32`, `u64`, and `usize` correspond to C `uint32_t`, `uint64_t`, and `size_t`, respectively. Akrilogos `f32` and `f64` correspond to C `float` and `double`. An Akrilogos return type of `unit` corresponds to C `void`. An `&'r u8` corresponds to `const uint8_t *`, with one readable byte guaranteed for the duration of the call.
+On 64-bit Linux x86-64 or arm64 and macOS x86-64 or arm64, the prototype uses the target's C calling convention. Akrilogos `u32`, `u64`, and `usize` correspond to C `uint32_t`, `uint64_t`, and `size_t`, respectively. Akrilogos `f32` and `f64` correspond to C `float` and `double`. An Akrilogos return type of `unit` corresponds to C `void`. An `&'r u8` corresponds to `const uint8_t *`, with one readable byte guaranteed for the duration of the call.
 
 Binding authors must match the C declaration to the target symbol's actual signature. The C implementation or adapter may read only the promised object range, must honor the shared borrow's read-only permission, and must stop using the pointer when it returns. The declared upper bound on effects must cover the implementation's behavior. Akrilogos checks the caller's types, borrows, and effects and requires an explicit `unsafe { expr }` around raw C calls. Native integration tests verify the calling convention and data transfer on both sides. [C import syntax](syntax.md#c-imports)
 
