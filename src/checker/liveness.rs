@@ -78,7 +78,12 @@ impl<'a> Liveness<'a> {
                     let after_match = std::mem::take(&mut live);
                     for arm in arms {
                         let mut before_arm = self.block(&arm.body, after_match.clone(), targets);
-                        for binding in arm.bindings.iter().flatten() {
+                        for binding in arm
+                            .patterns
+                            .iter()
+                            .filter_map(|pattern| pattern.bindings.as_ref())
+                            .flatten()
+                        {
                             before_arm.remove(binding.as_str());
                         }
                         merge_uses(&mut live, before_arm);
@@ -121,7 +126,16 @@ impl<'a> Liveness<'a> {
 
     fn expr(&mut self, expr: &'a Expr, live: &mut LiveBindings<'a>) {
         match &expr.kind {
-            ExprKind::Unsafe(value) => self.expr(value, live),
+            ExprKind::Unsafe(value) | ExprKind::Not(value) => self.expr(value, live),
+            ExprKind::Conditional {
+                condition, yes, no, ..
+            } => {
+                let mut yes_live = live.clone();
+                self.expr(yes, &mut yes_live);
+                self.expr(no, live);
+                merge_uses(live, yes_live);
+                self.expr(condition, live);
+            }
             ExprKind::Copy(place) => {
                 live.insert(&place.name, place.span);
                 self.before_access.insert(place.span, live.clone());

@@ -99,6 +99,82 @@ fn checks_syntax_names_and_literal_ranges() {
 }
 
 #[test]
+fn checks_typed_integer_bases_and_digit_separators() {
+    accept("fn f() -> u8 { return 0b1111_1111u8; }");
+    accept("fn f() -> u16 { return 0o17_7777u16; }");
+    accept("fn f() -> u64 { return 0xFFFF_FFFF_FFFF_FFFFu64; }");
+    accept("fn f() -> usize { return 4_294_967_295usize; }");
+    for literal in [
+        "0x100u8",
+        "0x1_0000_0000usize",
+        "0x1_0000_0000_0000_0000u64",
+    ] {
+        reject(
+            &format!("fn f() -> unit {{ let x = {literal}; return; }}"),
+            "T001",
+            literal,
+        );
+    }
+    for literal in [
+        "0b102u8", "0o8u8", "0x_u8", "0xff_u8", "0_1u8", "1__0u8", "1_0f32",
+    ] {
+        reject(
+            &format!("fn f() -> unit {{ let x = {literal}; return; }}"),
+            "S001",
+            literal,
+        );
+    }
+}
+
+#[test]
+fn checks_short_returns_dereferences_and_trailing_commas() {
+    accept(
+        "enum Status { Byte(u8), End, }
+         fn read['r,](reference: &'r mut u8,) -> u8 {
+             *reference = 1u8;
+             return *reference;
+         }
+         fn use_status(status: Status,) -> unit {
+             match status { .Byte(byte,) { return; } .End { return; } }
+         }",
+    );
+    reject("fn f() -> u8 { return; }", "T001", "return");
+    reject("fn f(x: u8) -> u8 { return *x; }", "T001", "*x");
+    reject(
+        "fn f() -> u8 { var x = 1u8; region 'r { let r = borrow['r](x); x = 2u8; return *r; } }",
+        "B002",
+        "x",
+    );
+    reject("fn f(,) -> unit { return; }", "S001", ",");
+    reject("fn f(x: u8,,) -> unit { return; }", "S001", ",");
+}
+
+#[test]
+fn formats_multiline_strings_without_changing_their_value() {
+    use crate::{
+        diagnostics::Diagnostics,
+        lexer::{lex, TokenKind},
+    };
+
+    let original = "fn f()->Str{return \\\\你好 // raw  \r\n \t\\\\\"\\n\"\r\\\\\n;}";
+    let canonical =
+        "fn f() -> Str {\n    return\n        \\\\你好 // raw  \n        \\\\\"\\n\"\n        \\\\\n    ;\n}\n";
+    assert_eq!(format_source(original).unwrap(), canonical);
+    assert_eq!(format_source(canonical).unwrap(), canonical);
+    assert_eq!(
+        lex(canonical, &mut Diagnostics::default())
+            .into_iter()
+            .find_map(|token| match token.kind {
+                TokenKind::MultilineString(text) => Some(text),
+                _ => None,
+            })
+            .unwrap(),
+        "你好 // raw  \n\"\\n\"\n"
+    );
+    accept(canonical);
+}
+
+#[test]
 fn checks_local_inference_and_bare_reads() {
     accept("fn f(x: own Item) -> own Item { let local = move(x); return move(local); }");
     reject("fn f(x: own Item) -> own Item { return x; }", "O001", "x");
@@ -127,6 +203,80 @@ fn checks_local_inference_and_bare_reads() {
         "B002",
         "x",
     );
+}
+
+#[test]
+fn checks_value_branches_and_short_circuit_paths() {
+    accept("fn f(a: bool, b: bool) -> u8 { return if !(a and b) or b { 1u8 } else { 2u8 }; }");
+    accept("fn and(or: bool) -> bool { return or; }");
+    reject("fn f() -> bool { return true and 1u8; }", "T001", "1u8");
+    reject("fn f() -> bool { return !1u8; }", "T001", "1u8");
+    reject(
+        "fn f() -> u32 { return if true { 1u32 } else { false }; }",
+        "T001",
+        "false",
+    );
+    reject(
+        r#"fn f() -> Str { return if true { "a" } else { "b" }; }"#,
+        "T001",
+        r#""a""#,
+    );
+    reject(
+        "fn side() -> bool effects(io) { return true; } fn f() -> bool { return false and side(); }",
+        "E001",
+        "side()",
+    );
+    reject(
+        "fn take(x: own Item) -> bool { return take(move(x)); } fn f(flag: bool, x: own Item) -> bool { return flag or take(move(x)); }",
+        "O004",
+        "flag or take(move(x))",
+    );
+    accept(
+        "fn take(x: own Item) -> bool { return take(move(x)); } fn f(flag: bool, x: own Item) -> bool { return if flag { take(move(x)) } else { take(move(x)) }; }",
+    );
+    accept(
+        "fn read['r](r: &'r u8) -> bool { return true; } fn f(flag: bool) -> bool { var x = 1u8; region 'r { let r = borrow['r](x); return if flag { read['r](r) } else { false }; } }",
+    );
+    reject(
+        "fn read['r](r: &'r u8) -> bool { return true; } fn f(flag: bool) -> bool { var x = 1u8; region 'r { let r = borrow['r](x); x = 2u8; return flag and read['r](r); } }",
+        "B002",
+        "x",
+    );
+}
+
+#[test]
+fn checks_each_pattern_in_a_grouped_match_arm() {
+    let declaration = "enum Status { Value(u8), Eof, Error }";
+    let program = |arms| format!("{declaration} fn f(s: Status) -> u8 {{ match s {{ {arms} }} }}");
+    accept(&program(
+        ".Value(n) { return n; } .Eof, Status::Error { return 0u8; }",
+    ));
+    reject(
+        &program(".Value(n) { return n; } .Eof, .Eof { return 0u8; }"),
+        "T004",
+        ".Eof",
+    );
+    reject(
+        &program(".Value(n), .Eof { return 1u8; } .Error { return 0u8; }"),
+        "T004",
+        ".Value(n)",
+    );
+    let arms = ".Eof, .Error { return 0u8; }";
+    reject(&program(arms), "T004", &format!("match s {{ {arms} }}"));
+}
+
+#[test]
+fn formats_only_lists_with_trailing_commas_as_multiline() {
+    let original = "enum K{A,B,} fn f[T:Copy,](x:T,)->bool{\nreturn if !(true and false) {g(\n// keep\nh(x,x), true,)}else{false};}";
+    let canonical = concat!(
+        "enum K {\n    A,\n    B,\n}\n\n",
+        "fn f[\n    T: Copy,\n](\n    x: T,\n) -> bool {\n",
+        "    return if !(true and false) { g(\n",
+        "            // keep\n            h(x, x),\n            true,\n",
+        "        ) } else { false };\n}\n",
+    );
+    assert_eq!(format_source(original).unwrap(), canonical);
+    assert_eq!(format_source(canonical).unwrap(), canonical);
 }
 
 #[test]

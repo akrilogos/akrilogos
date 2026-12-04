@@ -7,6 +7,7 @@ pub enum TokenKind {
     Integer { digits: String, ty: String },
     Float { number: String, ty: &'static str },
     StringLiteral(String),
+    MultilineString(String),
     Keyword(&'static str),
     Symbol(char),
     Arrow,
@@ -117,8 +118,12 @@ pub(crate) fn lex_with_comments(
                 TokenKind::CAbi
             }
             b'"' => scan_string(source, &mut pos),
+            b'\\' if bytes.get(pos) == Some(&b'\\') => {
+                pos += 1;
+                scan_multiline_string(source, &mut pos)
+            }
             b'(' | b')' | b'{' | b'}' | b'[' | b']' | b':' | b';' | b',' | b'.' | b'=' | b'&'
-            | b'*' => TokenKind::Symbol(char::from(byte)),
+            | b'*' | b'!' => TokenKind::Symbol(char::from(byte)),
             b'0'..=b'9' => scan_number(source, start, &mut pos),
             b'-' if bytes.get(pos).is_some_and(u8::is_ascii_digit) => {
                 scan_number(source, start, &mut pos)
@@ -175,14 +180,33 @@ pub(crate) fn lex_with_comments(
 fn scan_number(source: &str, start: usize, pos: &mut usize) -> TokenKind {
     let bytes = source.as_bytes();
     let negative = bytes[start] == b'-';
+    let digits_start = start + usize::from(negative);
+    if let Some(radix) = integer_radix(&source[digits_start..]) {
+        *pos = digits_start + 2;
+        let valid = scan_integer_digits(bytes, pos, radix);
+        let suffix = *pos;
+        scan_suffix(bytes, pos);
+        if !negative && valid && INTEGER_TYPES.contains(&&source[suffix..*pos]) {
+            return integer_token(&source[start..suffix], &source[suffix..*pos]);
+        }
+        return TokenKind::Invalid;
+    }
+
     scan_digits(bytes, pos);
+    let separated = bytes.get(*pos) == Some(&b'_');
+    let valid_integer = if separated {
+        *pos = digits_start;
+        scan_integer_digits(bytes, pos, 10)
+    } else {
+        true
+    };
     let integer_end = *pos;
-    let mut valid_float = true;
+    let mut valid_float = !separated;
     if bytes.get(*pos) == Some(&b'.') {
         *pos += 1;
         let fraction = *pos;
         scan_digits(bytes, pos);
-        valid_float = *pos > fraction;
+        valid_float &= *pos > fraction;
     }
     if matches!(bytes.get(*pos), Some(b'e' | b'E')) {
         *pos += 1;
@@ -194,9 +218,7 @@ fn scan_number(source: &str, start: usize, pos: &mut usize) -> TokenKind {
         valid_float &= *pos > exponent;
     }
     let suffix = *pos;
-    while bytes.get(*pos).is_some_and(|byte| ident_continue(*byte)) {
-        *pos += 1;
-    }
+    scan_suffix(bytes, pos);
     let ty = &source[suffix..*pos];
     let number = &source[start..suffix];
     if let Some(&ty) = FLOAT_TYPES.iter().find(|&&candidate| candidate == ty) {
@@ -209,15 +231,62 @@ fn scan_number(source: &str, start: usize, pos: &mut usize) -> TokenKind {
     }
     if !negative
         && suffix == integer_end
+        && valid_integer
         && (number.len() == 1 || !number.starts_with('0'))
         && INTEGER_TYPES.contains(&ty)
     {
-        TokenKind::Integer {
-            digits: number.into(),
-            ty: ty.into(),
-        }
+        integer_token(number, ty)
     } else {
         TokenKind::Invalid
+    }
+}
+
+fn integer_radix(number: &str) -> Option<u32> {
+    match number.as_bytes() {
+        [b'0', b'b', ..] => Some(2),
+        [b'0', b'o', ..] => Some(8),
+        [b'0', b'x', ..] => Some(16),
+        _ => None,
+    }
+}
+
+pub(crate) fn integer_value(digits: &str) -> Result<u64, std::num::ParseIntError> {
+    if let Some(radix) = integer_radix(digits) {
+        u64::from_str_radix(&digits[2..], radix)
+    } else {
+        digits.parse()
+    }
+}
+
+fn integer_token(number: &str, ty: &str) -> TokenKind {
+    let mut digits = number.to_owned();
+    digits.retain(|ch| ch != '_');
+    TokenKind::Integer {
+        digits,
+        ty: ty.into(),
+    }
+}
+
+fn scan_integer_digits(bytes: &[u8], pos: &mut usize, radix: u32) -> bool {
+    let mut valid = true;
+    let mut previous_was_digit = false;
+    while let Some(&byte) = bytes.get(*pos) {
+        if char::from(byte).is_digit(radix) {
+            previous_was_digit = true;
+        } else if byte == b'_' {
+            valid &= previous_was_digit;
+            previous_was_digit = false;
+        } else {
+            break;
+        }
+        *pos += 1;
+    }
+    valid && previous_was_digit
+}
+
+fn scan_suffix(bytes: &[u8], pos: &mut usize) {
+    while bytes.get(*pos).is_some_and(|byte| ident_continue(*byte)) {
+        *pos += 1;
     }
 }
 
@@ -225,6 +294,31 @@ fn scan_digits(bytes: &[u8], pos: &mut usize) {
     while bytes.get(*pos).is_some_and(u8::is_ascii_digit) {
         *pos += 1;
     }
+}
+
+fn scan_multiline_string(source: &str, pos: &mut usize) -> TokenKind {
+    let mut text = String::new();
+    loop {
+        let line = &source[*pos..];
+        let end = line.find(['\r', '\n']).unwrap_or(line.len());
+        text.push_str(&line[..end]);
+        *pos += end;
+
+        let rest = &line[end..];
+        let Some(next_line) = rest
+            .strip_prefix("\r\n")
+            .or_else(|| rest.strip_prefix(['\r', '\n']))
+        else {
+            break;
+        };
+        let next_line = next_line.trim_start_matches([' ', '\t']);
+        let Some(content) = next_line.strip_prefix(r"\\") else {
+            break;
+        };
+        text.push('\n');
+        *pos = source.len() - content.len();
+    }
+    TokenKind::MultilineString(text)
 }
 
 fn scan_string(source: &str, pos: &mut usize) -> TokenKind {

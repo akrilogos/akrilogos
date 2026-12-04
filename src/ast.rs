@@ -179,10 +179,16 @@ pub enum Stmt {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct MatchArm {
+    pub patterns: Vec<MatchPattern>,
+    pub body: Block,
+    pub span: Span,
+}
+
+#[derive(Clone, Debug, Deserialize, Serialize)]
+pub struct MatchPattern {
     pub qualifier: MatchQualifier,
     pub variant: String,
     pub bindings: Option<Vec<String>>,
-    pub body: Block,
     pub span: Span,
 }
 
@@ -252,6 +258,13 @@ pub enum ExprKind {
     StringLiteral(String),
     Bool(bool),
     Unit,
+    Not(Box<Expr>),
+    Conditional {
+        logical: bool,
+        condition: Box<Expr>,
+        yes: Box<Expr>,
+        no: Box<Expr>,
+    },
 }
 
 type FloatTypeName = &'static str;

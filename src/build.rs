@@ -767,6 +767,54 @@ fn read['r, T: Copy](view: &'r T) -> T {
     }
 
     #[test]
+    fn runs_short_circuit_and_grouped_match_in_native_builds() {
+        if let Err(error) = Command::new("clang").arg("--version").output() {
+            assert_eq!(error.kind(), ErrorKind::NotFound);
+            return;
+        }
+        let dir = BuildDir::new(&env::temp_dir()).unwrap();
+        let source = dir.0.join("branches.ak");
+        fs::write(
+            &source,
+            r#"enum Tag { First, Second, Other(u32), }
+
+fn mark['r](count: &'r mut u32) -> bool {
+    *count = add_wrapping_u32(*count, 1u32);
+    return true;
+}
+
+fn score(tag: Tag) -> u32 {
+    match tag {
+        .First, Tag::Second { return 20u32; }
+        .Other(value) { return value; }
+    }
+}
+
+fn main() -> u32 {
+    var count = 0u32;
+    region 'r {
+        let a = false and mark['r](borrow_mut['r](count));
+        let b = true or mark['r](borrow_mut['r](count));
+        let c = !a and (b and mark['r](borrow_mut['r](count)));
+        let d = true or false and mark['r](borrow_mut['r](count));
+        let one = if c and d { if b { score(Tag::First) } else { 0u32 } } else { 0u32 };
+        let two = if a { 0u32 } else if b { score(Tag::Second) } else { 0u32 };
+        return add_wrapping_u32(add_wrapping_u32(one, two), add_wrapping_u32(count, score(Tag::Other(1u32))));
+    }
+}
+"#,
+        )
+        .unwrap();
+        let executable = default_output(&source, CompileMode::Executable);
+        for options in [vec![], vec!["--release".into()]] {
+            let mut args = vec![source.to_str().unwrap().into()];
+            args.extend(options);
+            assert_eq!(run(&args), Ok(0));
+            assert_eq!(Command::new(&executable).status().unwrap().code(), Some(42));
+        }
+    }
+
+    #[test]
     #[cfg(all(
         any(
             all(
@@ -949,9 +997,11 @@ fn main(output: own Stdout, error: own Stderr) -> u32 effects(block, foreign, io
             .collect::<String>();
         let lexical_edges = concat!(
             "0u8 1u16 2u32 3u64 4usize 00u8 0 55 12u32x 12_U32 1U8 256u8 ",
+            "0b1010_0101u8 0o755u16 0xDeAd_BeEfu32 9_999usize 0_0u8 0b102u8 0o9u8 ",
+            "0xu8 0x_ffu8 0xff_u8 10__00u32 12_u32 -0xffu8 0Xffu8 1_0.5f32 ",
             "0f32 -0.0f64 1.25f64 -0.03e+2f32 12e-3f64 1E5f32 1.f64 1e-f32 -5u32 3f32x ",
             "3usizeusize _ _r Upper9 borrow_mu borrow_mutated 'borrow_other 'ok '0 ",
-            "( ) { } [ ] : ; , . .Byte = & * -> - > :: ::: \"c\" \"C\" / + \0 \x0b \x0c é 零 🦀\u{feff}",
+            "( ) { } [ ] : ; , . .Byte = & * ! and or -> - > :: ::: \"c\" \"C\" / + \0 \x0b \x0c é 零 🦀\u{feff}",
         );
         let across_buffer_growth = format!("//{}\nnext 42u32", "🦀".repeat(3_000));
         for source in [
@@ -962,6 +1012,8 @@ fn main(output: own Stdout, error: own Stderr) -> u32 effects(block, foreign, io
             lexical_edges,
             r#""" "你好，世界！🦀" "// \" \\ \0 \t \r \n" "bad\🦀" "#,
             "\"unterminated\\\nnext \"raw\r\nnext",
+            "\\\\你好 // raw  \r\n \t\\\\\"\\n\"\r\\\\\n;\n\\\\EOF",
+            "\\\\first\n\n\\\\second\n// comment\n\\\\third\n\\",
             "//零\r//\r\n// end🦀",
             "\"c",
             "'",
@@ -1006,7 +1058,7 @@ fn main(output: own Stdout, error: own Stderr) -> u32 effects(block, foreign, io
                     TokenKind::PathSeparator => 6,
                     TokenKind::Invalid => 7,
                     TokenKind::CAbi => 8,
-                    TokenKind::StringLiteral(_) => 10,
+                    TokenKind::StringLiteral(_) | TokenKind::MultilineString(_) => 10,
                     TokenKind::Symbol(symbol) => u32::from(symbol),
                 };
                 expected.push(format!("{kind} {} {}", token.span.start, token.span.end));

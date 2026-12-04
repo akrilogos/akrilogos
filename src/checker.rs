@@ -4,7 +4,7 @@ use crate::{
     ast::*,
     diagnostics::{Diagnostic, Diagnostics, Span},
     incremental::{key, Interfaces, Key, TaskKind},
-    lexer::{FLOAT_TYPES, INTEGER_TYPES},
+    lexer::{integer_value, FLOAT_TYPES, INTEGER_TYPES},
     project::Functions,
     IncrementalCache,
 };
@@ -800,62 +800,82 @@ impl FunctionCheck<'_> {
         let mut seen = BTreeSet::new();
         let mut flow = Flow::default();
         for arm in arms {
-            let ty = match &arm.qualifier {
-                MatchQualifier::Inferred => &decl.name,
-                MatchQualifier::Explicit(ty)
-                    if self.functions.find_enum(self.function.span.file, ty) == Some(id) =>
-                {
-                    ty
-                }
-                _ => {
+            let grouped = arm.patterns.len() > 1;
+            let mut branch = env.clone();
+            for pattern in &arm.patterns {
+                let pattern_span = if grouped { pattern.span } else { arm.span };
+                let ty = match &pattern.qualifier {
+                    MatchQualifier::Inferred => &decl.name,
+                    MatchQualifier::Explicit(ty)
+                        if self.functions.find_enum(self.function.span.file, ty) == Some(id) =>
+                    {
+                        ty
+                    }
+                    _ => {
+                        self.error(
+                            pattern_span,
+                            "T004",
+                            format!("expected a variant of `{}`", decl.name),
+                        );
+                        continue;
+                    }
+                };
+                let Some(variant) = decl
+                    .variants
+                    .iter()
+                    .find(|variant| variant.name == pattern.variant)
+                else {
                     self.error(
-                        arm.span,
+                        pattern_span,
                         "T004",
-                        format!("expected a variant of `{}`", decl.name),
+                        format!("unknown variant `{ty}::{}`", pattern.variant),
+                    );
+                    continue;
+                };
+                if !seen.insert(&variant.name) {
+                    self.error(
+                        pattern_span,
+                        "T004",
+                        format!("duplicate match arm `{ty}::{}`", pattern.variant),
+                    );
+                }
+                if grouped && (variant.payload.is_some() || pattern.bindings.is_some()) {
+                    self.error(
+                        pattern_span,
+                        "T004",
+                        "grouped match patterns require variants without payloads",
                     );
                     continue;
                 }
-            };
-            let Some(variant) = decl
-                .variants
-                .iter()
-                .find(|variant| variant.name == arm.variant)
-            else {
-                self.error(
-                    arm.span,
-                    "T004",
-                    format!("unknown variant `{ty}::{}`", arm.variant),
-                );
-                continue;
-            };
-            if !seen.insert(&variant.name) {
-                self.error(
-                    arm.span,
-                    "T004",
-                    format!("duplicate match arm `{ty}::{}`", arm.variant),
-                );
-            }
-            let mut branch = env.clone();
-            match (&variant.payload, arm.bindings.as_deref()) {
-                (Some(ty), Some([binding])) if !env.bindings.contains_key(binding) => {
-                    branch.depth += 1;
-                    Self::bind(
-                        &mut branch,
-                        binding,
-                        plain(ty),
-                        false,
-                        false,
-                        Some(Value::new(plain(ty))),
-                    );
-                    branch.depth -= 1;
+                match (&variant.payload, pattern.bindings.as_deref()) {
+                    (Some(ty), Some([binding])) if !env.bindings.contains_key(binding) => {
+                        branch.depth += 1;
+                        Self::bind(
+                            &mut branch,
+                            binding,
+                            plain(ty),
+                            false,
+                            false,
+                            Some(Value::new(plain(ty))),
+                        );
+                        branch.depth -= 1;
+                    }
+                    (Some(_), Some([binding])) => {
+                        self.error(
+                            pattern_span,
+                            "N001",
+                            format!("duplicate binding `{binding}`"),
+                        );
+                    }
+                    (Some(_), _) | (None, Some(_)) => {
+                        self.error(
+                            pattern_span,
+                            "T004",
+                            "pattern must match the variant payload",
+                        );
+                    }
+                    (None, None) => {}
                 }
-                (Some(_), Some([binding])) => {
-                    self.error(arm.span, "N001", format!("duplicate binding `{binding}`"));
-                }
-                (Some(_), _) | (None, Some(_)) => {
-                    self.error(arm.span, "T004", "pattern must match the variant payload");
-                }
-                (None, None) => {}
             }
             self.merge_arm(&mut flow, arm, branch, loop_depth, reachable);
         }
@@ -902,10 +922,14 @@ impl FunctionCheck<'_> {
         let mut flow = Flow::default();
         for arm in arms {
             let mut branch = env.clone();
+            let [pattern] = arm.patterns.as_slice() else {
+                self.error(arm.span, "T004", "split arms require a single pattern");
+                continue;
+            };
             match (
-                &arm.qualifier,
-                arm.variant.as_str(),
-                arm.bindings.as_deref(),
+                &pattern.qualifier,
+                pattern.variant.as_str(),
+                pattern.bindings.as_deref(),
             ) {
                 (MatchQualifier::Bare, "Split", Some([left, right])) if left != right => {
                     if let Some(source) = &source {
@@ -943,11 +967,11 @@ impl FunctionCheck<'_> {
                     continue;
                 }
             }
-            if !seen.insert(arm.variant.as_str()) {
+            if !seen.insert(pattern.variant.as_str()) {
                 self.error(
                     arm.span,
                     "T004",
-                    format!("duplicate split arm `{}`", arm.variant),
+                    format!("duplicate split arm `{}`", pattern.variant),
                 );
             }
             if source.is_some() {
@@ -1145,6 +1169,45 @@ impl FunctionCheck<'_> {
                 self.in_unsafe = enclosing;
                 result
             }
+            ExprKind::Not(value) => {
+                let info = self.expr(env, value, reachable)?;
+                self.require(&info, &plain("bool"), value.span)
+                    .then(|| Value::new(plain("bool")))
+            }
+            ExprKind::Conditional {
+                logical,
+                condition,
+                yes,
+                no,
+            } => {
+                if let Some(info) = self.expr(env, condition, reachable) {
+                    self.require(&info, &plain("bool"), condition.span);
+                }
+                let mut yes_env = env.clone();
+                let yes_info = self.expr(&mut yes_env, yes, reachable);
+                let no_info = self.expr(env, no, reachable);
+                let mut joined = Some(yes_env);
+                self.merge(&mut joined, Some(std::mem::take(env)), span, reachable);
+                *env = joined.unwrap();
+
+                let (yes_info, no_info) = (yes_info?, no_info?);
+                if *logical {
+                    let ty = plain("bool");
+                    let yes_valid = self.require(&yes_info, &ty, yes.span);
+                    let no_valid = self.require(&no_info, &ty, no.span);
+                    return (yes_valid && no_valid).then(|| Value::new(ty));
+                }
+                if !matches!(&yes_info.ty, Type::Plain(name) if scalar(name)) {
+                    self.error(
+                        yes.span,
+                        "T001",
+                        "if expression branches require scalar values",
+                    );
+                    return None;
+                }
+                self.require(&no_info, &yes_info.ty, no.span)
+                    .then(|| Value::new(yes_info.ty))
+            }
             ExprKind::ThreadEntry(name) => {
                 let Some(index) = self.functions.find(self.function.span.file, name) else {
                     self.error(span, "N001", format!("unknown function `{name}`"));
@@ -1181,7 +1244,7 @@ impl FunctionCheck<'_> {
                     },
                     _ => u64::MAX,
                 };
-                if !digits.parse::<u64>().is_ok_and(|number| number <= max) {
+                if !integer_value(digits).is_ok_and(|number| number <= max) {
                     self.error(
                         span,
                         "T001",

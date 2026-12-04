@@ -10,7 +10,7 @@ use crate::{
     checker::{check_functions, CheckOptions, ScalarBits, ScalarOperator},
     diagnostics::{Diagnostic, Diagnostics, Span},
     incremental::{Interfaces, Key, TaskKind},
-    lexer::{FLOAT_TYPES, INTEGER_TYPES},
+    lexer::{integer_value, FLOAT_TYPES, INTEGER_TYPES},
     parse_source,
     project::Functions,
     IncrementalCache,
@@ -500,7 +500,14 @@ fn float_integer_type(ty: IrType) -> Option<IrType> {
 fn collect_borrowed_names<'a>(block: &'a Block, names: &mut BTreeSet<&'a str>) {
     fn visit_expr<'a>(expr: &'a Expr, names: &mut BTreeSet<&'a str>) {
         match &expr.kind {
-            ExprKind::Unsafe(value) => visit_expr(value, names),
+            ExprKind::Unsafe(value) | ExprKind::Not(value) => visit_expr(value, names),
+            ExprKind::Conditional {
+                condition, yes, no, ..
+            } => {
+                visit_expr(condition, names);
+                visit_expr(yes, names);
+                visit_expr(no, names);
+            }
             ExprKind::Borrow { name, .. } => {
                 names.insert(name);
             }
@@ -580,6 +587,7 @@ struct FunctionIr<'a, 'm> {
     body: String,
     next_value: usize,
     next_label: usize,
+    current_label: usize,
 }
 
 impl<'a, 'm> FunctionIr<'a, 'm> {
@@ -605,6 +613,7 @@ impl<'a, 'm> FunctionIr<'a, 'm> {
             body: String::new(),
             next_value: 0,
             next_label: 0,
+            current_label: 0,
         }
     }
 
@@ -775,6 +784,7 @@ impl<'a, 'm> FunctionIr<'a, 'm> {
     }
 
     fn label(&mut self, label: usize) {
+        self.current_label = label;
         writeln!(self.body, "bb{label}:").unwrap();
     }
 
@@ -918,19 +928,24 @@ impl<'a, 'm> FunctionIr<'a, 'm> {
         writeln!(self.body, "  switch i32 {tag}, label %bb{invalid} [").unwrap();
         let mut branches = Vec::new();
         for arm in arms {
-            let index = variant_index(decl, &arm.variant);
             let label = self.fresh_label();
-            writeln!(self.body, "    i32 {index}, label %bb{label}").unwrap();
-            branches.push((arm, &decl.variants[index], label));
+            for pattern in &arm.patterns {
+                let index = variant_index(decl, &pattern.variant);
+                writeln!(self.body, "    i32 {index}, label %bb{label}").unwrap();
+            }
+            branches.push((arm, label));
         }
         writeln!(self.body, "  ]").unwrap();
         self.label(invalid);
         writeln!(self.body, "  unreachable").unwrap();
         let mut falls_through = false;
-        for (arm, variant, label) in branches {
+        for (arm, label) in branches {
             self.label(label);
             self.scopes.push(BTreeMap::new());
-            if let (Some([binding]), Some(payload)) = (arm.bindings.as_deref(), &variant.payload) {
+            let pattern = &arm.patterns[0];
+            if let Some([binding]) = pattern.bindings.as_deref() {
+                let variant = &decl.variants[variant_index(decl, &pattern.variant)];
+                let payload = variant.payload.as_deref().unwrap();
                 let ty = scalar_type(payload);
                 let payload = self.instruction(
                     "i64",
@@ -986,8 +1001,11 @@ impl<'a, 'm> FunctionIr<'a, 'm> {
         );
         let left = self.make_view(data, at);
         let right = self.make_view(right_data, right_length);
-        let success_arm = arms.iter().find(|arm| arm.variant == "Split").unwrap();
-        let [left_name, right_name] = success_arm.bindings.as_deref().unwrap() else {
+        let success_arm = arms
+            .iter()
+            .find(|arm| arm.patterns[0].variant == "Split")
+            .unwrap();
+        let [left_name, right_name] = success_arm.patterns[0].bindings.as_deref().unwrap() else {
             unreachable!()
         };
         self.scopes.push(BTreeMap::new());
@@ -1002,7 +1020,7 @@ impl<'a, 'm> FunctionIr<'a, 'm> {
         self.label(failure);
         let failure_arm = arms
             .iter()
-            .find(|arm| arm.variant == "OutOfBounds")
+            .find(|arm| arm.patterns[0].variant == "OutOfBounds")
             .unwrap();
         let no = self.block(&failure_arm.body);
         if no {
@@ -1055,6 +1073,38 @@ impl<'a, 'm> FunctionIr<'a, 'm> {
     fn expr(&mut self, expr: &'a Expr) -> Value {
         match &expr.kind {
             ExprKind::Unsafe(value) => self.expr(value),
+            ExprKind::Not(value) => {
+                let value = self.expr(value);
+                self.instruction("i1", format_args!("xor i1 {}, true", value.operand))
+            }
+            ExprKind::Conditional {
+                condition, yes, no, ..
+            } => {
+                let condition = self.expr(condition);
+                let yes_label = self.fresh_label();
+                let no_label = self.fresh_label();
+                let join = self.fresh_label();
+                self.branch(&condition, yes_label, no_label);
+
+                self.label(yes_label);
+                let yes = self.expr(yes);
+                let yes_end = self.current_label;
+                self.jump(join);
+
+                self.label(no_label);
+                let no = self.expr(no);
+                let no_end = self.current_label;
+                self.jump(join);
+
+                self.label(join);
+                self.instruction(
+                    yes.ty,
+                    format_args!(
+                        "phi {} [ {}, %bb{yes_end} ], [ {}, %bb{no_end} ]",
+                        yes.ty, yes.operand, no.operand
+                    ),
+                )
+            }
             ExprKind::ThreadEntry(name) => {
                 let function = self
                     .module
@@ -1110,7 +1160,9 @@ impl<'a, 'm> FunctionIr<'a, 'm> {
                 )
                 .with_kind(kind)
             }
-            ExprKind::Integer { digits, ty } => Value::new(scalar_type(ty), digits.clone()),
+            ExprKind::Integer { digits, ty } => {
+                Value::constant(scalar_type(ty), integer_value(digits).unwrap())
+            }
             ExprKind::Float { number, ty } => {
                 Value::constant(scalar_type(ty), finite_float_bits(number, ty).unwrap())
             }
@@ -1123,7 +1175,7 @@ impl<'a, 'm> FunctionIr<'a, 'm> {
     fn compile_time_value(&self, expr: &Expr) -> u64 {
         match &expr.kind {
             ExprKind::Unsafe(value) => self.compile_time_value(value),
-            ExprKind::Integer { digits, .. } => digits.parse().unwrap(),
+            ExprKind::Integer { digits, .. } => integer_value(digits).unwrap(),
             ExprKind::Float { number, ty } => finite_float_bits(number, ty).unwrap(),
             ExprKind::Bool(value) => u64::from(*value),
             ExprKind::Copy(place) => self.constants[place.name.as_str()],

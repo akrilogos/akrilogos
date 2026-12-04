@@ -1,3 +1,5 @@
+use std::collections::BTreeSet;
+
 use crate::{
     ast::*,
     diagnostics::{Diagnostic, Diagnostics, Span},
@@ -10,6 +12,14 @@ pub struct Parser<'a> {
     pos: usize,
     diagnostics: &'a mut Diagnostics,
     needs_std_bytes: bool,
+    format: Option<&'a mut FormatHints>,
+}
+
+#[derive(Default)]
+pub(crate) struct FormatHints {
+    pub multiline_lists: BTreeSet<usize>,
+    pub groups: BTreeSet<usize>,
+    pub expression_braces: BTreeSet<usize>,
 }
 
 impl<'a> Parser<'a> {
@@ -19,7 +29,13 @@ impl<'a> Parser<'a> {
             pos: 0,
             diagnostics,
             needs_std_bytes: false,
+            format: None,
         }
+    }
+
+    pub(crate) fn with_format_hints(mut self, format: &'a mut FormatHints) -> Self {
+        self.format = Some(format);
+        self
     }
 
     fn peek(&self) -> &TokenKind {
@@ -106,6 +122,7 @@ impl<'a> Parser<'a> {
         allow_empty: bool,
         mut item: impl FnMut(&mut Self) -> Option<T>,
     ) -> Option<Vec<T>> {
+        let open = self.tokens[self.pos - 1].span.start;
         let mut values = Vec::new();
         if allow_empty && self.eat(TokenKind::Symbol(end)) {
             return Some(values);
@@ -114,6 +131,12 @@ impl<'a> Parser<'a> {
             values.push(item(self)?);
             if !self.eat(TokenKind::Symbol(',')) {
                 break;
+            }
+            if self.eat(TokenKind::Symbol(end)) {
+                if let Some(format) = &mut self.format {
+                    format.multiline_lists.insert(open);
+                }
+                return Some(values);
             }
         }
         self.symbol(end)?;
@@ -393,7 +416,15 @@ impl<'a> Parser<'a> {
             }
             TokenKind::Keyword("return") => {
                 self.bump();
-                Stmt::Return(self.expr()?, start)
+                let value = if *self.peek() == TokenKind::Symbol(';') {
+                    Expr {
+                        kind: ExprKind::Unit,
+                        span: start,
+                    }
+                } else {
+                    self.expr()?
+                };
+                Stmt::Return(value, start)
             }
             TokenKind::Keyword("break" | "continue") => {
                 if *self.bump() == TokenKind::Keyword("break") {
@@ -469,7 +500,12 @@ impl<'a> Parser<'a> {
                     span: start,
                 });
             }
-            TokenKind::Symbol('*') => self.assignment()?,
+            TokenKind::Symbol('*')
+                if matches!(self.tokens[self.pos + 1].kind, TokenKind::Ident(_))
+                    && self.tokens[self.pos + 2].kind == TokenKind::Symbol('=') =>
+            {
+                self.assignment()?
+            }
             TokenKind::Ident(_) if self.tokens[self.pos + 1].kind == TokenKind::Symbol('=') => {
                 self.assignment()?
             }
@@ -480,6 +516,19 @@ impl<'a> Parser<'a> {
     }
 
     fn match_arm(&mut self) -> Option<MatchArm> {
+        let start = self.span();
+        let mut patterns = vec![self.match_pattern()?];
+        while self.eat(TokenKind::Symbol(',')) {
+            patterns.push(self.match_pattern()?);
+        }
+        Some(MatchArm {
+            patterns,
+            body: self.block()?,
+            span: self.since(start),
+        })
+    }
+
+    fn match_pattern(&mut self) -> Option<MatchPattern> {
         let start = self.span();
         let inferred = self.eat(TokenKind::Symbol('.'));
         let name = self.ident()?;
@@ -495,11 +544,10 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
-        Some(MatchArm {
+        Some(MatchPattern {
             qualifier,
             variant,
             bindings,
-            body: self.block()?,
             span: self.since(start),
         })
     }
@@ -551,14 +599,83 @@ impl<'a> Parser<'a> {
     }
 
     fn expr(&mut self) -> Option<Expr> {
+        self.logical_expr(false)
+    }
+
+    fn logical_expr(&mut self, conjunction: bool) -> Option<Expr> {
+        let start = self.span();
+        let operand = |parser: &mut Self| {
+            if conjunction {
+                parser.primary_expr()
+            } else {
+                parser.logical_expr(true)
+            }
+        };
+        let mut left = operand(self)?;
+        let operator = if conjunction { "and" } else { "or" };
+        while matches!(self.peek(), TokenKind::Ident(name) if name == operator) {
+            let operator_span = self.span();
+            self.bump();
+            let right = operand(self)?;
+            let constant = Expr {
+                kind: ExprKind::Bool(!conjunction),
+                span: operator_span,
+            };
+            let (yes, no) = if conjunction {
+                (right, constant)
+            } else {
+                (constant, right)
+            };
+            left = Expr {
+                kind: ExprKind::Conditional {
+                    logical: true,
+                    condition: Box::new(left),
+                    yes: Box::new(yes),
+                    no: Box::new(no),
+                },
+                span: self.since(start),
+            };
+        }
+        Some(left)
+    }
+
+    fn primary_expr(&mut self) -> Option<Expr> {
         let start = self.span();
         let kind = match self.peek() {
+            TokenKind::Symbol('!') => {
+                self.bump();
+                ExprKind::Not(Box::new(self.primary_expr()?))
+            }
+            TokenKind::Symbol('(') => {
+                if let Some(format) = &mut self.format {
+                    format.groups.insert(start.start);
+                }
+                self.bump();
+                let value = self.expr()?;
+                self.symbol(')')?;
+                return Some(value);
+            }
+            TokenKind::Keyword("if") => {
+                self.bump();
+                let condition = self.expr()?;
+                let yes = self.braced_expr()?;
+                self.expect(TokenKind::Keyword("else"), "else")?;
+                let no = if *self.peek() == TokenKind::Keyword("if") {
+                    self.primary_expr()?
+                } else {
+                    self.braced_expr()?
+                };
+                ExprKind::Conditional {
+                    logical: false,
+                    condition: Box::new(condition),
+                    yes: Box::new(yes),
+                    no: Box::new(no),
+                }
+            }
+            TokenKind::Symbol('*') => ExprKind::Copy(self.place()?),
             TokenKind::Keyword("unsafe") => {
                 self.bump();
-                self.symbol('{')?;
-                let value = self.expr()?;
-                self.symbol('}')?;
-                ExprKind::Unsafe(Box::new(value))
+                ExprKind::Unsafe(Box::new(self.braced_expr()?))
             }
             TokenKind::Symbol('&') => {
                 self.bump();
@@ -635,14 +752,17 @@ impl<'a> Parser<'a> {
                     args,
                 }
             }
-            TokenKind::Integer { .. } | TokenKind::Float { .. } | TokenKind::StringLiteral(_) => {
-                match self.take_kind() {
-                    TokenKind::Integer { digits, ty } => ExprKind::Integer { digits, ty },
-                    TokenKind::Float { number, ty } => ExprKind::Float { number, ty },
-                    TokenKind::StringLiteral(text) => ExprKind::StringLiteral(text),
-                    _ => unreachable!(),
+            TokenKind::Integer { .. }
+            | TokenKind::Float { .. }
+            | TokenKind::StringLiteral(_)
+            | TokenKind::MultilineString(_) => match self.take_kind() {
+                TokenKind::Integer { digits, ty } => ExprKind::Integer { digits, ty },
+                TokenKind::Float { number, ty } => ExprKind::Float { number, ty },
+                TokenKind::StringLiteral(text) | TokenKind::MultilineString(text) => {
+                    ExprKind::StringLiteral(text)
                 }
-            }
+                _ => unreachable!(),
+            },
             TokenKind::CAbi => {
                 self.bump();
                 ExprKind::StringLiteral("c".into())
@@ -660,5 +780,16 @@ impl<'a> Parser<'a> {
             kind,
             span: self.since(start),
         })
+    }
+
+    fn braced_expr(&mut self) -> Option<Expr> {
+        let open = self.span().start;
+        self.symbol('{')?;
+        if let Some(format) = &mut self.format {
+            format.expression_braces.insert(open);
+        }
+        let value = self.expr()?;
+        self.symbol('}')?;
+        Some(value)
     }
 }
