@@ -503,7 +503,7 @@ fn object_fingerprint(ir: &str, release: bool, pthread: bool) -> Option<String> 
         .ok()?;
     let driver = std::str::from_utf8(&probe.stderr).ok()?;
     if !probe.status.success()
-        || !driver.starts_with("clang version ")
+        || !crate::native_adapter::has_clang_version_banner(driver)
         || driver.contains("Configuration file:")
         || driver.contains("warning:")
         || driver.contains("error:")

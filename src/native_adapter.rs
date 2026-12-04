@@ -14,6 +14,14 @@ pub(crate) fn optimization_flag(release: bool) -> &'static str {
 
 pub(crate) const COMPILER_ENV: &[&str] = &["CPATH", "C_INCLUDE_PATH", "CCC_OVERRIDE_OPTIONS"];
 
+#[cfg(target_os = "linux")]
+pub(crate) fn has_clang_version_banner(output: &str) -> bool {
+    // Distribution builds can prepend their vendor name on the first line.
+    output.lines().next().is_some_and(|banner| {
+        banner.starts_with("clang version ") || banner.contains(" clang version ")
+    })
+}
+
 pub(crate) fn adapter_clang(directory: &Path, release: bool, pthread: bool) -> Command {
     let mut clang = Command::new("clang");
     clang.current_dir(directory);
@@ -72,7 +80,7 @@ pub(crate) fn fingerprint(
         .ok()?;
     let driver = std::str::from_utf8(&probe.stderr).ok()?;
     if !probe.status.success()
-        || !driver.starts_with("clang version ")
+        || !has_clang_version_banner(driver)
         || driver.contains("Configuration file:")
         || driver.contains("warning:")
     {
@@ -107,4 +115,22 @@ pub(crate) fn fingerprint(
     _dependency: impl FnMut(&Path),
 ) -> Option<Fingerprint> {
     None
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+    use super::has_clang_version_banner;
+
+    #[test]
+    fn recognizes_clang_version_banners_with_vendor_prefixes() {
+        assert!(has_clang_version_banner(
+            "clang version 23.1.5\nTarget: x86_64-pc-linux-gnu"
+        ));
+        assert!(has_clang_version_banner(
+            "Ubuntu clang version 18.1.3 (1ubuntu1)"
+        ));
+        assert!(!has_clang_version_banner(
+            "gcc version 14.2\nclang version 18.1.3"
+        ));
+    }
 }

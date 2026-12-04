@@ -12,6 +12,8 @@ use akrilogos::{IncrementalCache, Project};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
+use crate::native_adapter::has_clang_version_banner;
+
 type Digest32 = [u8; 32];
 
 pub(super) struct BuildCache {
@@ -79,7 +81,7 @@ impl BuildCache {
             .ok()?;
         let recipe = std::str::from_utf8(&probe.stderr).ok()?;
         if !probe.status.success()
-            || !recipe.starts_with("clang version ")
+            || !has_clang_version_banner(recipe)
             || recipe.contains("Configuration file:")
             || recipe.contains("warning:")
             || recipe.contains("error:")
