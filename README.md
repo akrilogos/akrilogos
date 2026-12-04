@@ -108,6 +108,7 @@ Use `use std::<module>::<function>;` to import from the standard library bundled
 | `std::mem` | Swapping or replacing `Copy` values through exclusive borrows |
 | `std::bytes` | Explicit allocators, reusable byte buffers, byte and subsequence search, bulk appends, and endian-aware integer encoding |
 | `std::base64` | Standard padded Base64 encoding and strict decoding |
+| `std::crypto` | SHA-256, SHA-512, HMAC-SHA-256, secure random bytes, and timing-safe byte comparison |
 | `std::unicode` | UTF-8 validation, code point counting, scalar iteration, and scalar encoding |
 | `std::fmt` | Checked unsigned integer parsing and formatting in bases 2 through 36 |
 | `std::http` | HTTP/1.x message parsing, HTTP/1.1 formatting, and TCP client and server interfaces |

@@ -233,6 +233,9 @@ pub(super) fn build(options: BuildOptions, emit_llvm: bool) -> Result<Option<Pat
     if project.needs_libm() && !libraries.iter().any(|library| library == "m") {
         clang.arg("-lm");
     }
+    if project.needs_libcrypto() && !libraries.iter().any(|library| library == "crypto") {
+        clang.arg("-lcrypto");
+    }
     clang.arg("-o").arg(&executable);
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     let trace = build_cache.as_ref().filter(|build_cache| {

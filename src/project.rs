@@ -484,6 +484,10 @@ impl Project {
         self.standard_modules.contains_key("math")
     }
 
+    pub fn needs_libcrypto(&self) -> bool {
+        self.standard_modules.contains_key("crypto")
+    }
+
     pub fn report<E>(
         &self,
         diagnostics: &Diagnostics,
@@ -514,6 +518,10 @@ fn standard_module(name: &str) -> Option<StandardModule> {
     let (source, native_sources) = match name {
         "ascii" => (include_str!("../stdlib/ascii.ak"), &[][..]),
         "base64" => (include_str!("../stdlib/base64.ak"), RUNTIME),
+        "crypto" => (
+            include_str!("../stdlib/crypto.ak"),
+            &[IO, ("std-crypto.c", include_str!("../stdlib/crypto.c"))][..],
+        ),
         "fmt" => (include_str!("../stdlib/fmt.ak"), RUNTIME),
         "fs" => (include_str!("../stdlib/fs.ak"), RUNTIME),
         "http" => (

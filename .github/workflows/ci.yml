@@ -17,6 +17,11 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
+      - name: Configure OpenSSL
+        run: |
+          openssl_prefix=$(brew --prefix openssl@3)
+          echo "CPATH=$openssl_prefix/include" >> "$GITHUB_ENV"
+          echo "LIBRARY_PATH=$openssl_prefix/lib" >> "$GITHUB_ENV"
       - name: Test
         run: |
           clang --version
@@ -34,6 +39,8 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
+      - name: Install OpenSSL development files
+        run: sudo apt-get update && sudo apt-get install -y libssl-dev
       - name: Test
         run: |
           clang --version
@@ -82,6 +89,8 @@ jobs:
       - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
         with:
           persist-credentials: false
+      - name: Install OpenSSL development files
+        run: sudo apt-get update && sudo apt-get install -y libssl-dev
       - name: Test
         run: |
           clang --version

@@ -197,6 +197,24 @@ Range interfaces use `offset` and `count` to specify a byte range. An empty rang
 
 `encode(destination, allocator, source, offset, count)` and `decode(destination, allocator, source, offset, count)` append the converted byte range to the destination. Both use the standard padded RFC 4648 alphabet. Decoding requires canonical padding and rejects whitespace and nonzero padding bits. Both return `Base64Result` with variants `Complete`, `OutOfBounds`, `InvalidEncoding` (decode), `LimitExceeded`, and `AllocationFailed`. Failure preserves the destination and a valid empty range appends nothing. Both declare `allocate` and `foreign`.
 
+## `std::crypto`
+
+Import functions with paths such as `use std::crypto::sha256;`. Native builds that import this module require OpenSSL 3 or newer headers and `libcrypto`, which `ak build` links automatically. For an OpenSSL installation outside the default Clang search paths, set `CPATH` to its include directory and `LIBRARY_PATH` to its library directory.
+
+| Function | Result |
+| --- | --- |
+| `sha256(destination, allocator, source, offset, count)` | Appends the 32 raw bytes of the SHA-256 digest |
+| `sha512(destination, allocator, source, offset, count)` | Appends the 64 raw bytes of the SHA-512 digest |
+| `hmac_sha256(destination, allocator, source, offset, count, key, key_offset, key_count)` | Appends the 32 raw bytes of an HMAC-SHA-256 tag |
+| `append_random(destination, allocator, count)` | Appends `count` bytes from OpenSSL's cryptographically secure random generator |
+| `timing_safe_equal(left, left_offset, right, right_offset, count)` | Returns `std::bytes::ByteRangeComparison`. For valid ranges, the comparison takes time independent of the byte values for a given `count` |
+
+The append functions take an exclusive `ByteBuffer` borrow and a shared `Allocator` borrow. Input buffers and HMAC keys use shared `ByteBuffer` borrows. Each range must fit within the initialized length of its buffer. An empty range may start at the end of the buffer.
+
+The append functions return `CryptoResult::Complete` on success. Errors preserve the destination's length and bytes. `OutOfBounds` indicates an invalid input range, `LimitExceeded` indicates that the resulting buffer length would exceed `u32`, `AllocationFailed` indicates an allocator failure, and `BackendError` indicates that OpenSSL could not complete the operation.
+
+The hash and HMAC functions require `effects(allocate, foreign)`. Random generation requires `effects(allocate, block, foreign, io, nondeterministic)`. The timing-safe comparison requires `effects(foreign)`.
+
 ## `std::unicode`
 
 `utf8_validate(buffer, offset, count) -> ValidateUtf8` returns `Valid`, `InvalidUtf8(u32)`, or `OutOfBounds`. `utf8_count(buffer, offset, count) -> CountUtf8` returns `Count(u32)` on success and has the same failure variants. `InvalidUtf8` carries the absolute offset where the malformed or incomplete sequence starts. A valid empty range has zero code points. Both declare `foreign`.
