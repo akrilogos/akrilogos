@@ -154,6 +154,10 @@ Output may be buffered. Check the return value of `flush_output`, `flush_error`,
 
 If standard output is connected to a pipe whose read end is closed, writes and flushes follow the process's `SIGPIPE` handling policy. The default policy terminates the process. If the process ignores the signal, write failures are reported through return values.
 
+## `std::compress`
+
+`Format` selects the zlib-wrapped DEFLATE stream, raw DEFLATE stream, or gzip stream. `compress` appends a compressed byte range to a destination buffer. `decompress` appends decoded bytes and takes a maximum output length. Both return `Result`, with `Complete`, `InvalidRange`, `InvalidData`, `LimitExceeded`, and `AllocationFailed` variants. Native builds using this module link the system zlib library.
+
 ## `std::bytes`
 
 `Allocator` and `ByteBuffer` are opaque resources. A program holds them with `own`, accesses them through explicit borrows, and consumes the owned values with the corresponding release functions.

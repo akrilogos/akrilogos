@@ -484,6 +484,10 @@ impl Project {
         self.standard_modules.contains_key("math")
     }
 
+    pub fn needs_zlib(&self) -> bool {
+        self.standard_modules.contains_key("compress")
+    }
+
     pub fn needs_libcrypto(&self) -> bool {
         self.standard_modules.contains_key("crypto")
     }
@@ -514,6 +518,7 @@ struct StandardModule {
 
 fn standard_module(name: &str) -> Option<StandardModule> {
     const IO: (&str, &str) = ("std-io.c", include_str!("../stdlib/io.c"));
+    const COMPRESS: (&str, &str) = ("std-compress.c", include_str!("../stdlib/compress.c"));
     const RUNTIME: &[(&str, &str)] = &[IO];
     let (source, native_sources) = match name {
         "ascii" => (include_str!("../stdlib/ascii.ak"), &[][..]),
@@ -531,6 +536,7 @@ fn standard_module(name: &str) -> Option<StandardModule> {
         "io" => (include_str!("../stdlib/io.ak"), RUNTIME),
         "bytes" => (include_str!("../stdlib/bytes.ak"), RUNTIME),
         "collections" => (include_str!("../stdlib/collections.ak"), RUNTIME),
+        "compress" => (include_str!("../stdlib/compress.ak"), &[IO, COMPRESS][..]),
         "math" => (
             include_str!("../stdlib/math.ak"),
             &[("std-math.c", include_str!("../stdlib/math.c"))][..],

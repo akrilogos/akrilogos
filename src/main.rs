@@ -57,7 +57,7 @@ enum Command {
         options: BuildOptions,
 
         /// Emit textual LLVM IR instead of an executable
-        #[arg(long, conflicts_with_all = ["release", "c_sources", "libraries"])]
+        #[arg(long, conflicts_with_all = ["release", "c_sources", "libraries", "target"])]
         emit_llvm: bool,
     },
     /// Build and run a package or source file
@@ -107,6 +107,10 @@ struct BuildOptions {
     /// Build with optimizations
     #[arg(long)]
     release: bool,
+
+    /// Compile for a supported LLVM target triple
+    #[arg(long, value_name = "TRIPLE")]
+    target: Option<String>,
 
     /// Compile and link a C source file (repeatable)
     #[arg(long = "c-source", value_name = "PATH")]

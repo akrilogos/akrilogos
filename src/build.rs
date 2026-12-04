@@ -22,6 +22,15 @@ type NativeAdapter = (&'static str, bool, bool, Fingerprint, &'static [u8]);
 const NATIVE_ADAPTERS: &[NativeAdapter] = include!(concat!(env!("OUT_DIR"), "/native_adapters.rs"));
 
 pub(super) fn run(options: BuildOptions, args: Vec<OsString>) -> Result<i32, String> {
+    if options
+        .target
+        .as_deref()
+        .map(parse_target)
+        .transpose()?
+        .is_some_and(|target| target.triple != host_target())
+    {
+        return Err("`ak run` cannot execute a cross-compiled target".into());
+    }
     let Some(output) = build(options, false)? else {
         return Ok(1);
     };
@@ -46,12 +55,16 @@ pub(super) fn build(options: BuildOptions, emit_llvm: bool) -> Result<Option<Pat
     let BuildOptions {
         input,
         release,
+        target,
         c_sources,
         libraries,
         no_incremental,
         timings,
         output,
     } = options;
+    let target = target.as_deref().map(parse_target).transpose()?;
+    let host_target = host_target();
+    let cross_target = target.is_some_and(|target| target.triple != host_target);
     let mut timings = BuildTimings::new(timings);
     let mode = if emit_llvm {
         CompileMode::Module
@@ -64,7 +77,11 @@ pub(super) fn build(options: BuildOptions, emit_llvm: bool) -> Result<Option<Pat
         (Some(path), _) => path,
         (None, Some(package)) => {
             let profile = if release { "release" } else { "debug" };
-            let directory = package.root().join("target").join(profile);
+            let mut directory = package.root().join("target");
+            if let Some(target) = target {
+                directory.push(target.triple);
+            }
+            let directory = directory.join(profile);
             directory.join(format!("{}{}", package.name, output_suffix(mode)))
         }
         (None, None) => default_output(&source, mode),
@@ -77,57 +94,59 @@ pub(super) fn build(options: BuildOptions, emit_llvm: bool) -> Result<Option<Pat
     timings.phase("build setup");
 
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    let build_cache =
-        if cache.is_some() && !emit_llvm && c_sources.is_empty() && libraries.is_empty() {
-            let build_cache =
-                crate::build_cache::BuildCache::probe(clang_command(release, false), release);
-            timings.phase("Clang driver probe");
-            let manifest_output = package.as_ref().is_some_and(|package| {
-                output
-                    .canonicalize()
-                    .ok()
-                    .zip(package.manifest.canonicalize().ok())
-                    .is_some_and(|(output, manifest)| output == manifest)
-            });
-            let artifact = build_cache
-                .as_ref()
-                .zip(cache.as_ref())
-                .filter(|_| !manifest_output)
-                .and_then(|(build_cache, cache)| build_cache.read(cache, &output));
-            timings.phase("executable cache lookup");
-            if let Some(artifact) = artifact {
-                use std::os::unix::fs::PermissionsExt;
+    let build_cache = if target.is_none()
+        && cache.is_some()
+        && !emit_llvm
+        && c_sources.is_empty()
+        && libraries.is_empty()
+    {
+        let build_cache =
+            crate::build_cache::BuildCache::probe(clang_command(release, false, None), release);
+        timings.phase("Clang driver probe");
+        let manifest_output = package.as_ref().is_some_and(|package| {
+            output
+                .canonicalize()
+                .ok()
+                .zip(package.manifest.canonicalize().ok())
+                .is_some_and(|(output, manifest)| output == manifest)
+        });
+        let artifact = build_cache
+            .as_ref()
+            .zip(cache.as_ref())
+            .filter(|_| !manifest_output)
+            .and_then(|(build_cache, cache)| build_cache.read(cache, &output));
+        timings.phase("executable cache lookup");
+        if let Some(artifact) = artifact {
+            use std::os::unix::fs::PermissionsExt;
 
-                validate_output(&output)?;
-                let mode = fs::symlink_metadata(&output)
-                    .ok()
-                    .filter(|metadata| metadata.is_file())
-                    .map(|metadata| metadata.permissions().mode() & 0o7777);
-                if mode == Some(artifact.mode)
-                    && fs::read(&output).is_ok_and(|bytes| bytes == artifact.bytes)
-                {
-                    up_to_date(&output, package.as_ref());
-                    timings.phase("existing executable");
-                    return Ok(Some(output));
-                }
-                if create_output_parent {
-                    create_directory(parent)?;
-                }
-                let scratch = BuildDir::new(&resolve(parent)?)?;
-                let path = scratch.0.join("program");
-                fs::write(&path, artifact.bytes)
-                    .and_then(|_| {
-                        fs::set_permissions(&path, fs::Permissions::from_mode(artifact.mode))
-                    })
-                    .map_err(|error| format!("restoring cached executable: {error}"))?;
-                let result = publish_output(&path, output, package.as_ref());
-                timings.phase("restore executable");
-                return result;
+            validate_output(&output)?;
+            let mode = fs::symlink_metadata(&output)
+                .ok()
+                .filter(|metadata| metadata.is_file())
+                .map(|metadata| metadata.permissions().mode() & 0o7777);
+            if mode == Some(artifact.mode)
+                && fs::read(&output).is_ok_and(|bytes| bytes == artifact.bytes)
+            {
+                up_to_date(&output, package.as_ref());
+                timings.phase("existing executable");
+                return Ok(Some(output));
             }
-            build_cache
-        } else {
-            None
-        };
+            if create_output_parent {
+                create_directory(parent)?;
+            }
+            let scratch = BuildDir::new(&resolve(parent)?)?;
+            let path = scratch.0.join("program");
+            fs::write(&path, artifact.bytes)
+                .and_then(|_| fs::set_permissions(&path, fs::Permissions::from_mode(artifact.mode)))
+                .map_err(|error| format!("restoring cached executable: {error}"))?;
+            let result = publish_output(&path, output, package.as_ref());
+            timings.phase("restore executable");
+            return result;
+        }
+        build_cache
+    } else {
+        None
+    };
 
     let project = load_build_sources(&source, cache.as_mut())?;
     timings.phase("source loading and parsing");
@@ -202,18 +221,24 @@ pub(super) fn build(options: BuildOptions, emit_llvm: bool) -> Result<Option<Pat
             .map_err(|error| format!("writing {name}: {error}"))?;
     }
     let pthread = project.needs_pthreads();
-    let precompiled = precompiled_adapters(&scratch.0, &adapters, release, pthread);
+    let zlib = project.needs_zlib();
+    let precompiled = if cross_target {
+        None
+    } else {
+        precompiled_adapters(&scratch.0, &adapters, release, pthread)
+    };
     let executable = scratch
         .0
         .join(format!("program{}", env::consts::EXE_SUFFIX));
     timings.phase("native input preparation");
     let object = cache
         .as_mut()
+        .filter(|_| target.is_none())
         .map(|cache| native_object(cache, &ir_path, &ir, release, pthread, &mut timings))
         .transpose()?
         .flatten();
 
-    let mut clang = clang_command(release, pthread);
+    let mut clang = clang_command(release, pthread, target.map(|target| target.triple));
     if let Some(object) = object {
         clang.arg(object);
     } else {
@@ -232,6 +257,9 @@ pub(super) fn build(options: BuildOptions, emit_llvm: bool) -> Result<Option<Pat
     clang.args(libraries.iter().map(|library| format!("-l{library}")));
     if project.needs_libm() && !libraries.iter().any(|library| library == "m") {
         clang.arg("-lm");
+    }
+    if zlib && !libraries.iter().any(|library| library == "z") {
+        clang.arg("-lz");
     }
     if project.needs_libcrypto() && !libraries.iter().any(|library| library == "crypto") {
         clang.arg("-lcrypto");
@@ -349,8 +377,50 @@ fn publish_output(
     Ok(Some(output))
 }
 
-fn clang_command(release: bool, pthread: bool) -> Command {
+#[derive(Clone, Copy)]
+struct Target {
+    triple: &'static str,
+}
+
+fn parse_target(triple: &str) -> Result<Target, String> {
+    match triple {
+        "x86_64-unknown-linux-gnu" => Ok(Target {
+            triple: "x86_64-unknown-linux-gnu",
+        }),
+        "x86_64-unknown-linux-musl" => Ok(Target {
+            triple: "x86_64-unknown-linux-musl",
+        }),
+        "aarch64-unknown-linux-gnu" => Ok(Target {
+            triple: "aarch64-unknown-linux-gnu",
+        }),
+        "aarch64-unknown-linux-musl" => Ok(Target {
+            triple: "aarch64-unknown-linux-musl",
+        }),
+        "x86_64-apple-darwin" => Ok(Target {
+            triple: "x86_64-apple-darwin",
+        }),
+        "aarch64-apple-darwin" => Ok(Target {
+            triple: "aarch64-apple-darwin",
+        }),
+        _ => Err(format!("unsupported target `{triple}`")),
+    }
+}
+
+fn host_target() -> &'static str {
+    match (env::consts::OS, env::consts::ARCH, env::consts::FAMILY) {
+        ("linux", "x86_64", _) => "x86_64-unknown-linux-gnu",
+        ("linux", "aarch64", _) => "aarch64-unknown-linux-gnu",
+        ("macos", "x86_64", _) => "x86_64-apple-darwin",
+        ("macos", "aarch64", _) => "aarch64-apple-darwin",
+        _ => "unsupported-host",
+    }
+}
+
+fn clang_command(release: bool, pthread: bool, target: Option<&str>) -> Command {
     let mut clang = Command::new("clang");
+    if let Some(target) = target {
+        clang.arg(format!("--target={target}"));
+    }
     if pthread {
         clang.arg("-pthread");
     }
@@ -391,7 +461,7 @@ fn native_object(
     } else {
         let input = fs::File::open(ir_path).map_err(|error| format!("reading LLVM IR: {error}"))?;
         run_clang(
-            clang_command(release, pthread)
+            clang_command(release, pthread, None)
                 .args(["-x", "ir", "-c", "-"])
                 .stdin(input)
                 .arg("-o")
@@ -427,7 +497,7 @@ fn object_fingerprint(ir: &str, release: bool, pthread: bool) -> Option<String> 
     })?;
     // The object recipe reads IR from stdin and differs from this probe only
     // in the output filename.
-    let probe = clang_command(release, pthread)
+    let probe = clang_command(release, pthread, None)
         .args(["-###", "-x", "ir", "-c", "-", "-o", "program.o"])
         .output()
         .ok()?;
