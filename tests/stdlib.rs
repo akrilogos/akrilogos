@@ -14,6 +14,153 @@ fn compiler(directory: &Path) -> Command {
 }
 
 #[test]
+#[cfg(all(
+    any(target_os = "linux", target_os = "macos"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn searches_byte_ranges_backwards_and_matches_their_edges() {
+    use std::fmt::Write as _;
+
+    if Command::new("clang").arg("--version").output().is_err() {
+        return;
+    }
+    let directory = std::env::temp_dir().join(format!(
+        "akrilogos-stdlib-byte-search-{}",
+        std::process::id()
+    ));
+    fs::create_dir(&directory).unwrap();
+    let source = r#"
+use std::bytes::AppendBytes;
+use std::bytes::ByteRangeComparison;
+use std::bytes::FindByte;
+use std::bytes::FindBytes;
+use std::bytes::append_str;
+use std::bytes::empty_byte_buffer;
+use std::bytes::ends_with_bytes;
+use std::bytes::find_last_byte;
+use std::bytes::find_last_bytes;
+use std::bytes::release_allocator;
+use std::bytes::release_byte_buffer;
+use std::bytes::starts_with_bytes;
+use std::bytes::system_allocator;
+use std::num::eq_u32;
+
+fn byte_result(result: FindByte) -> u32 {
+    match result {
+        FindByte::Found(offset) { return copy(offset); }
+        FindByte::NotFound { return 10u32; }
+        FindByte::OutOfBounds { return 11u32; }
+        FindByte::InvalidByte { return 12u32; }
+    }
+}
+
+fn bytes_result(result: FindBytes) -> u32 {
+    match result {
+        FindBytes::Found(offset) { return copy(offset); }
+        FindBytes::NotFound { return 10u32; }
+        FindBytes::OutOfBounds { return 11u32; }
+    }
+}
+
+fn compare_result(result: ByteRangeComparison) -> u32 {
+    match result {
+        ByteRangeComparison::Equal { return 0u32; }
+        ByteRangeComparison::NotEqual { return 1u32; }
+        ByteRangeComparison::OutOfBounds { return 2u32; }
+    }
+}
+
+fn main() -> u32 effects(allocate, foreign, release) {
+    let allocator: own Allocator = system_allocator();
+    var buffer: own ByteBuffer = empty_byte_buffer();
+    let empty: own ByteBuffer = empty_byte_buffer();
+    var status = 0u32;
+    region 'write {
+        match append_str['write, 'write](borrow_mut['write](buffer), borrow['write](allocator), "xaaa\0a\0z") {
+            AppendBytes::Complete {}
+            AppendBytes::OutOfBounds { status = 1u32; }
+            AppendBytes::LimitExceeded { status = 1u32; }
+            AppendBytes::AllocationFailed { status = 1u32; }
+        }
+    }
+    region 'r {
+        let b = borrow['r](buffer);
+        let e = borrow['r](empty);
+        CHECKS
+    }
+    release_byte_buffer(move(empty));
+    release_byte_buffer(move(buffer));
+    release_allocator(move(allocator));
+    return copy(status);
+}
+"#;
+    let mut checks = String::new();
+    for (index, (function, result, args, expected)) in [
+        ("find_last_byte", "byte_result", "b, 1, 5, 97", 5),
+        ("find_last_byte", "byte_result", "b, 1, 5, 0", 4),
+        ("find_last_byte", "byte_result", "b, 0, 8, 120", 0),
+        ("find_last_byte", "byte_result", "e, 0, 0, 0", 10),
+        ("find_last_byte", "byte_result", "b, 1, 2, 0", 10),
+        ("find_last_byte", "byte_result", "b, 1, 2, 256", 12),
+        ("find_last_byte", "byte_result", "b, 8, 1, 256", 11),
+        ("find_last_bytes", "bytes_result", "b, 1, 3, b, 1, 2", 2),
+        ("find_last_bytes", "bytes_result", "b, 1, 6, b, 3, 2", 5),
+        ("find_last_bytes", "bytes_result", "b, 0, 3, b, 0, 2", 0),
+        ("find_last_bytes", "bytes_result", "b, 1, 5, e, 0, 0", 6),
+        ("find_last_bytes", "bytes_result", "e, 0, 0, e, 0, 0", 0),
+        ("find_last_bytes", "bytes_result", "b, 0, 1, b, 1, 2", 10),
+        ("find_last_bytes", "bytes_result", "b, 1, 3, b, 4, 2", 10),
+        (
+            "find_last_bytes",
+            "bytes_result",
+            "b, 8, 4294967295, e, 0, 0",
+            11,
+        ),
+        ("find_last_bytes", "bytes_result", "b, 0, 8, b, 9, 0", 11),
+        ("starts_with_bytes", "compare_result", "b, 4, 3, b, 4, 2", 0),
+        ("starts_with_bytes", "compare_result", "b, 4, 3, b, 5, 2", 1),
+        ("starts_with_bytes", "compare_result", "b, 4, 1, b, 4, 2", 1),
+        ("starts_with_bytes", "compare_result", "e, 0, 0, e, 0, 0", 0),
+        ("starts_with_bytes", "compare_result", "b, 9, 0, e, 0, 0", 2),
+        ("ends_with_bytes", "compare_result", "b, 4, 3, b, 3, 2", 0),
+        ("ends_with_bytes", "compare_result", "b, 4, 3, b, 4, 2", 1),
+        ("ends_with_bytes", "compare_result", "b, 1, 1, b, 4, 2", 1),
+        ("ends_with_bytes", "compare_result", "b, 4, 3, e, 0, 0", 0),
+        ("ends_with_bytes", "compare_result", "b, 4, 3, b, 8, 1", 2),
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        let args = args
+            .split(", ")
+            .map(|arg| match arg {
+                "b" | "e" => format!("copy({arg})"),
+                _ => format!("{arg}u32"),
+            })
+            .collect::<Vec<_>>()
+            .join(", ");
+        let regions = if function == "find_last_byte" {
+            "'r"
+        } else {
+            "'r, 'r"
+        };
+        writeln!(checks,
+            "if eq_u32({result}({function}[{regions}]({args})), {expected}u32) {{}} else {{ status = {}u32; }}",
+            index + 2
+        ).unwrap();
+    }
+    fs::write(directory.join("main.ak"), source.replace("CHECKS", &checks)).unwrap();
+    let built = compiler(&directory)
+        .args(["build", "main.ak", "-o", "program"])
+        .output()
+        .unwrap();
+    assert!(built.status.success(), "{built:?}");
+    let status = Command::new(directory.join("program")).status().unwrap();
+    assert!(status.success(), "{status}");
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn appends_text_and_handles_textual_and_binary_integers() {
     if Command::new("clang").arg("--version").output().is_err() {

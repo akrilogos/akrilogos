@@ -198,14 +198,33 @@ static int valid_range(ByteBuffer *const *slot, uint32_t offset, uint32_t count)
     return offset <= length && count <= length - offset;
 }
 
+static uint32_t compare_byte_ranges(ByteBuffer *const *left, uint32_t left_offset,
+                                    ByteBuffer *const *right, uint32_t right_offset,
+                                    uint32_t count) {
+    return count != 0
+        && memcmp((*left)->bytes + left_offset, (*right)->bytes + right_offset, count) != 0;
+}
+
 uint32_t ak_std_equal_byte_ranges(ByteBuffer *const *left, uint32_t left_offset,
                                  ByteBuffer *const *right, uint32_t right_offset,
                                  uint32_t count) {
     if (!valid_range(left, left_offset, count) || !valid_range(right, right_offset, count)) {
         return 2;
     }
-    return count != 0
-        && memcmp((*left)->bytes + left_offset, (*right)->bytes + right_offset, count) != 0;
+    return compare_byte_ranges(left, left_offset, right, right_offset, count);
+}
+
+uint32_t ak_std_match_byte_edge(ByteBuffer *const *slot, uint32_t offset, uint32_t count,
+                               ByteBuffer *const *needle, uint32_t needle_offset,
+                               uint32_t needle_count, uint32_t suffix) {
+    if (!valid_range(slot, offset, count) || !valid_range(needle, needle_offset, needle_count)) {
+        return 2;
+    }
+    if (needle_count > count) {
+        return 1;
+    }
+    uint32_t start = suffix ? offset + (count - needle_count) : offset;
+    return compare_byte_ranges(slot, start, needle, needle_offset, needle_count);
 }
 
 uint32_t ak_std_find_byte(ByteBuffer *const *slot, uint32_t offset, uint32_t count,
@@ -248,6 +267,49 @@ uint32_t ak_std_find_bytes(ByteBuffer *const *slot, uint32_t offset, uint32_t co
     }
     *found_offset = offset + (uint32_t)(found - start);
     return 0;
+}
+
+uint32_t ak_std_find_last_byte(ByteBuffer *const *slot, uint32_t offset, uint32_t count,
+                              uint32_t byte, uint32_t *found_offset) {
+    if (!valid_range(slot, offset, count)) {
+        return 2;
+    }
+    if (byte > UINT8_MAX) {
+        return 3;
+    }
+    for (uint32_t end = offset + count; end > offset; --end) {
+        if ((*slot)->bytes[end - 1] == byte) {
+            *found_offset = end - 1;
+            return 0;
+        }
+    }
+    return 1;
+}
+
+uint32_t ak_std_find_last_bytes(ByteBuffer *const *slot, uint32_t offset, uint32_t count,
+                               ByteBuffer *const *needle, uint32_t needle_offset,
+                               uint32_t needle_count, uint32_t *found_offset) {
+    if (!valid_range(slot, offset, count) || !valid_range(needle, needle_offset, needle_count)) {
+        return 2;
+    }
+    if (needle_count > count) {
+        return 1;
+    }
+    if (needle_count == 0) {
+        *found_offset = offset + count;
+        return 0;
+    }
+    const uint8_t *haystack = (*slot)->bytes;
+    const uint8_t *pattern = (*needle)->bytes + needle_offset;
+    uint32_t last = needle_count - 1;
+    for (uint32_t end = offset + count; end - offset >= needle_count; --end) {
+        uint32_t start = end - needle_count;
+        if (haystack[end - 1] == pattern[last] && memcmp(haystack + start, pattern, last) == 0) {
+            *found_offset = start;
+            return 0;
+        }
+    }
+    return 1;
 }
 
 static uint32_t write_bytes(FILE *stream, ByteBuffer *const *slot,

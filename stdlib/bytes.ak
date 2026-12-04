@@ -67,13 +67,15 @@ pub enum FindBytes { Found(u32), NotFound, OutOfBounds }
 pub enum AppendBytes { Complete, OutOfBounds, LimitExceeded, AllocationFailed }
 
 extern "c" fn ak_std_equal_byte_ranges['l, 'r](left: &'l ByteBuffer, left_offset: u32, right: &'r ByteBuffer, right_offset: u32, count: u32) -> u32 effects(foreign);
+extern "c" fn ak_std_match_byte_edge['b, 'n](buffer: &'b ByteBuffer, offset: u32, count: u32, needle: &'n ByteBuffer, needle_offset: u32, needle_count: u32, suffix: u32) -> u32 effects(foreign);
 extern "c" fn ak_std_find_byte['b, 'o](buffer: &'b ByteBuffer, offset: u32, count: u32, byte: u32, found_offset: &'o mut u32) -> u32 effects(foreign);
 extern "c" fn ak_std_find_bytes['b, 'n, 'o](buffer: &'b ByteBuffer, offset: u32, count: u32, needle: &'n ByteBuffer, needle_offset: u32, needle_count: u32, found_offset: &'o mut u32) -> u32 effects(foreign);
+extern "c" fn ak_std_find_last_byte['b, 'o](buffer: &'b ByteBuffer, offset: u32, count: u32, byte: u32, found_offset: &'o mut u32) -> u32 effects(foreign);
+extern "c" fn ak_std_find_last_bytes['b, 'n, 'o](buffer: &'b ByteBuffer, offset: u32, count: u32, needle: &'n ByteBuffer, needle_offset: u32, needle_count: u32, found_offset: &'o mut u32) -> u32 effects(foreign);
 extern "c" fn ak_std_append_bytes['d, 'a, 's](destination: &'d mut ByteBuffer, allocator: &'a Allocator, source: &'s ByteBuffer, offset: u32, count: u32) -> u32 effects(allocate, foreign);
 extern "c" fn ak_std_append_str['d, 'a](destination: &'d mut ByteBuffer, allocator: &'a Allocator, text: Str) -> u32 effects(allocate, foreign);
 
-pub fn equal_byte_ranges['l, 'r](left: &'l ByteBuffer, left_offset: u32, right: &'r ByteBuffer, right_offset: u32, count: u32) -> ByteRangeComparison effects(foreign) {
-    let status = unsafe { ak_std_equal_byte_ranges['l, 'r](left, left_offset, right, right_offset, count) };
+fn byte_range_comparison(status: u32) -> ByteRangeComparison {
     if primitive_eq_u32(status, 0u32) {
         return ByteRangeComparison::Equal;
     }
@@ -84,12 +86,37 @@ pub fn equal_byte_ranges['l, 'r](left: &'l ByteBuffer, left_offset: u32, right: 
     }
 }
 
+pub fn equal_byte_ranges['l, 'r](left: &'l ByteBuffer, left_offset: u32, right: &'r ByteBuffer, right_offset: u32, count: u32) -> ByteRangeComparison effects(foreign) {
+    return byte_range_comparison(unsafe { ak_std_equal_byte_ranges['l, 'r](left, left_offset, right, right_offset, count) });
+}
+
+pub fn starts_with_bytes['b, 'n](buffer: &'b ByteBuffer, offset: u32, count: u32, needle: &'n ByteBuffer, needle_offset: u32, needle_count: u32) -> ByteRangeComparison effects(foreign) {
+    return byte_range_comparison(unsafe { ak_std_match_byte_edge['b, 'n](buffer, offset, count, needle, needle_offset, needle_count, 0u32) });
+}
+
+pub fn ends_with_bytes['b, 'n](buffer: &'b ByteBuffer, offset: u32, count: u32, needle: &'n ByteBuffer, needle_offset: u32, needle_count: u32) -> ByteRangeComparison effects(foreign) {
+    return byte_range_comparison(unsafe { ak_std_match_byte_edge['b, 'n](buffer, offset, count, needle, needle_offset, needle_count, 1u32) });
+}
+
 pub fn find_byte['b](buffer: &'b ByteBuffer, offset: u32, count: u32, byte: u32) -> FindByte effects(foreign) {
     var found_offset = 0u32;
     var status = 0u32;
     region 'out {
         status = unsafe { ak_std_find_byte['b, 'out](buffer, offset, count, byte, borrow_mut['out](found_offset)) };
     }
+    return find_byte_result(status, found_offset);
+}
+
+pub fn find_last_byte['b](buffer: &'b ByteBuffer, offset: u32, count: u32, byte: u32) -> FindByte effects(foreign) {
+    var found_offset = 0u32;
+    var status = 0u32;
+    region 'out {
+        status = unsafe { ak_std_find_last_byte['b, 'out](buffer, offset, count, byte, borrow_mut['out](found_offset)) };
+    }
+    return find_byte_result(status, found_offset);
+}
+
+fn find_byte_result(status: u32, found_offset: u32) -> FindByte {
     if primitive_eq_u32(status, 0u32) {
         return FindByte::Found(found_offset);
     }
@@ -109,6 +136,19 @@ pub fn find_bytes['b, 'n](buffer: &'b ByteBuffer, offset: u32, count: u32, needl
     region 'out {
         status = unsafe { ak_std_find_bytes['b, 'n, 'out](buffer, offset, count, needle, needle_offset, needle_count, borrow_mut['out](found_offset)) };
     }
+    return find_bytes_result(status, found_offset);
+}
+
+pub fn find_last_bytes['b, 'n](buffer: &'b ByteBuffer, offset: u32, count: u32, needle: &'n ByteBuffer, needle_offset: u32, needle_count: u32) -> FindBytes effects(foreign) {
+    var found_offset = 0u32;
+    var status = 0u32;
+    region 'out {
+        status = unsafe { ak_std_find_last_bytes['b, 'n, 'out](buffer, offset, count, needle, needle_offset, needle_count, borrow_mut['out](found_offset)) };
+    }
+    return find_bytes_result(status, found_offset);
+}
+
+fn find_bytes_result(status: u32, found_offset: u32) -> FindBytes {
     if primitive_eq_u32(status, 0u32) {
         return FindBytes::Found(found_offset);
     }

@@ -184,12 +184,16 @@ Range interfaces use `offset` and `count` to specify a byte range. An empty rang
 | Function | Result |
 | --- | --- |
 | `equal_byte_ranges(left, left_offset, right, right_offset, count) -> ByteRangeComparison` | `Equal`, `NotEqual`, or `OutOfBounds` |
+| `starts_with_bytes(buffer, offset, count, needle, needle_offset, needle_count) -> ByteRangeComparison` | `Equal` if the needle range matches the beginning of the buffer range, `NotEqual` if it differs or is longer, or `OutOfBounds` if either range is invalid |
+| `ends_with_bytes(buffer, offset, count, needle, needle_offset, needle_count) -> ByteRangeComparison` | Like `starts_with_bytes`, but matches at the end of the buffer range |
 | `find_byte(buffer, offset, count, byte) -> FindByte` | `Found(u32)` with the absolute offset of the first match, `NotFound`, `OutOfBounds`, or `InvalidByte` |
+| `find_last_byte(buffer, offset, count, byte) -> FindByte` | Like `find_byte`, but returns the absolute offset of the last match |
 | `find_bytes(buffer, offset, count, needle, needle_offset, needle_count) -> FindBytes` | `Found(u32)` with the absolute offset of the first complete match, `NotFound`, or `OutOfBounds` if either range is invalid. A valid empty needle matches at `offset`. Embedded NUL bytes participate in the search |
+| `find_last_bytes(buffer, offset, count, needle, needle_offset, needle_count) -> FindBytes` | Like `find_bytes`, but returns the absolute offset of the last complete match, including overlapping matches. A valid empty needle matches at `offset + count` |
 | `append_bytes(destination, allocator, source, offset, count) -> AppendBytes` | `Complete`, `OutOfBounds`, `LimitExceeded`, or `AllocationFailed`. On failure, the destination retains its length and contents |
 | `append_str(destination, allocator, text: Str) -> AppendBytes` | Appends all UTF-8 bytes, including embedded NUL. Returns `Complete`, `LimitExceeded`, or `AllocationFailed`. On failure, the destination retains its length and contents |
 
-`append_bytes` borrows the destination exclusively and the source through a shared borrow, and declares `allocate` and `foreign`. Comparison and search declare `foreign`.
+`append_bytes` borrows the destination exclusively and the source through a shared borrow, and declares `allocate` and `foreign`. Comparison and search use shared borrows, declare `foreign`, and allocate no storage. A valid empty needle matches either edge of any valid buffer range, including an empty one. Prefix and suffix comparison include embedded NUL bytes.
 
 `append_str` borrows the destination exclusively and declares `allocate` and `foreign`. Appending an empty string succeeds without allocating.
 
