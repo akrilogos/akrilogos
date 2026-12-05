@@ -290,18 +290,23 @@ fn builds_inferred_locals_and_short_patterns_across_modules() {
     fs::write(
         dir.0.join("main.ak"),
         r#"mod reading;
+use reading::Reading;
 use reading::read;
+use std::math::eq_f64;
+use std::num::eq_u64;
 
 fn keep['r, T: Copy](value: &'r T) -> &'r T from(value) {
     return value;
 }
 
-fn main() -> u32 {
+fn decode(reading: Reading) -> u32 {
     var result = 0u32;
-    let reading = read();
     match reading {
         .End { return 1u32; }
-        .Value(value) {
+        .Value(value, ready, sample, count) {
+            if !(ready and eq_f64(sample, -1.5f64) and eq_u64(count, 18446744073709551615)) {
+                return 2u32;
+            }
             region 'r {
                 let source = borrow['r](value);
                 let reference = keep['r, u32](source);
@@ -311,13 +316,21 @@ fn main() -> u32 {
     }
     return result;
 }
+
+fn main() -> u32 {
+    var reading = Reading::End;
+    if reading is .End {
+        reading = read();
+    }
+    return decode(reading);
+}
 "#,
     )
     .unwrap();
     fs::write(
         dir.0.join("reading.ak"),
-        r#"pub enum Reading { Value(u32), End }
-pub fn read() -> Reading { return Reading::Value(42u32); }
+        r#"pub enum Reading { Value(u32, bool, f64, u64), End }
+pub fn read() -> Reading { return Reading::Value(42, true, -1.5f64, 18446744073709551615); }
 "#,
     )
     .unwrap();

@@ -350,6 +350,42 @@ fn checks_enum_construction_and_match_flow() {
 }
 
 #[test]
+fn checks_multiple_enum_payload_fields() {
+    let declaration = "enum Result { Pair(u8, bool), Empty }";
+    reject(
+        "enum Result { Pair(u8, Result) }",
+        "T001",
+        "Pair(u8, Result)",
+    );
+    accept(&format!(
+        "{declaration} fn f() -> Result {{ return Result::Pair(255, true); }}"
+    ));
+    for (constructor, primary) in [
+        ("Result::Pair(256, true)", "256"),
+        ("Result::Pair(1, 2)", "2"),
+        ("Result::Pair(1)", "Result::Pair(1)"),
+        ("Result::Empty(1, true)", "Result::Empty(1, true)"),
+    ] {
+        reject(
+            &format!("{declaration} fn f() -> Result {{ return {constructor}; }}"),
+            "T001",
+            primary,
+        );
+    }
+    for (pattern, code) in [
+        (".Pair(byte) {}", "T004"),
+        (".Pair(byte, flag, extra) {}", "T004"),
+        (".Pair(byte, byte) {}", "N001"),
+    ] {
+        reject(
+            &format!("{declaration} fn f(result: Result) -> unit {{ match result {{ {pattern} .Empty {{}} }} return unit; }}"),
+            code,
+            pattern,
+        );
+    }
+}
+
+#[test]
 fn checks_enum_variant_tests_and_formats_them() {
     let enums = "enum Status { Empty, Value(u32) }";
     accept(&format!(

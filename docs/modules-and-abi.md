@@ -16,7 +16,7 @@ Module-private state resides in explicitly owned instances. Loading a module onl
 
 The source interface publishes generic signatures and uses stable definition IDs to locate separately published instantiable definitions. The checker reads the source interface when checking callers' signatures. Instance generation also reads the checked generic body and digests of its direct dependencies. A changed definition fingerprint invalidates only instances that use it and artifacts that actually depend on those instances. If a generic body calls an ordinary private function, instances reference it through a stable internal symbol. The instantiable definition supplies the symbol and any required linking metadata. [Builds and caching](build-and-cache.md)
 
-The current prototype's public enum interfaces include all variants and their payload types. Adding a variant requires dependents to update exhaustive matches. Changing a payload type affects type checking for calls and patterns.
+The current prototype's public enum interfaces include all variants and their ordered field types. Adding a variant requires dependents to update exhaustive matches. Changing the number, type, or order of payload fields affects constructors and patterns.
 
 ## Layout Interface
 
@@ -24,7 +24,7 @@ The layout interface records the target information needed for code generation, 
 
 Opaque types cross module boundaries only through handles or pointers with fully defined layouts. The defining module knows the object's size and internal fields. External layouts require explicit representation attributes such as the extension's `repr(c)`, with alignment, field offsets, and calling conventions specified for the target platform.
 
-Native code in the prototype represents a payload-free enum with a 32-bit tag and an enum with a payload using a 32-bit tag and a 64-bit payload. Tags are numbered from zero in variant declaration order. Reordering variants causes code that depends on the layout to be regenerated with the program. C imports use the types specified in the next section.
+Native code in the prototype represents a payload-free enum with a 32-bit tag. If the largest variant has one field, the tag is followed by one 64-bit payload slot. For larger variants, the tag is followed by an aligned array of 64-bit slots sized to the largest variant’s field count. Fields occupy slots in declaration order. Tags are numbered from zero in variant declaration order. Reordering variants causes code that depends on the layout to be regenerated with the program. C imports use the types specified in the next section.
 
 An Akrilogos parameter of type `&'r mut [u8]` exposes exclusive permission and lifetime `'r` in its source signature. On Linux x86-64 or arm64, its layout entry is a pointer and a `u32` count passed by value as a `{ ptr, i32 }` aggregate using LLVM's default calling convention. C imports cannot declare view parameters or results. [Mutable byte views](mutable-byte-views.md#native-lowering)
 

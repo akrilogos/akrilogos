@@ -219,7 +219,7 @@ impl<'a> Parser<'a> {
     fn variant_decl(&mut self) -> Option<VariantDecl> {
         let start = self.span();
         let name = self.ident()?;
-        let payload = self.parenthesized(Self::plain_type)?;
+        let payload = self.variant_payload(Self::plain_type)?;
         Some(VariantDecl {
             name,
             payload,
@@ -227,13 +227,12 @@ impl<'a> Parser<'a> {
         })
     }
 
-    fn parenthesized<T>(&mut self, parse: fn(&mut Self) -> Option<T>) -> Option<Option<T>> {
-        if !self.eat(TokenKind::Symbol('(')) {
-            return Some(None);
+    fn variant_payload<T>(&mut self, parse: fn(&mut Self) -> Option<T>) -> Option<Vec<T>> {
+        if self.eat(TokenKind::Symbol('(')) {
+            self.list(')', false, parse)
+        } else {
+            Some(Vec::new())
         }
-        let item = parse(self)?;
-        self.symbol(')')?;
-        Some(Some(item))
     }
 
     fn module(&mut self, start: Span, public: bool) -> Option<ModuleDecl> {
@@ -767,7 +766,7 @@ impl<'a> Parser<'a> {
                 let name = self.ident()?;
                 if self.eat(TokenKind::PathSeparator) {
                     let variant = self.ident()?;
-                    let payload = self.parenthesized(Self::expr)?.map(Box::new);
+                    let payload = self.variant_payload(Self::expr)?;
                     return Some(Expr {
                         kind: ExprKind::Variant {
                             ty: name,

@@ -15,6 +15,11 @@ use std::io::write_u32_to;
 use std::io::release_stdin;
 use std::io::release_stdout;
 use std::num::eq_u32;
+enum ScannedToken {
+    Token(u32, u32),
+    Invalid(u32),
+}
+
 fn between(byte: u32, first: u32, last: u32) -> bool {
     return !less_u32(byte, first) and !less_u32(last, byte);
 }
@@ -275,11 +280,11 @@ fn integer_suffix['src](source: &'src ByteBuffer, start: u32, end: u32) -> bool 
     return eq_u32(code, 357340805);
 }
 
-fn integer_kind['src](source: &'src ByteBuffer, first: u32, after: u32, suffix: u32, end: u32) -> u32 effects(foreign) {
+fn valid_decimal_integer['src](source: &'src ByteBuffer, first: u32, after: u32, suffix: u32, end: u32) -> bool effects(foreign) {
     if eq_u32(first, 48) and less_u32(after, suffix) {
-        return 7;
+        return false;
     }
-    return if eq_u32(suffix, end) or integer_suffix(source, suffix, end) { 3 } else { 7 };
+    return eq_u32(suffix, end) or integer_suffix(source, suffix, end);
 }
 
 fn integer_base(marker: u32) -> u32 {
@@ -323,7 +328,7 @@ fn scan_integer_digits['src, 'out](source: &'src ByteBuffer, start: u32, base: u
     }
 }
 
-fn scan_number['src, 'out](source: &'src ByteBuffer, start: u32, negative: bool, kind_out: &'out mut u32) -> u32 effects(foreign) {
+fn scan_number['src](source: &'src ByteBuffer, start: u32, negative: bool) -> ScannedToken effects(foreign) {
     let after = next(start);
     let first = byte_at(source, start);
     let base = if eq_u32(first, 48) { integer_base(byte_at(source, after)) } else { 10 };
@@ -331,14 +336,10 @@ fn scan_number['src, 'out](source: &'src ByteBuffer, start: u32, negative: bool,
     if !eq_u32(base, 10) {
         let suffix = scan_integer_digits(source, next(after), base, borrow_mut(valid_integer));
         let end = scan_ident(source, suffix);
-        *kind_out = 7;
-        if negative {
-            return end;
+        if !negative and valid_integer and (eq_u32(suffix, end) or integer_suffix(source, suffix, end)) {
+            return ScannedToken::Token(3, end);
         }
-        if valid_integer and (eq_u32(suffix, end) or integer_suffix(source, suffix, end)) {
-            *kind_out = 3;
-        }
-        return end;
+        return ScannedToken::Invalid(end);
     }
     let plain_end = scan_digits(source, after);
     var integer_end = plain_end;
@@ -362,25 +363,22 @@ fn scan_number['src, 'out](source: &'src ByteBuffer, start: u32, negative: bool,
             exponent = next(exponent);
         }
         suffix = scan_digits(source, exponent);
-        if eq_u32(suffix, exponent) { valid_float = false; }
+        if eq_u32(suffix, exponent) {
+            valid_float = false;
+        }
     }
     let end = scan_ident(source, suffix);
     if valid_float {
         let code = word_code(source, suffix, end);
         // f32 and f64
         if eq_u32(code, 26525) or eq_u32(code, 26719) {
-            *kind_out = 11;
-            return end;
+            return ScannedToken::Token(11, end);
         }
     }
-    *kind_out = 7;
-    if negative {
-        return end;
+    if !negative and valid_integer and eq_u32(integer_end, suffix) and valid_decimal_integer(source, first, after, suffix, end) {
+        return ScannedToken::Token(3, end);
     }
-    if valid_integer and eq_u32(integer_end, suffix) {
-        *kind_out = integer_kind(source, first, after, suffix, end);
-    }
-    return end;
+    return ScannedToken::Invalid(end);
 }
 
 fn whitespace(byte: u32) -> bool {
@@ -432,105 +430,90 @@ fn string_escape(byte: u32) -> bool {
     return eq_u32(byte, 116);
 }
 
-fn scan_string['src, 'out](source: &'src ByteBuffer, start: u32, kind_out: &'out mut u32) -> u32 effects(foreign) {
+fn scan_string['src](source: &'src ByteBuffer, start: u32) -> ScannedToken effects(foreign) {
     var pos = start;
     var escaped = false;
     var valid = true;
-    *kind_out = 7;
     loop {
         let byte = byte_at(source, pos);
-        if eq_u32(byte, 256) { return pos; }
-        if eq_u32(byte, 10) { return pos; }
-        if eq_u32(byte, 13) { return pos; }
+        if eq_u32(byte, 256) or eq_u32(byte, 10) or eq_u32(byte, 13) {
+            return ScannedToken::Invalid(pos);
+        }
         pos = next(pos);
         if escaped {
-            if !string_escape(byte) { valid = false; }
+            if !string_escape(byte) {
+                valid = false;
+            }
             escaped = false;
         } else {
             if eq_u32(byte, 34) {
-                if valid { *kind_out = 10; }
-                return pos;
+                if valid {
+                    return ScannedToken::Token(10, pos);
+                }
+                return ScannedToken::Invalid(pos);
             }
             escaped = eq_u32(byte, 92);
         }
     }
 }
 
-fn scan_token['src, 'out](source: &'src ByteBuffer, start: u32, length: u32, kind_out: &'out mut u32) -> u32 effects(foreign) {
+fn scan_token['src](source: &'src ByteBuffer, start: u32, length: u32) -> ScannedToken effects(foreign) {
     let byte = byte_at(source, start);
     let after = next(start);
     if ident_start(byte) {
         let end = scan_ident(source, after);
-        if keyword(source, start, end) {
-            *kind_out = 4;
-        } else {
-            *kind_out = 1;
-        }
-        return end;
+        let kind = if keyword(source, start, end) { 4 } else { 1 };
+        return ScannedToken::Token(kind, end);
     }
     if is_ascii_digit(byte) {
-        return scan_number(source, start, false, move(kind_out));
+        return scan_number(source, start, false);
     }
     let lookahead = byte_at(source, after);
     // //
     if eq_u32(byte, 47) and eq_u32(lookahead, 47) {
-        let end = scan_comment(source, next(after), length);
-        *kind_out = 9;
-        return end;
+        return ScannedToken::Token(9, scan_comment(source, next(after), length));
     }
     // ->
     if eq_u32(byte, 45) {
         if eq_u32(lookahead, 62) {
-            let end = next(after);
-            *kind_out = 5;
-            return end;
+            return ScannedToken::Token(5, next(after));
         }
         if is_ascii_digit(lookahead) {
-            return scan_number(source, after, true, move(kind_out));
+            return scan_number(source, after, true);
         }
     }
     // ..
     if eq_u32(byte, 46) and eq_u32(lookahead, 46) {
-        *kind_out = 12;
-        return next(after);
+        return ScannedToken::Token(12, next(after));
     }
     // ::
     if eq_u32(byte, 58) and eq_u32(lookahead, 58) {
-        let end = next(after);
-        *kind_out = 6;
-        return end;
+        return ScannedToken::Token(6, next(after));
     }
     // String literals and the "c" ABI marker.
     if eq_u32(byte, 34) {
         if eq_u32(lookahead, 99) {
             let quote = next(after);
             if eq_u32(byte_at(source, quote), 34) {
-                let end = next(quote);
-                *kind_out = 8;
-                return end;
+                return ScannedToken::Token(8, next(quote));
             }
         }
-        return scan_string(source, after, move(kind_out));
+        return scan_string(source, after);
     }
     // '
     if eq_u32(byte, 39) {
         if ident_start(lookahead) {
             let end = scan_ident(source, next(after));
             if keyword(source, after, end) {
-                *kind_out = 7;
-            } else {
-                *kind_out = 2;
+                return ScannedToken::Invalid(end);
             }
-            return end;
+            return ScannedToken::Token(2, end);
         }
     }
     if symbol(byte) {
-        *kind_out = byte;
-        return after;
+        return ScannedToken::Token(byte, after);
     }
-    let end = scan_utf8_tail(source, after);
-    *kind_out = 7;
-    return end;
+    return ScannedToken::Invalid(scan_utf8_tail(source, after));
 }
 
 fn emit_token['out](output: &'out Stdout, kind: u32, start: u32, end: u32) -> bool effects(block, foreign, io, nondeterministic) {
@@ -545,17 +528,24 @@ fn emit_token['out](output: &'out Stdout, kind: u32, start: u32, end: u32) -> bo
 fn tokenize['src, 'out](source: &'src ByteBuffer, output: &'out Stdout) -> bool effects(block, foreign, io, nondeterministic) {
     let length = byte_len(source);
     var pos = 0;
-    var kind = 0;
     while less_u32(pos, length) {
         if whitespace(byte_at(source, pos)) {
             pos = next(pos);
             continue;
         }
-        let end = scan_token(source, pos, length, borrow_mut(kind));
-        if emit_token(output, kind, pos, end) {
-            pos = end;
-        } else {
-            return false;
+        match scan_token(source, pos, length) {
+            .Token(kind, end) {
+                if !emit_token(output, kind, pos, end) {
+                    return false;
+                }
+                pos = end;
+            }
+            .Invalid(end) {
+                if !emit_token(output, 7, pos, end) {
+                    return false;
+                }
+                pos = end;
+            }
         }
     }
     return emit_token(output, 0, length, length) and flush_output(output);

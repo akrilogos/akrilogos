@@ -22,7 +22,7 @@ pub struct EnumDecl {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct VariantDecl {
     pub name: String,
-    pub payload: Option<String>,
+    pub payload: Vec<String>,
     pub span: Span,
 }
 
@@ -231,7 +231,7 @@ pub enum ExprKind {
     Variant {
         ty: String,
         variant: String,
-        payload: Option<Box<Expr>>,
+        payload: Vec<Expr>,
     },
     Integer {
         digits: String,

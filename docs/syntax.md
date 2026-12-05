@@ -23,7 +23,7 @@ Quotation marks denote literal symbols, square brackets denote optional items, b
 ```ebnf
 program     = { module | import | enum_decl | function | foreign_fn } ;
 enum_decl   = [ "pub" ] "enum" ident "{" variant { "," variant } [ "," ] "}" ;
-variant     = ident [ "(" plain_type ")" ] ;
+variant     = ident [ "(" plain_type { "," plain_type } [ "," ] ")" ] ;
 module      = [ "pub" ] "mod" ident ";" ;
 import      = "use" ( "crate" | ident ) "::" ident { "::" ident } ";" ;
 function    = [ "pub" ] "fn" ident [ formals ] "(" [ params ] ")" "->" type [ origins ] [ effect_set ] block ;
@@ -34,9 +34,11 @@ formals     = "[" formal { "," formal } [ "," ] "]" ;
 formal      = lifetime | ident ":" ident ;
 params      = param { "," param } [ "," ] ;
 param       = [ "comptime" ] ident ":" type ;
-type        = plain_type | "own" ident | "&" lifetime [ "mut" ] plain_type
+type        = plain_type | "own" ident [ type_args ]
+            | "&" lifetime [ "mut" ] plain_type [ type_args ]
             | "&" lifetime "mut" "[" "u8" "]" ;
 plain_type  = ident | "unit" ;
+type_args   = "[" plain_type { "," plain_type } [ "," ] "]" ;
 block       = "{" { statement } "}" ;
 statement   = ( "let" | "var" ) ident [ ":" type ] "=" expr ";"
             | place "=" expr ";" | expr ";"
@@ -60,7 +62,7 @@ primary     = "(" expr ")" | if_expr
             | ident [ actuals ] "(" [ args ] ")"
             | "view_len" "(" ident [ "," ] ")" | "load_byte" "(" ident "," expr [ "," ] ")"
             | "store_byte" "(" ident "," expr "," expr [ "," ] ")"
-            | ident "::" ident [ "(" expr ")" ]
+            | ident "::" ident [ "(" args ")" ]
             | integer_literal | typed_float | string_literal | "true" | "false" | "unit" ;
 if_expr     = "if" expr "{" expr "}" "else" ( "{" expr "}" | if_expr ) ;
 place       = ident | "*" ident ;
@@ -86,7 +88,7 @@ Use `borrow(binding)` or `borrow_mut(binding)` as a direct argument to a functio
 
 A `loop` starts by executing its body. A `while` evaluates its `bool` condition before each iteration, including the first. `while cond { ... }` is equivalent to `loop { if cond { ... } else { break; } }`. `break` exits the innermost loop. Both `continue` and reaching the end of the body start the next iteration, which rechecks the condition in a `while`.
 
-A `comptime for attempt in 1..16 { ... }` expands its body once for each value from 1 through 15. Both bounds are `u32` integer literals and the upper bound is exclusive. Each iteration has its own block scope and a read-only `u32` binding that can be passed to a `comptime` parameter. Equal bounds give zero iterations. Within the body, `break` exits the loop, `continue` advances to the next iteration, and `return` exits the function. A range can contain up to 256 iterations, and nested loop expansion is limited to a product of 4096 iterations. For the nesting limit, count an empty range as one.
+A `comptime for attempt in 1..16 { ... }` expands its body once for each value from 1 through 15. Both bounds are `u32` integer literals and the upper bound is exclusive. Each iteration has its own block scope and a read-only `u32` binding that can be passed to a `comptime` parameter. Equal bounds give zero iterations. A lower bound greater than the upper bound triggers `T002`. Within the body, `break` exits the loop, `continue` advances to the next iteration, and `return` exits the function. A range can contain up to 256 iterations, and nested loop expansion is limited to a product of 4096 iterations. For the nesting limit, count an empty range as one.
 
 The expression `&worker` resolves `worker` in the function namespace and produces a `ThreadEntry`. [Thread interface](../stdlib/README.md#stdthread)
 
@@ -196,27 +198,29 @@ The standard library's generic containers retain type arguments in owned and bor
 
 ### Enums and Exhaustive Branching
 
-An enum has at least one variant, and variant names are unique within the enum. A variant can carry one `bool` or unsigned integer. Use `Type::Variant` to construct a value without a payload or `Type::Variant(expression)` to construct a value with a payload. Enum identity comes from its declaration, even when enums in different modules have identical names and variants. To name a public enum outside its defining module, import it explicitly. Write `.Variant` or `.Variant(binding)` in a match arm. The type of the matched expression determines the enum.
+An enum has at least one variant, and variant names are unique within the enum. A variant may carry any number of fields of type `bool`, an unsigned integer type, `f32`, or `f64`. Write `Type::Variant` for a variant with no fields or `Type::Variant(first, second)` to supply fields in declaration order. The compiler checks the number and type of the arguments and evaluates them left to right. Enum identity comes from its declaration, even when two modules define identical enums. Import a public enum explicitly to name it outside its defining module.
 
-`match` evaluates the expression once and executes one block based on the variant. Each variant must appear in its own branch exactly once. An arm with a payload introduces a binding inside the block that cannot be reassigned. Every arm is subject to the usual control flow, borrowing, and resource checks. The prototype supports passing and copying enums by value. Enum payloads are limited to scalars. Generic arguments, references, and C imports each retain their currently supported set of types.
+`match` evaluates the expression once and executes one block based on the variant. Each variant must appear in its own arm exactly once. Write `.Variant` without parentheses for a variant with no fields. Write `.Variant(first, second)` to bind each field in declaration order. Each binding is immutable and scoped to its arm. Every arm is subject to the usual control flow, borrowing, and resource checks. Enums can be passed and copied by value.
 
 A `match split_bytes_mut(move(view), at)` has one `.Split(left, right)` arm and one `.OutOfBounds` arm in either order. `view_len`, `load_byte`, and `store_byte` take a binding name as their first argument. `view_bytes_mut['r]` uses ordinary call syntax. [Mutable byte views](mutable-byte-views.md)
 
 In older source files, replace `Type::Variant` with `.Variant` in match arms. Prefix the split patterns `Split(left, right)` and `OutOfBounds` with a dot. Split comma-separated patterns into separate arms with the same body.
 
 ```ak
-enum ReadStatus {
-    Byte(u32), Eof
+enum ScanResult {
+    Token(u8, u32), Invalid(u32), End
 }
 
-fn byte_or_zero(result: ReadStatus) -> u32 {
-    let status = result;
-    match status {
-        .Byte(byte) {
-            return byte;
+fn next_offset(result: ScanResult, current: u32) -> u32 {
+    match result {
+        .Token(kind, end) {
+            return end;
         }
-        .Eof {
-            return 0u32;
+        .Invalid(end) {
+            return end;
+        }
+        .End {
+            return current;
         }
     }
 }

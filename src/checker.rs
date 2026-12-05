@@ -172,7 +172,7 @@ pub(crate) fn check_functions(
                     format!("duplicate variant `{}`", variant.name),
                 ));
             }
-            if variant.payload.as_deref().is_some_and(|ty| !scalar(ty)) {
+            if variant.payload.iter().any(|ty| !scalar(ty)) {
                 diagnostics.push(Diagnostic::error(
                     variant.span,
                     "T001",
@@ -897,27 +897,30 @@ impl FunctionCheck<'_> {
                         format!("duplicate match arm `{ty}::{}`", arm.variant),
                     );
                 }
-                match (&variant.payload, arm.bindings.as_deref()) {
-                    (Some(ty), Some([binding])) if !env.bindings.contains_key(binding) => {
-                        branch.depth += 1;
+                let bindings = arm.bindings.as_deref().unwrap_or_default();
+                if bindings.len() != variant.payload.len()
+                    || (bindings.is_empty() && arm.bindings.is_some())
+                {
+                    self.error(arm.span, "T004", "pattern must match the variant payload");
+                } else {
+                    branch.depth += 1;
+                    for (binding, ty) in bindings.iter().zip(&variant.payload) {
+                        if branch.bindings.contains_key(binding) {
+                            self.error(arm.span, "N001", format!("duplicate binding `{binding}`"));
+                            continue;
+                        }
+                        let ty = plain(ty);
                         Self::bind(
                             &mut branch,
                             binding,
-                            plain(ty),
+                            ty.clone(),
                             false,
                             false,
-                            Some(Value::new(plain(ty))),
+                            Some(Value::new(ty)),
                             arm.span,
                         );
-                        branch.depth -= 1;
                     }
-                    (Some(_), Some([binding])) => {
-                        self.error(arm.span, "N001", format!("duplicate binding `{binding}`"));
-                    }
-                    (Some(_), _) | (None, Some(_)) => {
-                        self.error(arm.span, "T004", "pattern must match the variant payload");
-                    }
-                    (None, None) => {}
+                    branch.depth -= 1;
                 }
             } else {
                 self.error(
@@ -1474,22 +1477,23 @@ impl FunctionCheck<'_> {
                     self.error(span, "N001", format!("unknown variant `{ty}::{variant}`"));
                     return None;
                 };
-                let expected = variant_decl.payload.as_deref().map(plain);
-                let value = payload
-                    .as_ref()
-                    .map(|expr| self.expr_expected(env, expr, reachable, expected.as_ref()));
-                match (&variant_decl.payload, value) {
-                    (Some(expected), Some(Some(info))) => {
-                        if !self.require(&info, &plain(expected), payload.as_ref().unwrap().span) {
-                            return None;
+                let mut valid = payload.len() == variant_decl.payload.len();
+                if !valid {
+                    self.error(span, "T001", "constructor must match the variant payload");
+                }
+                for (index, expr) in payload.iter().enumerate() {
+                    let expected = variant_decl.payload.get(index).map(|ty| plain(ty));
+                    if let Some(info) = self.expr_expected(env, expr, reachable, expected.as_ref())
+                    {
+                        if let Some(expected) = expected {
+                            valid &= self.require(&info, &expected, expr.span);
                         }
+                    } else {
+                        valid = false;
                     }
-                    (None, None) => {}
-                    (_, Some(None)) => return None,
-                    _ => {
-                        self.error(span, "T001", "constructor must match the variant payload");
-                        return None;
-                    }
+                }
+                if !valid {
+                    return None;
                 }
                 Some(Value::new(Type::Enum {
                     id,

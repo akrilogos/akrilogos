@@ -1,6 +1,6 @@
 use std::{
     collections::{BTreeMap, BTreeSet},
-    fmt::Write,
+    fmt::{self, Write},
 };
 
 use serde::{Deserialize, Serialize};
@@ -397,15 +397,45 @@ type IrType = &'static str;
 const TAGGED_VALUE: IrType = "{ i32, i64 }";
 const BYTE_VIEW: IrType = "{ ptr, i32 }";
 
-fn enum_type(decl: &EnumDecl) -> IrType {
-    if decl
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ValueType {
+    Simple(IrType),
+    EnumPayload(usize),
+}
+
+impl From<IrType> for ValueType {
+    fn from(ty: IrType) -> Self {
+        Self::Simple(ty)
+    }
+}
+
+impl fmt::Display for ValueType {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Simple(ty) => formatter.write_str(ty),
+            Self::EnumPayload(count) => write!(formatter, "{{ i32, [{count} x i64] }}"),
+        }
+    }
+}
+
+fn enum_type(decl: &EnumDecl) -> ValueType {
+    match decl
         .variants
         .iter()
-        .any(|variant| variant.payload.is_some())
+        .map(|variant| variant.payload.len())
+        .max()
+        .unwrap()
     {
-        TAGGED_VALUE
-    } else {
-        "i32"
+        0 => "i32".into(),
+        1 => TAGGED_VALUE.into(),
+        count => ValueType::EnumPayload(count),
+    }
+}
+
+fn enum_field_index(ty: ValueType, index: usize) -> String {
+    match ty {
+        ValueType::EnumPayload(_) => format!("1, {index}"),
+        _ => "1".into(),
     }
 }
 
@@ -448,13 +478,13 @@ fn function_type(
     file: usize,
     types: &BTreeMap<&str, &str>,
     ty: &Type,
-) -> IrType {
+) -> ValueType {
     if let Type::Plain(name) = ty {
         if let Some(id) = functions.find_enum(file, name) {
             return enum_type(functions.enums[id]);
         }
     }
-    ir_type(types, ty)
+    ir_type(types, ty).into()
 }
 
 fn foreign_result(ty: &Type) -> IrType {
@@ -474,7 +504,7 @@ fn type_arguments(function: &Function) -> impl Iterator<Item = &str> {
 
 #[derive(Clone)]
 struct Value {
-    ty: IrType,
+    ty: ValueType,
     operand: String,
     kind: ValueKind,
 }
@@ -483,13 +513,13 @@ struct Value {
 enum ValueKind {
     Plain,
     Enum(usize),
-    Reference(IrType),
+    Reference(ValueType),
 }
 
 impl Value {
-    fn new(ty: IrType, operand: String) -> Self {
+    fn new(ty: impl Into<ValueType>, operand: String) -> Self {
         Self {
-            ty,
+            ty: ty.into(),
             operand,
             kind: ValueKind::Plain,
         }
@@ -500,7 +530,8 @@ impl Value {
         self
     }
 
-    fn constant(ty: IrType, number: u64) -> Self {
+    fn constant(ty: impl Into<ValueType>, number: u64) -> Self {
+        let ty = ty.into();
         let operand = if let Some(bits) = float_integer_type(ty) {
             format!("bitcast ({bits} {number} to {ty})")
         } else {
@@ -510,10 +541,10 @@ impl Value {
     }
 }
 
-fn float_integer_type(ty: IrType) -> Option<IrType> {
+fn float_integer_type(ty: ValueType) -> Option<IrType> {
     match ty {
-        "float" => Some("i32"),
-        "double" => Some("i64"),
+        ValueType::Simple("float") => Some("i32"),
+        ValueType::Simple("double") => Some("i64"),
         _ => None,
     }
 }
@@ -534,15 +565,11 @@ fn collect_borrowed_names<'a>(block: &'a Block, names: &mut BTreeSet<&'a str>) {
             ExprKind::Borrow { name, .. } | ExprKind::TemporaryBorrow { name, .. } => {
                 names.insert(name);
             }
-            ExprKind::Call { args, .. } => {
+            ExprKind::Call { args, .. } | ExprKind::Variant { payload: args, .. } => {
                 for arg in args {
                     visit_expr(arg, names);
                 }
             }
-            ExprKind::Variant {
-                payload: Some(payload),
-                ..
-            } => visit_expr(payload, names),
             _ => {}
         }
     }
@@ -574,7 +601,7 @@ fn collect_borrowed_names<'a>(block: &'a Block, names: &mut BTreeSet<&'a str>) {
 
 #[derive(Clone)]
 struct Local {
-    ty: IrType,
+    ty: ValueType,
     storage: Storage,
     kind: ValueKind,
 }
@@ -694,7 +721,7 @@ impl<'a, 'm> FunctionIr<'a, 'm> {
                         || INTEGER_TYPES.contains(&name)
                         || FLOAT_TYPES.contains(&name))
                 {
-                    ValueKind::Reference(scalar_type(name))
+                    ValueKind::Reference(scalar_type(name).into())
                 } else {
                     ValueKind::Plain
                 }
@@ -703,7 +730,7 @@ impl<'a, 'm> FunctionIr<'a, 'm> {
         }
     }
 
-    fn local_type(&self, ty: &Type) -> IrType {
+    fn local_type(&self, ty: &Type) -> ValueType {
         function_type(
             self.module.functions,
             self.function.span.file,
@@ -749,7 +776,7 @@ impl<'a, 'm> FunctionIr<'a, 'm> {
         .with_kind(local.kind)
     }
 
-    fn dereference(&mut self, name: &str) -> (IrType, String) {
+    fn dereference(&mut self, name: &str) -> (ValueType, String) {
         let ValueKind::Reference(ty) = self.binding(name).kind else {
             unreachable!("checked dereference requires a scalar reference")
         };
@@ -762,14 +789,18 @@ impl<'a, 'm> FunctionIr<'a, 'm> {
         format!("%v{id}")
     }
 
-    fn instruction(&mut self, ty: IrType, instruction: std::fmt::Arguments<'_>) -> Value {
+    fn instruction(
+        &mut self,
+        ty: impl Into<ValueType>,
+        instruction: std::fmt::Arguments<'_>,
+    ) -> Value {
         let operand = self.fresh_value();
         writeln!(self.body, "  {operand} = {instruction}").unwrap();
         Value::new(ty, operand)
     }
 
     fn cast(&mut self, value: Value, output: IrType, opcode: &str) -> Value {
-        if value.ty == output {
+        if value.ty == output.into() {
             return value;
         }
         self.instruction(
@@ -786,14 +817,15 @@ impl<'a, 'm> FunctionIr<'a, 'm> {
     }
 
     fn unpack_scalar(&mut self, value: Value, output: IrType) -> Value {
-        if let Some(bits) = float_integer_type(output) {
+        if let Some(bits) = float_integer_type(output.into()) {
             let value = self.cast(value, bits, "trunc");
             return self.cast(value, output, "bitcast");
         }
         self.cast(value, output, "trunc")
     }
 
-    fn load(&mut self, ty: IrType, address: &str) -> Value {
+    fn load(&mut self, ty: impl Into<ValueType>, address: &str) -> Value {
+        let ty = ty.into();
         self.instruction(ty, format_args!("load {ty}, ptr {address}"))
     }
 
@@ -1008,16 +1040,17 @@ impl<'a, 'm> FunctionIr<'a, 'm> {
         for (arm, label) in branches {
             self.label(label);
             self.scopes.push(BTreeMap::new());
-            if let Some([binding]) = arm.bindings.as_deref() {
+            if let Some(bindings) = &arm.bindings {
                 let variant = &decl.variants[variant_index(decl, &arm.variant)];
-                let payload = variant.payload.as_deref().unwrap();
-                let ty = scalar_type(payload);
-                let payload = self.instruction(
-                    "i64",
-                    format_args!("extractvalue {TAGGED_VALUE} {}, 1", value.operand),
-                );
-                let payload = self.unpack_scalar(payload, ty);
-                self.bind_local(binding, payload, false);
+                for (index, (binding, ty)) in bindings.iter().zip(&variant.payload).enumerate() {
+                    let field = enum_field_index(value.ty, index);
+                    let payload = self.instruction(
+                        "i64",
+                        format_args!("extractvalue {} {}, {field}", value.ty, value.operand),
+                    );
+                    let payload = self.unpack_scalar(payload, scalar_type(ty));
+                    self.bind_local(binding, payload, false);
+                }
             }
             if self.block(&arm.body) {
                 self.jump(join);
@@ -1032,10 +1065,10 @@ impl<'a, 'm> FunctionIr<'a, 'm> {
     }
 
     fn enum_tag(&mut self, value: &Value) -> String {
-        if value.ty == TAGGED_VALUE {
+        if value.ty != "i32".into() {
             self.instruction(
                 "i32",
-                format_args!("extractvalue {TAGGED_VALUE} {}, 0", value.operand),
+                format_args!("extractvalue {} {}, 0", value.ty, value.operand),
             )
             .operand
         } else {
@@ -1231,21 +1264,29 @@ impl<'a, 'm> FunctionIr<'a, 'm> {
                 let decl = functions.enums[id];
                 let index = variant_index(decl, variant);
                 let kind = ValueKind::Enum(id);
-                if enum_type(decl) != TAGGED_VALUE {
-                    return Value::constant("i32", index as u64).with_kind(kind);
+                let ty = enum_type(decl);
+                let operand = match ty {
+                    ValueType::Simple("i32") => index.to_string(),
+                    ValueType::Simple(TAGGED_VALUE) => format!("{{ i32 {index}, i64 0 }}"),
+                    ValueType::EnumPayload(count) => {
+                        format!("{{ i32 {index}, [{count} x i64] zeroinitializer }}")
+                    }
+                    ValueType::Simple(_) => unreachable!("checked enum layout"),
+                };
+                let mut value = Value::new(ty, operand);
+                for (index, expr) in payload.iter().enumerate() {
+                    let field = enum_field_index(ty, index);
+                    let payload = self.expr(expr);
+                    let payload = self.pack_scalar(payload);
+                    value = self.instruction(
+                        ty,
+                        format_args!(
+                            "insertvalue {ty} {}, i64 {}, {field}",
+                            value.operand, payload.operand
+                        ),
+                    );
                 }
-                let payload = payload
-                    .as_ref()
-                    .map_or_else(|| Value::constant("i64", 0), |payload| self.expr(payload));
-                let payload = self.pack_scalar(payload);
-                self.instruction(
-                    TAGGED_VALUE,
-                    format_args!(
-                        "insertvalue {TAGGED_VALUE} {{ i32 {index}, i64 0 }}, i64 {}, 1",
-                        payload.operand
-                    ),
-                )
-                .with_kind(kind)
+                value.with_kind(kind)
             }
             ExprKind::Integer {
                 digits,

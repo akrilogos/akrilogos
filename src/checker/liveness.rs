@@ -172,14 +172,9 @@ impl<'a> Liveness<'a> {
                 live.insert(name, expr.span);
                 self.record(expr.span, live);
             }
-            ExprKind::Call { args, .. } => {
+            ExprKind::Call { args, .. } | ExprKind::Variant { payload: args, .. } => {
                 for arg in args.iter().rev() {
                     self.expr(arg, live);
-                }
-            }
-            ExprKind::Variant { payload, .. } => {
-                if let Some(payload) = payload {
-                    self.expr(payload, live);
                 }
             }
             ExprKind::ThreadEntry(_)

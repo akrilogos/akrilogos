@@ -279,6 +279,32 @@ fn shifted_module_function_and_enum_indices_keep_cached_tasks() {
 }
 
 #[test]
+fn enum_payload_growth_invalidates_cached_callers() {
+    let project = Workspace::new("enum-payload-growth");
+    project.write(
+        "main.ak",
+        &format!(
+            "mod helper; use helper::read; fn main() -> u32 {{ {}
+             if read() is .End {{ return 0u32; }} return 1u32; }}",
+            heavy_body()
+        ),
+    );
+    let helper = "pub enum Reading { Value(u32), End }
+                  pub fn read() -> Reading { return Reading::End; }";
+    project.write("helper.ak", helper);
+    let (initial, cache) = project.compile(CompileMode::Executable);
+    cache.save();
+
+    project.write(
+        "helper.ak",
+        &helper.replace("Value(u32)", "Value(u32, bool)"),
+    );
+    let (expanded, cache) = project.compile(CompileMode::Executable);
+    assert_ne!(expanded, initial);
+    assert_eq!(cache.stats(), &stats(2, 2, 2));
+}
+
+#[test]
 fn warm_snapshots_skip_frontend_work_and_keep_current_diagnostic_locations() {
     let project = Workspace::new("snapshots");
     let main = "mod helper;\nuse helper::answer;\nfn main() -> u32 { return answer(); }";
