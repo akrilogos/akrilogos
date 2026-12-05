@@ -24,6 +24,7 @@ struct LoopTargets<'a, 'live> {
 #[derive(Default)]
 pub(super) struct Liveness<'a> {
     before_access: BTreeMap<Span, LiveBindings<'a>>,
+    unroll_depth: usize,
 }
 
 impl<'a> Liveness<'a> {
@@ -39,6 +40,15 @@ impl<'a> Liveness<'a> {
             .into_iter()
             .flatten()
             .map(|(&name, &use_span)| (name, use_span))
+    }
+
+    fn record(&mut self, span: Span, live: &LiveBindings<'a>) {
+        if self.unroll_depth == 0 {
+            self.before_access.insert(span, live.clone());
+        } else {
+            // Expanded iterations share source spans, so retain uses from every iteration.
+            merge_uses(self.before_access.entry(span).or_default(), live.clone());
+        }
     }
 
     fn block(
@@ -60,7 +70,7 @@ impl<'a> Liveness<'a> {
                         live.remove(place.name.as_str());
                     }
                     // The assignment accesses its destination after evaluating the RHS.
-                    self.before_access.insert(place.span, live.clone());
+                    self.record(place.span, &live);
                     self.expr(value, &mut live);
                 }
                 Stmt::Return(value, _) => {
@@ -89,6 +99,24 @@ impl<'a> Liveness<'a> {
                         merge_uses(&mut live, before_arm);
                     }
                     self.expr(value, &mut live);
+                }
+                Stmt::Unroll {
+                    name, range, body, ..
+                } => {
+                    let exit = live.clone();
+                    self.unroll_depth += 1;
+                    for _ in range.clone() {
+                        live = self.block(
+                            body,
+                            live.clone(),
+                            Some(&LoopTargets {
+                                on_break: &exit,
+                                on_continue: &live,
+                            }),
+                        );
+                        live.remove(name.as_str());
+                    }
+                    self.unroll_depth -= 1;
                 }
                 Stmt::Loop(body) => {
                     let mut header = LiveBindings::new();
@@ -138,15 +166,15 @@ impl<'a> Liveness<'a> {
             }
             ExprKind::Copy(place) => {
                 live.insert(&place.name, place.span);
-                self.before_access.insert(place.span, live.clone());
+                self.record(place.span, live);
             }
             ExprKind::Move(name) | ExprKind::Borrow { name, .. } | ExprKind::ViewPlace(name) => {
                 live.insert(name, expr.span);
-                self.before_access.insert(expr.span, live.clone());
+                self.record(expr.span, live);
             }
             ExprKind::Call { args, .. } => {
                 for arg in args.iter().rev() {
-                    self.expr(&arg.value, live);
+                    self.expr(arg, live);
                 }
             }
             ExprKind::Variant { payload, .. } => {

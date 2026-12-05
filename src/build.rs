@@ -671,13 +671,13 @@ fn main() -> u32 {
 }
 
 fn replace['r](view: &'r mut u32) -> u32 {
-    *view = step(comptime true, comptime 38u32);
+    *view = step(true, 38u32);
     return 0u32;
 }
 
 fn step(comptime recurse: bool, comptime value: u32) -> u32 {
     if recurse {
-        return step(comptime false, comptime value);
+        return step(false, value);
     } else {
         return add_wrapping_u32(value, 4294967295u32);
     }
@@ -996,7 +996,7 @@ fn main(output: own Stdout, error: own Stderr) -> u32 effects(block, foreign, io
             .map(|word| format!("'{word} "))
             .collect::<String>();
         let lexical_edges = concat!(
-            "0u8 1u16 2u32 3u64 4usize 00u8 0 55 12u32x 12_U32 1U8 256u8 ",
+            "1..16 0x1..0b10 1u32..4u32 0u8 1u16 2u32 3u64 4usize 00u8 0 55 0xFF 0b1010_0101 0o755 1_000 0b102 0x_ 12u32x 12_U32 1U8 256u8 ",
             "0b1010_0101u8 0o755u16 0xDeAd_BeEfu32 9_999usize 0_0u8 0b102u8 0o9u8 ",
             "0xu8 0x_ffu8 0xff_u8 10__00u32 12_u32 -0xffu8 0Xffu8 1_0.5f32 ",
             "0f32 -0.0f64 1.25f64 -0.03e+2f32 12e-3f64 1E5f32 1.f64 1e-f32 -5u32 3f32x ",
@@ -1056,9 +1056,10 @@ fn main(output: own Stdout, error: own Stderr) -> u32 effects(block, foreign, io
                     TokenKind::Keyword(_) => 4,
                     TokenKind::Arrow => 5,
                     TokenKind::PathSeparator => 6,
+                    TokenKind::Range => 12,
                     TokenKind::Invalid => 7,
                     TokenKind::CAbi => 8,
-                    TokenKind::StringLiteral(_) | TokenKind::MultilineString(_) => 10,
+                    TokenKind::StringLiteral(_) => 10,
                     TokenKind::Symbol(symbol) => u32::from(symbol),
                 };
                 expected.push(format!("{kind} {} {}", token.span.start, token.span.end));

@@ -168,6 +168,12 @@ pub enum Stmt {
         span: Span,
     },
     Loop(Block),
+    Unroll {
+        name: String,
+        range: std::ops::Range<u32>,
+        body: Block,
+        span: Span,
+    },
     Region {
         lifetime: String,
         body: Block,
@@ -205,12 +211,6 @@ pub enum Actual {
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct Arg {
-    pub comptime: bool,
-    pub value: Expr,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Expr {
     pub kind: ExprKind,
     pub span: Span,
@@ -231,7 +231,8 @@ pub enum ExprKind {
     Call {
         name: String,
         actuals: Vec<Actual>,
-        args: Vec<Arg>,
+        args: Vec<Expr>,
+        token_offset: usize,
     },
     Variant {
         ty: String,
@@ -240,7 +241,9 @@ pub enum ExprKind {
     },
     Integer {
         digits: String,
-        ty: String,
+        ty: Option<String>,
+        #[serde(default)]
+        token_offset: usize,
     },
     Float {
         number: String,

@@ -7,7 +7,7 @@ fn main() -> u32 effects(foreign) {
     }
     let byte = 97u8;
     region 'read {
-        let checksum = unsafe { ak_crc32_byte['read](seed, borrow['read](byte)) };
+        let checksum = unsafe { ak_crc32_byte(seed, borrow['read](byte)) };
         if less_u32(checksum, 3904355907u32) {
             return 2u32;
         }

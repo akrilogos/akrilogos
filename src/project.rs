@@ -9,7 +9,7 @@ use serde_json::Value;
 
 use crate::{
     ast::{ByteViewOp, EnumDecl, Function, Import, Program, Type},
-    checker::{check_functions, intrinsic, Intrinsic, ScalarBits},
+    checker::{check_functions, intrinsic, InferredTypes, Intrinsic, ScalarBits},
     codegen::{compile_functions, compile_functions_incremental},
     diagnostics::{Diagnostic, Diagnostics, Span},
     incremental::{digest, key, Interfaces, Key, Lookup},
@@ -354,7 +354,8 @@ impl Project {
                 .take()
                 .filter(|_| inputs.len() == functions.definitions.len())
                 .map(|cache| (cache, &inputs[..], Interfaces::new(&functions)));
-            check_functions(&functions, &options, &mut diagnostics, incremental);
+            functions.inferred_types =
+                check_functions(&functions, &options, &mut diagnostics, incremental);
         }
         if diagnostics.is_empty() {
             Ok(functions)
@@ -404,6 +405,7 @@ impl Project {
             .and_then(|key| cache.read::<()>("project-check", &PROJECT_CHECK_SLOT, &key))
             .is_some()
         {
+            cache.reused_project_check();
             return Diagnostics::default();
         }
         if let Err(diagnostics) = self.checked_functions(Some(cache)) {
@@ -566,6 +568,7 @@ enum Export {
 /// Declarations and the names available in each source module.
 pub(crate) struct Functions<'a> {
     pub definitions: Vec<&'a Function>,
+    pub inferred_types: Vec<InferredTypes>,
     module_keys: Vec<Key>,
     files_by_key: BTreeMap<Key, usize>,
     scopes: Vec<BTreeMap<&'a str, usize>>,
@@ -627,6 +630,7 @@ impl<'a> Functions<'a> {
         let standard_start = standard_start.unwrap_or(scopes.len());
         Self {
             definitions,
+            inferred_types: Vec::new(),
             files_by_key: module_keys.iter().copied().zip(0..).collect(),
             module_keys,
             scopes,

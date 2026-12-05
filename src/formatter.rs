@@ -6,7 +6,7 @@ use crate::{
 
 /// Format a syntactically valid source file without discarding its comments.
 pub fn format_source(source: &str) -> Result<String, Diagnostics> {
-    use TokenKind::{Arrow, Keyword, PathSeparator, Symbol};
+    use TokenKind::{Arrow, Keyword, PathSeparator, Range, Symbol};
 
     let mut diagnostics = Diagnostics::default();
     let mut comments = Vec::new();
@@ -55,23 +55,6 @@ pub fn format_source(source: &str) -> Result<String, Diagnostics> {
         }
 
         let current = &token.kind;
-        if let TokenKind::MultilineString(text) = current {
-            if !output.ends_with('\n') {
-                output.push('\n');
-            }
-            for line in text.split('\n') {
-                indent(&mut output, depth + 1);
-                output.push_str(r"\\");
-                output.push_str(line);
-                output.push('\n');
-            }
-            previous_expression_open = false;
-            previous_expression_close = false;
-            previous_list_break = false;
-            previous = Some(current);
-            previous_end = token.span.end;
-            continue;
-        }
         let multiline_close = match current {
             Symbol(')' | ']' | '}') => lists.pop().expect("parser validated delimiter pairs"),
             _ => false,
@@ -114,8 +97,11 @@ pub fn format_source(source: &str) -> Result<String, Diagnostics> {
                     | (_, Arrow | Symbol('=')) => output.push(' '),
                     (Keyword("mut"), Symbol('[')) => output.push(' '),
                     _ if group_open && !matches!(last, Symbol('(' | '[' | '!')) => output.push(' '),
-                    (_, PathSeparator | Symbol('(' | '[' | ')' | ']' | ',' | ';' | ':'))
-                    | (PathSeparator | Symbol('(' | '[' | '&' | '*' | '.' | '!'), _) => {}
+                    (
+                        _,
+                        Range | PathSeparator | Symbol('(' | '[' | ')' | ']' | ',' | ';' | ':'),
+                    )
+                    | (Range | PathSeparator | Symbol('(' | '[' | '&' | '*' | '.' | '!'), _) => {}
                     _ => output.push(' '),
                 }
             }

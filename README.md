@@ -133,7 +133,7 @@ target/bootstrap-lexer < bootstrap/lexer.ak
 cargo test bootstrap_lexer_matches_the_rust_lexer
 ```
 
-The input is UTF-8 source code up to 2³²−2 bytes long. Each output line records `kind start end`, with byte offsets and an exclusive end. Kinds 0 through 10 represent EOF, identifiers, lifetimes, typed integers, keywords, arrows, path separators, invalid tokens, C ABI markers, comments, and string literals, respectively. Single-character symbols use their ASCII values. The source span provides the keyword text and integer suffix, while type checking validates integer ranges. The Rust test compares token kinds and spans one by one. Its corpus includes the bootstrap lexer's source and lexical edge cases. [Bootstrapping roadmap](docs/prototype-roadmap.md#phase-5-bootstrapping-and-a-self-implemented-backend)
+The input is UTF-8 source code up to 2³²−2 bytes long. Each output line records `kind start end`, with byte offsets and an exclusive end. Kinds 0 through 10 represent EOF, identifiers, lifetimes, integer literals, keywords, arrows, path separators, invalid tokens, C ABI markers, comments, and string literals, respectively. Kinds 11 and 12 represent typed floats and the range delimiter `..`. Single-character symbols use their ASCII values. The source span provides the keyword text and any integer suffix, while type checking validates integer ranges. The Rust test compares token kinds and spans one by one. Its corpus includes the bootstrap lexer's source and lexical edge cases. [Bootstrapping roadmap](docs/prototype-roadmap.md#phase-5-bootstrapping-and-a-self-implemented-backend)
 
 Exit status 0 indicates success, 1 a read failure, 2 input beyond the limit, 3 an allocation failure, and 4 a write or flush failure.
 

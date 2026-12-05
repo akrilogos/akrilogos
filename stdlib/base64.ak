@@ -21,9 +21,9 @@ fn base64_result(status: u32) -> Base64Result {
 }
 
 pub fn encode['d, 'a, 's](destination: &'d mut ByteBuffer, allocator: &'a Allocator, source: &'s ByteBuffer, offset: u32, count: u32) -> Base64Result effects(allocate, foreign) {
-    return base64_result(unsafe { ak_std_base64_encode['d, 'a, 's](move(destination), allocator, source, offset, count) });
+    return base64_result(unsafe { ak_std_base64_encode(move(destination), allocator, source, offset, count) });
 }
 
 pub fn decode['d, 'a, 's](destination: &'d mut ByteBuffer, allocator: &'a Allocator, source: &'s ByteBuffer, offset: u32, count: u32) -> Base64Result effects(allocate, foreign) {
-    return base64_result(unsafe { ak_std_base64_decode['d, 'a, 's](move(destination), allocator, source, offset, count) });
+    return base64_result(unsafe { ak_std_base64_decode(move(destination), allocator, source, offset, count) });
 }

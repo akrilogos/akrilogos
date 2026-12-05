@@ -4,14 +4,14 @@ use crate::diagnostics::{Diagnostic, Diagnostics, Span};
 pub enum TokenKind {
     Ident(String),
     Lifetime(String),
-    Integer { digits: String, ty: String },
+    Integer { digits: String, ty: Option<String> },
     Float { number: String, ty: &'static str },
     StringLiteral(String),
-    MultilineString(String),
     Keyword(&'static str),
     Symbol(char),
     Arrow,
     PathSeparator,
+    Range,
     CAbi,
     Invalid,
     Eof,
@@ -108,6 +108,10 @@ pub(crate) fn lex_with_comments(
                 pos += 1;
                 TokenKind::Arrow
             }
+            b'.' if bytes.get(pos) == Some(&b'.') => {
+                pos += 1;
+                TokenKind::Range
+            }
             b':' if bytes.get(pos) == Some(&b':') => {
                 pos += 1;
                 TokenKind::PathSeparator
@@ -117,10 +121,6 @@ pub(crate) fn lex_with_comments(
                 TokenKind::CAbi
             }
             b'"' => scan_string(source, &mut pos),
-            b'\\' if bytes.get(pos) == Some(&b'\\') => {
-                pos += 1;
-                scan_multiline_string(source, &mut pos)
-            }
             b'(' | b')' | b'{' | b'}' | b'[' | b']' | b':' | b';' | b',' | b'.' | b'=' | b'&'
             | b'*' | b'!' => TokenKind::Symbol(char::from(byte)),
             b'0'..=b'9' => scan_number(source, start, &mut pos),
@@ -185,7 +185,7 @@ fn scan_number(source: &str, start: usize, pos: &mut usize) -> TokenKind {
         let valid = scan_integer_digits(bytes, pos, radix);
         let suffix = *pos;
         scan_suffix(bytes, pos);
-        if !negative && valid && INTEGER_TYPES.contains(&&source[suffix..*pos]) {
+        if !negative && valid && integer_suffix(&source[suffix..*pos]) {
             return integer_token(&source[start..suffix], &source[suffix..*pos]);
         }
         return TokenKind::Invalid;
@@ -201,7 +201,7 @@ fn scan_number(source: &str, start: usize, pos: &mut usize) -> TokenKind {
     };
     let integer_end = *pos;
     let mut valid_float = !separated;
-    if bytes.get(*pos) == Some(&b'.') {
+    if bytes.get(*pos) == Some(&b'.') && bytes.get(*pos + 1) != Some(&b'.') {
         *pos += 1;
         let fraction = *pos;
         scan_digits(bytes, pos);
@@ -232,7 +232,7 @@ fn scan_number(source: &str, start: usize, pos: &mut usize) -> TokenKind {
         && suffix == integer_end
         && valid_integer
         && (number.len() == 1 || !number.starts_with('0'))
-        && INTEGER_TYPES.contains(&ty)
+        && integer_suffix(ty)
     {
         integer_token(number, ty)
     } else {
@@ -257,12 +257,16 @@ pub(crate) fn integer_value(digits: &str) -> Result<u64, std::num::ParseIntError
     }
 }
 
+fn integer_suffix(ty: &str) -> bool {
+    ty.is_empty() || INTEGER_TYPES.contains(&ty)
+}
+
 fn integer_token(number: &str, ty: &str) -> TokenKind {
     let mut digits = number.to_owned();
     digits.retain(|ch| ch != '_');
     TokenKind::Integer {
         digits,
-        ty: ty.into(),
+        ty: (!ty.is_empty()).then(|| ty.into()),
     }
 }
 
@@ -293,31 +297,6 @@ fn scan_digits(bytes: &[u8], pos: &mut usize) {
     while bytes.get(*pos).is_some_and(u8::is_ascii_digit) {
         *pos += 1;
     }
-}
-
-fn scan_multiline_string(source: &str, pos: &mut usize) -> TokenKind {
-    let mut text = String::new();
-    loop {
-        let line = &source[*pos..];
-        let end = line.find(['\r', '\n']).unwrap_or(line.len());
-        text.push_str(&line[..end]);
-        *pos += end;
-
-        let rest = &line[end..];
-        let Some(next_line) = rest
-            .strip_prefix("\r\n")
-            .or_else(|| rest.strip_prefix(['\r', '\n']))
-        else {
-            break;
-        };
-        let next_line = next_line.trim_start_matches([' ', '\t']);
-        let Some(content) = next_line.strip_prefix(r"\\") else {
-            break;
-        };
-        text.push('\n');
-        *pos = source.len() - content.len();
-    }
-    TokenKind::MultilineString(text)
 }
 
 fn scan_string(source: &str, pos: &mut usize) -> TokenKind {

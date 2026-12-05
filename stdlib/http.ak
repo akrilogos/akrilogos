@@ -81,7 +81,7 @@ pub fn close_connection(connection: own HttpConnection) -> unit effects(block, f
 extern "c" fn ak_std_http_version['h](head: &'h HttpHead) -> u32 effects(foreign);
 
 pub fn version['h](head: &'h HttpHead) -> HttpVersion effects(foreign) {
-    let code = unsafe { ak_std_http_version['h](head) };
+    let code = unsafe { ak_std_http_version(head) };
     if primitive_eq_u32(code, 11u32) {
         return HttpVersion::Http11;
     }
@@ -95,31 +95,31 @@ pub fn version['h](head: &'h HttpHead) -> HttpVersion effects(foreign) {
 extern "c" fn ak_std_http_status['h](head: &'h HttpHead) -> u32 effects(foreign);
 
 pub fn status['h](head: &'h HttpHead) -> u32 effects(foreign) {
-    return unsafe { ak_std_http_status['h](head) };
+    return unsafe { ak_std_http_status(head) };
 }
 
 extern "c" fn ak_std_http_append_start_field['h, 'o, 'a](head: &'h HttpHead, field: u32, output: &'o mut ByteBuffer, allocator: &'a Allocator) -> u32 effects(allocate, foreign);
 
 pub fn append_method['h, 'o, 'a](head: &'h HttpHead, output: &'o mut ByteBuffer, allocator: &'a Allocator) -> HttpResult effects(allocate, foreign) {
-    return http_result(unsafe { ak_std_http_append_start_field['h, 'o, 'a](head, 0u32, move(output), allocator) });
+    return http_result(unsafe { ak_std_http_append_start_field(head, 0u32, move(output), allocator) });
 }
 
 pub fn append_target['h, 'o, 'a](head: &'h HttpHead, output: &'o mut ByteBuffer, allocator: &'a Allocator) -> HttpResult effects(allocate, foreign) {
-    return http_result(unsafe { ak_std_http_append_start_field['h, 'o, 'a](head, 1u32, move(output), allocator) });
+    return http_result(unsafe { ak_std_http_append_start_field(head, 1u32, move(output), allocator) });
 }
 
 pub fn append_reason['h, 'o, 'a](head: &'h HttpHead, output: &'o mut ByteBuffer, allocator: &'a Allocator) -> HttpResult effects(allocate, foreign) {
-    return http_result(unsafe { ak_std_http_append_start_field['h, 'o, 'a](head, 2u32, move(output), allocator) });
+    return http_result(unsafe { ak_std_http_append_start_field(head, 2u32, move(output), allocator) });
 }
 
 pub fn append_head_bytes['h, 'o, 'a](head: &'h HttpHead, output: &'o mut ByteBuffer, allocator: &'a Allocator) -> HttpResult effects(allocate, foreign) {
-    return http_result(unsafe { ak_std_http_append_start_field['h, 'o, 'a](head, 3u32, move(output), allocator) });
+    return http_result(unsafe { ak_std_http_append_start_field(head, 3u32, move(output), allocator) });
 }
 
 extern "c" fn ak_std_http_append_header['h, 'o, 'a](head: &'h HttpHead, name: Str, occurrence: u32, output: &'o mut ByteBuffer, allocator: &'a Allocator) -> u32 effects(allocate, foreign);
 
 pub fn append_header['h, 'o, 'a](head: &'h HttpHead, name: Str, occurrence: u32, output: &'o mut ByteBuffer, allocator: &'a Allocator) -> HttpResult effects(allocate, foreign) {
-    return http_result(unsafe { ak_std_http_append_header['h, 'o, 'a](head, name, occurrence, move(output), allocator) });
+    return http_result(unsafe { ak_std_http_append_header(head, name, occurrence, move(output), allocator) });
 }
 
 fn flag(value: bool) -> u32 {
@@ -133,57 +133,57 @@ fn flag(value: bool) -> u32 {
 extern "c" fn ak_std_http_parse['i, 'h, 'b, 'a](input: &'i ByteBuffer, response: u32, head_only: u32, head: &'h mut HttpHead, body: &'b mut ByteBuffer, allocator: &'a Allocator, limit: u32) -> u32 effects(allocate, foreign);
 
 pub fn parse_request['i, 'h, 'b, 'a](input: &'i ByteBuffer, head: &'h mut HttpHead, body: &'b mut ByteBuffer, allocator: &'a Allocator, limit: u32) -> HttpResult effects(allocate, foreign) {
-    return http_result(unsafe { ak_std_http_parse['i, 'h, 'b, 'a](input, 0u32, 0u32, move(head), move(body), allocator, limit) });
+    return http_result(unsafe { ak_std_http_parse(input, 0u32, 0u32, move(head), move(body), allocator, limit) });
 }
 
 pub fn parse_response['i, 'h, 'b, 'a](input: &'i ByteBuffer, head_only: bool, head: &'h mut HttpHead, body: &'b mut ByteBuffer, allocator: &'a Allocator, limit: u32) -> HttpResult effects(allocate, foreign) {
-    return http_result(unsafe { ak_std_http_parse['i, 'h, 'b, 'a](input, 1u32, flag(head_only), move(head), move(body), allocator, limit) });
+    return http_result(unsafe { ak_std_http_parse(input, 1u32, flag(head_only), move(head), move(body), allocator, limit) });
 }
 
 extern "c" fn ak_std_http_format_request['o, 'a, 'b](output: &'o mut ByteBuffer, allocator: &'a Allocator, method: Str, target: Str, host: Str, headers: Str, body: &'b ByteBuffer) -> u32 effects(allocate, foreign);
 
 pub fn format_request['o, 'a, 'b](output: &'o mut ByteBuffer, allocator: &'a Allocator, method: Str, target: Str, host: Str, headers: Str, body: &'b ByteBuffer) -> HttpResult effects(allocate, foreign) {
-    return http_result(unsafe { ak_std_http_format_request['o, 'a, 'b](move(output), allocator, method, target, host, headers, body) });
+    return http_result(unsafe { ak_std_http_format_request(move(output), allocator, method, target, host, headers, body) });
 }
 
 extern "c" fn ak_std_http_format_response['o, 'a, 'b](output: &'o mut ByteBuffer, allocator: &'a Allocator, status: u32, reason: Str, headers: Str, body: &'b ByteBuffer, head_only: u32) -> u32 effects(allocate, foreign);
 
 pub fn format_response['o, 'a, 'b](output: &'o mut ByteBuffer, allocator: &'a Allocator, status: u32, reason: Str, headers: Str, body: &'b ByteBuffer, head_only: bool) -> HttpResult effects(allocate, foreign) {
-    return http_result(unsafe { ak_std_http_format_response['o, 'a, 'b](move(output), allocator, status, reason, headers, body, flag(head_only)) });
+    return http_result(unsafe { ak_std_http_format_response(move(output), allocator, status, reason, headers, body, flag(head_only)) });
 }
 
 extern "c" fn ak_std_http_fetch['r, 'h, 'b, 'a](host: Str, port: u32, request: &'r ByteBuffer, head: &'h mut HttpHead, body: &'b mut ByteBuffer, allocator: &'a Allocator, limit: u32) -> u32 effects(allocate, block, foreign, io, nondeterministic);
 
 pub fn fetch['r, 'h, 'b, 'a](host: Str, port: u32, request: &'r ByteBuffer, head: &'h mut HttpHead, body: &'b mut ByteBuffer, allocator: &'a Allocator, limit: u32) -> HttpResult effects(allocate, block, foreign, io, nondeterministic) {
-    return http_result(unsafe { ak_std_http_fetch['r, 'h, 'b, 'a](host, port, request, move(head), move(body), allocator, limit) });
+    return http_result(unsafe { ak_std_http_fetch(host, port, request, move(head), move(body), allocator, limit) });
 }
 
 extern "c" fn ak_std_http_listen['l](listener: &'l mut HttpListener, host: Str, port: u32) -> u32 effects(allocate, block, foreign, io, nondeterministic);
 
 pub fn listen['l](listener: &'l mut HttpListener, host: Str, port: u32) -> HttpResult effects(allocate, block, foreign, io, nondeterministic) {
-    return http_result(unsafe { ak_std_http_listen['l](move(listener), host, port) });
+    return http_result(unsafe { ak_std_http_listen(move(listener), host, port) });
 }
 
 extern "c" fn ak_std_http_local_port['l](listener: &'l HttpListener) -> u32 effects(block, foreign, io, nondeterministic);
 
 pub fn local_port['l](listener: &'l HttpListener) -> u32 effects(block, foreign, io, nondeterministic) {
-    return unsafe { ak_std_http_local_port['l](listener) };
+    return unsafe { ak_std_http_local_port(listener) };
 }
 
 extern "c" fn ak_std_http_accept['l, 'c](listener: &'l HttpListener, connection: &'c mut HttpConnection) -> u32 effects(allocate, block, foreign, io, nondeterministic);
 
 pub fn accept['l, 'c](listener: &'l HttpListener, connection: &'c mut HttpConnection) -> HttpResult effects(allocate, block, foreign, io, nondeterministic) {
-    return http_result(unsafe { ak_std_http_accept['l, 'c](listener, move(connection)) });
+    return http_result(unsafe { ak_std_http_accept(listener, move(connection)) });
 }
 
 extern "c" fn ak_std_http_receive_request['c, 'h, 'b, 'a](connection: &'c mut HttpConnection, head: &'h mut HttpHead, body: &'b mut ByteBuffer, allocator: &'a Allocator, limit: u32) -> u32 effects(allocate, block, foreign, io, nondeterministic);
 
 pub fn receive_request['c, 'h, 'b, 'a](connection: &'c mut HttpConnection, head: &'h mut HttpHead, body: &'b mut ByteBuffer, allocator: &'a Allocator, limit: u32) -> HttpResult effects(allocate, block, foreign, io, nondeterministic) {
-    return http_result(unsafe { ak_std_http_receive_request['c, 'h, 'b, 'a](move(connection), move(head), move(body), allocator, limit) });
+    return http_result(unsafe { ak_std_http_receive_request(move(connection), move(head), move(body), allocator, limit) });
 }
 
 extern "c" fn ak_std_http_respond['c, 'r](connection: &'c mut HttpConnection, response: &'r ByteBuffer) -> u32 effects(block, foreign, io, nondeterministic);
 
 pub fn respond['c, 'r](connection: &'c mut HttpConnection, response: &'r ByteBuffer) -> HttpResult effects(block, foreign, io, nondeterministic) {
-    return http_result(unsafe { ak_std_http_respond['c, 'r](move(connection), response) });
+    return http_result(unsafe { ak_std_http_respond(move(connection), response) });
 }

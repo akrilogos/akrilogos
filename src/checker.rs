@@ -82,6 +82,7 @@ impl Value {
 
 #[derive(Clone, PartialEq, Eq)]
 struct Binding {
+    declaration: Span,
     ty: Type,
     mutable: bool,
     comptime: bool,
@@ -132,12 +133,20 @@ pub fn check_with_options(
     check_functions(&functions, options, diagnostics, None);
 }
 
+// Token offsets within each function survive whitespace and comment edits.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+pub(crate) struct InferredTypes {
+    pub calls: BTreeMap<usize, Vec<String>>,
+    pub integers: BTreeMap<usize, String>,
+}
+
 pub(crate) fn check_functions(
     functions: &Functions<'_>,
     options: &CheckOptions,
     diagnostics: &mut Diagnostics,
     mut incremental: Option<(&mut IncrementalCache, &[Option<Key>], Interfaces)>,
-) {
+) -> Vec<InferredTypes> {
+    let mut inferred_types = Vec::with_capacity(functions.definitions.len());
     for decl in &functions.enums {
         if scalar(&decl.name)
             || matches!(decl.name.as_str(), "Str" | "ThreadEntry")
@@ -181,33 +190,36 @@ pub(crate) fn check_functions(
         }
         let mut check = || {
             let before = diagnostics.items.len();
-            FunctionCheck {
+            let mut checker = FunctionCheck {
                 function,
                 functions,
                 options,
                 diagnostics,
                 liveness: Liveness::default(),
                 in_unsafe: false,
-            }
-            .run();
-            before == diagnostics.items.len()
+                inferred_types: InferredTypes::default(),
+            };
+            checker.run();
+            (checker.inferred_types, before == diagnostics.items.len())
         };
         if let Some((cache, inputs, interfaces)) = &mut incremental {
             if let Some(body) = inputs[index] {
                 let file = function.span.file;
-                cache.task(
-                    TaskKind::Check,
+                inferred_types.push(cache.task(
+                    TaskKind::Check(index),
                     (functions.module_key(file), body, context),
                     functions,
                     interfaces,
-                    || ((), check()),
-                );
+                    check,
+                ));
                 continue;
             }
-            cache.recomputed(TaskKind::Check);
+            cache.recomputed(TaskKind::Check(index));
+            cache.trace_function_check(function, false, || "no function cache key".into());
         }
-        check();
+        inferred_types.push(check().0);
     }
+    inferred_types
 }
 
 struct FunctionCheck<'a> {
@@ -217,6 +229,7 @@ struct FunctionCheck<'a> {
     diagnostics: &'a mut Diagnostics,
     liveness: Liveness<'a>,
     in_unsafe: bool,
+    inferred_types: InferredTypes,
 }
 
 impl FunctionCheck<'_> {
@@ -348,6 +361,7 @@ impl FunctionCheck<'_> {
                 false,
                 param.comptime,
                 Some(value),
+                param.span,
             );
         }
         self.check_type(&env, &function.result, function.span);
@@ -499,10 +513,12 @@ impl FunctionCheck<'_> {
         mutable: bool,
         comptime: bool,
         value: Option<Value>,
+        declaration: Span,
     ) {
         env.bindings.insert(
             name.into(),
             Binding {
+                declaration,
                 ty,
                 mutable,
                 comptime,
@@ -539,11 +555,13 @@ impl FunctionCheck<'_> {
     fn check_exit(&mut self, env: &Env, depth: usize, span: Span) {
         for (name, binding) in &env.bindings {
             if binding.depth >= depth && matches!(binding.ty, Type::Own(_)) && !binding.moved {
-                self.error(
+                let mut diagnostic = Diagnostic::error(
                     span,
                     "O003",
                     format!("resource `{name}` still held at scope exit"),
                 );
+                diagnostic.add_related(binding.declaration, "resource binding declared here");
+                self.diagnostics.push(diagnostic);
             }
         }
     }
@@ -645,7 +663,8 @@ impl FunctionCheck<'_> {
                 let annotation = ty
                     .as_ref()
                     .map(|ty| (self.check_type(env, ty, *span), self.resolve_type(ty)));
-                let value_info = self.expr(env, value, reachable);
+                let expected = annotation.as_ref().map(|(_, ty)| ty);
+                let value_info = self.expr_expected(env, value, reachable, expected);
                 let (ty, value_info) = if let Some((valid_type, ty)) = annotation {
                     let info =
                         value_info.filter(|info| valid_type && self.require(info, &ty, value.span));
@@ -660,18 +679,28 @@ impl FunctionCheck<'_> {
                     self.error(*span, "N001", format!("duplicate binding `{name}`"));
                 } else {
                     self.check_storage(env, &ty, env.depth, *span);
-                    Self::bind(env, name, ty, *mutable, false, value_info);
+                    Self::bind(env, name, ty, *mutable, false, value_info, *span);
                 }
             }
             Stmt::Assign { place, value } => {
-                let info = self.expr(env, value, reachable);
+                let expected = env.bindings.get(&place.name).and_then(|binding| {
+                    match (&binding.ty, place.deref) {
+                        (Type::Ref { target, .. }, true) if target.args.is_empty() => {
+                            Some(plain(&target.name))
+                        }
+                        (ty, false) => Some(ty.clone()),
+                        _ => None,
+                    }
+                });
+                let info = self.expr_expected(env, value, reachable, expected.as_ref());
                 self.assign(env, place, info, value.span, reachable);
             }
             Stmt::Return(value, span) => {
-                if let Some(info) = self.expr(env, value, reachable) {
+                let expected = self.resolve_type(&self.function.result);
+                if let Some(info) = self.expr_expected(env, value, reachable, Some(&expected)) {
                     if matches!(info.ty, Type::ByteView { .. }) {
                         self.error(value.span, "B001", "a byte view cannot be returned");
-                    } else if self.require(&info, &self.resolve_type(&self.function.result), value.span) && matches!(info.ty, Type::Ref { .. }) &&
+                    } else if self.require(&info, &expected, value.span) && matches!(info.ty, Type::Ref { .. }) &&
                         (info.origins.is_empty() || info.origins.iter().any(|origin| !matches!(origin, Origin::Param(name) if self.function.origins.contains(name)))) {
                         self.error(value.span, "B001", "returned reference has an undeclared origin");
                     }
@@ -706,6 +735,7 @@ impl FunctionCheck<'_> {
                     name,
                     actuals,
                     args,
+                    ..
                 } = &value.kind
                 {
                     if matches!(ByteViewOp::named(name), Some(ByteViewOp::Split)) {
@@ -725,6 +755,54 @@ impl FunctionCheck<'_> {
                 return StatementFlow::Branch(
                     self.match_arms(env, id, arms, *span, loop_depth, reachable),
                 );
+            }
+            Stmt::Unroll {
+                name,
+                range,
+                body,
+                span,
+            } => {
+                let mut next = Some(env.clone());
+                let mut exit = None;
+                let end = Self::block_end(body);
+                let iterations = range.len();
+                for _ in 0..iterations.max(1) {
+                    let Some(mut entry) = next.take() else { break };
+                    if entry.bindings.contains_key(name) {
+                        self.error(*span, "N001", format!("duplicate binding `{name}`"));
+                        return StatementFlow::Next;
+                    }
+                    let ty = plain("u32");
+                    entry.depth += 1;
+                    Self::bind(
+                        &mut entry,
+                        name,
+                        ty.clone(),
+                        false,
+                        true,
+                        Some(Value::new(ty)),
+                        *span,
+                    );
+                    entry.depth -= 1;
+                    let mut flow = self.block(
+                        body,
+                        entry,
+                        env.depth + 1,
+                        None,
+                        reachable && iterations != 0,
+                    );
+                    if iterations == 0 {
+                        return StatementFlow::Next;
+                    }
+                    self.merge(&mut exit, flow.breaks, end, reachable);
+                    self.merge(&mut flow.next, flow.continues, end, reachable);
+                    next = flow.next;
+                }
+                self.merge(&mut next, exit, end, reachable);
+                return StatementFlow::Branch(Flow {
+                    next,
+                    ..Flow::default()
+                });
             }
             Stmt::Loop(body) => {
                 let mut entry = env.clone();
@@ -842,6 +920,7 @@ impl FunctionCheck<'_> {
                             false,
                             false,
                             Some(Value::new(plain(ty))),
+                            arm.span,
                         );
                         branch.depth -= 1;
                     }
@@ -932,6 +1011,7 @@ impl FunctionCheck<'_> {
                                     false,
                                     false,
                                     Some(source.clone()),
+                                    arm.span,
                                 );
                             }
                         }
@@ -1142,18 +1222,31 @@ impl FunctionCheck<'_> {
     }
 
     fn expr(&mut self, env: &mut Env, expr: &Expr, reachable: bool) -> Option<Value> {
+        self.expr_expected(env, expr, reachable, None)
+    }
+
+    fn expr_expected(
+        &mut self,
+        env: &mut Env,
+        expr: &Expr,
+        reachable: bool,
+        expected: Option<&Type>,
+    ) -> Option<Value> {
         let span = expr.span;
         match &expr.kind {
             ExprKind::Unsafe(value) => {
                 let enclosing = std::mem::replace(&mut self.in_unsafe, true);
-                let result = self.expr(env, value, reachable);
+                let result = self.expr_expected(env, value, reachable, expected);
                 self.in_unsafe = enclosing;
                 result
             }
             ExprKind::Not(value) => {
                 let info = self.expr(env, value, reachable)?;
                 self.require(&info, &plain("bool"), value.span)
-                    .then(|| Value::new(plain("bool")))
+                    .then(|| Value {
+                        comptime: info.comptime,
+                        ..Value::new(plain("bool"))
+                    })
             }
             ExprKind::Conditional {
                 logical,
@@ -1161,22 +1254,30 @@ impl FunctionCheck<'_> {
                 yes,
                 no,
             } => {
-                if let Some(info) = self.expr(env, condition, reachable) {
-                    self.require(&info, &plain("bool"), condition.span);
+                let condition_info = self.expr(env, condition, reachable);
+                if let Some(info) = &condition_info {
+                    self.require(info, &plain("bool"), condition.span);
                 }
                 let mut yes_env = env.clone();
-                let yes_info = self.expr(&mut yes_env, yes, reachable);
-                let no_info = self.expr(env, no, reachable);
+                let expected = if *logical { None } else { expected };
+                let yes_info = self.expr_expected(&mut yes_env, yes, reachable, expected);
+                let no_info = self.expr_expected(env, no, reachable, expected);
                 let mut joined = Some(yes_env);
                 self.merge(&mut joined, Some(std::mem::take(env)), span, reachable);
                 *env = joined.unwrap();
 
                 let (yes_info, no_info) = (yes_info?, no_info?);
+                let comptime = condition_info.is_some_and(|info| info.comptime)
+                    && yes_info.comptime
+                    && no_info.comptime;
                 if *logical {
                     let ty = plain("bool");
                     let yes_valid = self.require(&yes_info, &ty, yes.span);
                     let no_valid = self.require(&no_info, &ty, no.span);
-                    return (yes_valid && no_valid).then(|| Value::new(ty));
+                    return (yes_valid && no_valid).then(|| Value {
+                        comptime,
+                        ..Value::new(ty)
+                    });
                 }
                 if !matches!(&yes_info.ty, Type::Plain(name) if scalar(name)) {
                     self.error(
@@ -1187,7 +1288,10 @@ impl FunctionCheck<'_> {
                     return None;
                 }
                 self.require(&no_info, &yes_info.ty, no.span)
-                    .then(|| Value::new(yes_info.ty))
+                    .then(|| Value {
+                        comptime,
+                        ..Value::new(yes_info.ty)
+                    })
             }
             ExprKind::ThreadEntry(name) => {
                 let Some(index) = self.functions.find(self.function.span.file, name) else {
@@ -1213,8 +1317,17 @@ impl FunctionCheck<'_> {
                 comptime: true,
                 ..Value::new(plain("bool"))
             }),
-            ExprKind::Integer { digits, ty } => {
-                let max = match ty.as_str() {
+            ExprKind::Integer {
+                digits,
+                ty,
+                token_offset,
+            } => {
+                let inferred = match expected {
+                    Some(Type::Plain(name)) if INTEGER_TYPES.contains(&name.as_str()) => name,
+                    _ => "u32",
+                };
+                let name = ty.as_deref().unwrap_or(inferred);
+                let max = match name {
                     "u8" => u64::from(u8::MAX),
                     "u16" => u64::from(u16::MAX),
                     "u32" => u64::from(u32::MAX),
@@ -1229,13 +1342,18 @@ impl FunctionCheck<'_> {
                     self.error(
                         span,
                         "T001",
-                        format!("integer literal out of range for `{ty}`"),
+                        format!("integer literal out of range for `{name}`"),
                     );
                     return None;
                 }
+                if ty.is_none() {
+                    self.inferred_types
+                        .integers
+                        .insert(*token_offset, name.into());
+                }
                 Some(Value {
                     comptime: true,
-                    ..Value::new(plain(ty))
+                    ..Value::new(plain(name))
                 })
             }
             ExprKind::Float { number, ty } => {
@@ -1375,18 +1493,13 @@ impl FunctionCheck<'_> {
                     ..Value::new(ty)
                 })
             }
-            ExprKind::Call {
-                name,
-                actuals,
-                args,
-            } => self.call(env, name, actuals, args, span, reachable),
+            ExprKind::Call { .. } => self.call(env, expr, reachable),
             ExprKind::ViewPlace(_) => unreachable!("view places are checked by their operation"),
             ExprKind::Variant {
                 ty,
                 variant,
                 payload,
             } => {
-                let value = payload.as_ref().map(|expr| self.expr(env, expr, reachable));
                 let Some(id) = self.functions.find_enum(self.function.span.file, ty) else {
                     self.error(span, "N001", format!("unknown enum `{ty}`"));
                     return None;
@@ -1397,6 +1510,10 @@ impl FunctionCheck<'_> {
                     self.error(span, "N001", format!("unknown variant `{ty}::{variant}`"));
                     return None;
                 };
+                let expected = variant_decl.payload.as_deref().map(plain);
+                let value = payload
+                    .as_ref()
+                    .map(|expr| self.expr_expected(env, expr, reachable, expected.as_ref()));
                 match (&variant_decl.payload, value) {
                     (Some(expected), Some(Some(info))) => {
                         if !self.require(&info, &plain(expected), payload.as_ref().unwrap().span) {
@@ -1418,41 +1535,80 @@ impl FunctionCheck<'_> {
         }
     }
 
-    fn call(
-        &mut self,
-        env: &mut Env,
-        name: &str,
-        actuals: &[Actual],
-        args: &[Arg],
-        span: Span,
-        reachable: bool,
-    ) -> Option<Value> {
+    fn call(&mut self, env: &mut Env, expr: &Expr, reachable: bool) -> Option<Value> {
+        let ExprKind::Call {
+            name,
+            actuals,
+            args,
+            token_offset,
+        } = &expr.kind
+        else {
+            unreachable!("expected a call expression");
+        };
+        let span = expr.span;
         if let Some(operation) = ByteViewOp::named(name) {
             return self.byte_view_call(env, operation, actuals, args, span, reachable);
         }
+        let file = self.function.span.file;
+        let conversion = self.functions.scalar_bits(file, name);
+        let operation = self.functions.intrinsic(file, name);
+        let callee = if conversion.is_none() && operation.is_none() {
+            self.functions
+                .find(file, name)
+                .map(|index| self.functions.definitions[index])
+        } else {
+            None
+        };
         // Earlier argument values remain in use while later arguments evaluate.
         let enclosing_origins = env.operand_origins.clone();
         let mut values = Vec::with_capacity(args.len());
-        for arg in args {
-            let value = self.expr(env, &arg.value, reachable);
+        for (index, arg) in args.iter().enumerate() {
+            let expected = if let (Some(conversion), [Actual::Type(ty)]) =
+                (conversion.as_ref(), actuals.as_slice())
+            {
+                Some(plain(conversion.types(ty).0))
+            } else if let Some(operation) = &operation {
+                Some(plain(operation.operand))
+            } else {
+                callee.and_then(|callee| {
+                    let param = callee.params.get(index)?;
+                    let Type::Plain(name) = &param.ty else {
+                        return None;
+                    };
+                    let actual = callee
+                        .formals
+                        .iter()
+                        .zip(actuals)
+                        .find_map(|(formal, actual)| match (formal, actual) {
+                            (Formal::Type { name: formal, .. }, Actual::Type(actual))
+                                if formal == name =>
+                            {
+                                Some(actual)
+                            }
+                            _ => None,
+                        });
+                    Some(plain(actual.unwrap_or(name)))
+                })
+            };
+            let value = self.expr_expected(env, arg, reachable, expected.as_ref());
             if let Some(value) = &value {
                 env.operand_origins.extend(
                     value
                         .origins
                         .iter()
                         .cloned()
-                        .map(|origin| (origin, arg.value.span)),
+                        .map(|origin| (origin, arg.span)),
                 );
             }
             values.push(value);
         }
         env.operand_origins = enclosing_origins;
-        if let Some(conversion) = self.functions.scalar_bits(self.function.span.file, name) {
-            let ([Actual::Type(ty)], [arg]) = (actuals, args) else {
+        if let Some(conversion) = conversion {
+            let ([Actual::Type(ty)], [arg]) = (actuals.as_slice(), args.as_slice()) else {
                 self.error(span, "T001", "incorrect scalar conversion arguments");
                 return None;
             };
-            if !self.copy_type(ty) || arg.comptime {
+            if !self.copy_type(ty) {
                 self.error(
                     span,
                     "T001",
@@ -1462,28 +1618,30 @@ impl FunctionCheck<'_> {
             }
             let (input, output) = conversion.types(ty);
             return self
-                .require(values[0].as_ref()?, &plain(input), arg.value.span)
+                .require(values[0].as_ref()?, &plain(input), arg.span)
                 .then(|| Value::new(plain(output)));
         }
-        if let Some(operation) = self.functions.intrinsic(self.function.span.file, name) {
+        if let Some(operation) = operation {
             if !actuals.is_empty() || args.len() != 2 {
                 self.error(span, "T001", "incorrect intrinsic arguments");
             }
             for (arg, value) in args.iter().zip(&values) {
-                if arg.comptime {
-                    self.error(arg.value.span, "T002", "unexpected comptime marker");
-                }
                 if let Some(value) = value {
-                    self.require(value, &plain(operation.operand), arg.value.span);
+                    self.require(value, &plain(operation.operand), arg.span);
                 }
             }
-            return Some(Value::new(plain(operation.result())));
+            return Some(Value {
+                comptime: operation.comptime_u32()
+                    && values
+                        .iter()
+                        .all(|value| value.as_ref().is_some_and(|info| info.comptime)),
+                ..Value::new(plain(operation.result()))
+            });
         }
-        let Some(index) = self.functions.find(self.function.span.file, name) else {
+        let Some(callee) = callee else {
             self.error(span, "N001", format!("unknown function `{name}`"));
             return None;
         };
-        let callee = self.functions.definitions[index];
         if callee.body.is_none() && !self.in_unsafe {
             let mut diagnostic = Diagnostic::error(
                 span,
@@ -1504,7 +1662,9 @@ impl FunctionCheck<'_> {
                 format!("effects of `{name}` exceed the caller's declared effects"),
             );
         }
-        if actuals.len() != callee.formals.len() || args.len() != callee.params.len() {
+        if args.len() != callee.params.len()
+            || (!actuals.is_empty() && actuals.len() != callee.formals.len())
+        {
             self.error(
                 span,
                 "T001",
@@ -1514,6 +1674,43 @@ impl FunctionCheck<'_> {
         }
         let mut types = BTreeMap::new();
         let mut lifetimes = BTreeMap::new();
+        let inferring = actuals.is_empty() && !callee.formals.is_empty();
+        if inferring {
+            if values.iter().any(Option::is_none) {
+                return None;
+            }
+            for (param, value) in callee.params.iter().zip(values.iter().flatten()) {
+                infer_from_parameter(&param.ty, &value.ty, &mut types, &mut lifetimes);
+            }
+            types.retain(|name, _| callee.formals.iter().any(
+                |formal| matches!(formal, Formal::Type { name: formal_name, .. } if formal_name == name),
+            ));
+            lifetimes.retain(|name, _| {
+                callee.formals.iter().any(
+                    |formal| matches!(formal, Formal::Lifetime(formal_name) if formal_name == name),
+                )
+            });
+            for formal in &callee.formals {
+                let (name, inferred) = match formal {
+                    Formal::Type { name, .. } => (
+                        name.as_str(),
+                        types
+                            .get(name.as_str())
+                            .is_some_and(|ty| self.copy_type(ty)),
+                    ),
+                    Formal::Lifetime(name) => (
+                        name.as_str(),
+                        lifetimes
+                            .get(name.as_str())
+                            .is_some_and(|lifetime| self.visible_lifetime(env, lifetime)),
+                    ),
+                };
+                if !inferred {
+                    self.error(span, "T001", format!("cannot infer generic argument for `{name}`; supply the generic arguments explicitly"));
+                    return None;
+                }
+            }
+        }
         for (formal, actual) in callee.formals.iter().zip(actuals) {
             match (formal, actual) {
                 (Formal::Type { name, .. }, Actual::Type(ty)) if self.copy_type(ty) => {
@@ -1534,12 +1731,10 @@ impl FunctionCheck<'_> {
         }
         let mut valid = true;
         let mut origins = BTreeSet::new();
-        for ((param, arg), value) in callee.params.iter().zip(args).zip(values) {
-            if arg.comptime != param.comptime
-                || (arg.comptime && value.as_ref().is_some_and(|info| !info.comptime))
-            {
+        for ((param, arg), value) in callee.params.iter().zip(args).zip(&values) {
+            if param.comptime && value.as_ref().is_some_and(|info| !info.comptime) {
                 self.error(
-                    arg.value.span,
+                    arg.span,
                     "T002",
                     "argument does not satisfy the comptime parameter contract",
                 );
@@ -1547,19 +1742,32 @@ impl FunctionCheck<'_> {
             }
             if let Some(info) = value {
                 valid &= self.require(
-                    &info,
+                    info,
                     &substitute(
                         &self.functions.resolve_type(callee.span.file, &param.ty),
                         &types,
                         &lifetimes,
                     ),
-                    arg.value.span,
+                    arg.span,
                 );
                 if callee.origins.contains(&param.name) {
-                    origins.extend(info.origins);
+                    origins.extend(info.origins.iter().cloned());
                 }
             } else {
                 valid = false;
+            }
+        }
+        if valid && inferring {
+            let arguments: Vec<_> = callee
+                .formals
+                .iter()
+                .filter_map(|formal| match formal {
+                    Formal::Type { name, .. } => Some(types[name.as_str()].to_owned()),
+                    Formal::Lifetime(_) => None,
+                })
+                .collect();
+            if !arguments.is_empty() {
+                self.inferred_types.calls.insert(*token_offset, arguments);
             }
         }
         valid.then(|| Value {
@@ -1579,7 +1787,7 @@ impl FunctionCheck<'_> {
         env: &mut Env,
         operation: ByteViewOp,
         actuals: &[Actual],
-        args: &[Arg],
+        args: &[Expr],
         span: Span,
         reachable: bool,
     ) -> Option<Value> {
@@ -1653,20 +1861,20 @@ impl FunctionCheck<'_> {
                     self.error(span, "T001", "expected a named byte view");
                     return None;
                 };
-                let ExprKind::ViewPlace(name) = &place.value.kind else {
-                    self.error(place.value.span, "T001", "expected a named byte view");
+                let ExprKind::ViewPlace(name) = &place.kind else {
+                    self.error(place.span, "T001", "expected a named byte view");
                     return None;
                 };
-                if !actuals.is_empty() || args.len() != operands.len() || place.comptime {
+                if !actuals.is_empty() || args.len() != operands.len() {
                     self.error(span, "T001", "incorrect byte view operation arguments");
                     return None;
                 }
-                let binding = self.binding(env, name, place.value.span)?;
+                let binding = self.binding(env, name, place.span)?;
                 if !matches!(binding.ty, Type::ByteView { .. }) {
-                    self.error(place.value.span, "T001", "expected a byte view");
+                    self.error(place.span, "T001", "expected a byte view");
                     return None;
                 }
-                if !self.access(env, &binding, name, place.value.span, false, reachable) {
+                if !self.access(env, &binding, name, place.span, false, reachable) {
                     return None;
                 }
                 let enclosing_origins = env.operand_origins.clone();
@@ -1674,7 +1882,7 @@ impl FunctionCheck<'_> {
                     binding
                         .origins
                         .into_iter()
-                        .map(|origin| (origin, place.value.span)),
+                        .map(|origin| (origin, place.span)),
                 );
                 let newly_indexed = env.indexed_views.insert(name.clone());
                 let mut valid = true;
@@ -1696,7 +1904,7 @@ impl FunctionCheck<'_> {
         &mut self,
         env: &mut Env,
         actuals: &[Actual],
-        args: &[Arg],
+        args: &[Expr],
         span: Span,
         reachable: bool,
     ) -> Option<Value> {
@@ -1708,18 +1916,18 @@ impl FunctionCheck<'_> {
             );
             return None;
         };
-        if !matches!(source.value.kind, ExprKind::Move(_)) || source.comptime {
+        if !matches!(source.kind, ExprKind::Move(_)) {
             self.error(
-                source.value.span,
+                source.span,
                 "T001",
                 "split source must be a moved byte view",
             );
             return None;
         }
-        let value = self.expr(env, &source.value, reachable)?;
+        let value = self.expr(env, source, reachable)?;
         if !matches!(value.ty, Type::ByteView { .. }) {
             self.error(
-                source.value.span,
+                source.span,
                 "T001",
                 "split source must be a moved byte view",
             );
@@ -1731,7 +1939,7 @@ impl FunctionCheck<'_> {
                 .origins
                 .iter()
                 .cloned()
-                .map(|origin| (origin, source.value.span)),
+                .map(|origin| (origin, source.span)),
         );
         let position = self.view_operand(env, at, &plain("u32"), reachable);
         env.operand_origins = enclosing_origins;
@@ -1741,16 +1949,44 @@ impl FunctionCheck<'_> {
     fn view_operand(
         &mut self,
         env: &mut Env,
-        arg: &Arg,
+        arg: &Expr,
         ty: &Type,
         reachable: bool,
     ) -> Option<Value> {
-        if arg.comptime {
-            self.error(arg.value.span, "T002", "unexpected comptime marker");
-            return None;
+        let value = self.expr_expected(env, arg, reachable, Some(ty))?;
+        self.require(&value, ty, arg.span).then_some(value)
+    }
+}
+
+fn infer_from_parameter<'a>(
+    param: &'a Type,
+    value: &'a Type,
+    types: &mut BTreeMap<&'a str, &'a str>,
+    lifetimes: &mut BTreeMap<&'a str, &'a str>,
+) {
+    if let (Some(formal), Some(actual)) = (param.lifetime(), value.lifetime()) {
+        lifetimes.entry(formal).or_insert(actual);
+    }
+    let (pattern, actual) = match (param, value) {
+        (Type::Plain(formal), Type::Plain(actual)) => {
+            types.entry(formal).or_insert(actual);
+            return;
         }
-        let value = self.expr(env, &arg.value, reachable)?;
-        self.require(&value, ty, arg.value.span).then_some(value)
+        (Type::Own(pattern), Type::Own(actual))
+        | (
+            Type::Ref {
+                target: pattern, ..
+            },
+            Type::Ref { target: actual, .. },
+        ) => (pattern, actual),
+        _ => return,
+    };
+    if pattern.args.is_empty() && actual.args.is_empty() {
+        types.entry(&pattern.name).or_insert(&actual.name);
+    } else if pattern.name == actual.name {
+        for (formal, actual) in pattern.args.iter().zip(&actual.args) {
+            types.entry(formal).or_insert(actual);
+        }
     }
 }
 
@@ -1823,6 +2059,10 @@ pub(crate) enum ScalarOperator {
 }
 
 impl Intrinsic {
+    pub(crate) fn comptime_u32(&self) -> bool {
+        self.operand == "u32" && matches!(self.operator, ScalarOperator::Less | ScalarOperator::Add)
+    }
+
     pub fn result(&self) -> &'static str {
         match self.operator {
             ScalarOperator::Less | ScalarOperator::Equal => "bool",

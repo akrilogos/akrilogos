@@ -19,7 +19,7 @@ fn write_split['r](view: &'r mut [u8], at: u32) -> bool {
         .Split(left, right) {
             match split_bytes_mut(move(left), 1u32) {
                 .Split(first, second) {
-                    return write_three['r](move(first), move(second), move(right));
+                    return write_three(move(first), move(second), move(right));
                 }
                 .OutOfBounds {
                     return false;
@@ -33,9 +33,9 @@ fn split_edge['r](view: &'r mut [u8], at: u32, empty_left: bool) -> bool {
     match split_bytes_mut(move(view), at) {
         .Split(left, right) {
             if empty_left {
-                return empty['r](move(left));
+                return empty(move(left));
             } else {
-                return empty['r](move(right));
+                return empty(move(right));
             }
         }
         .OutOfBounds {
@@ -48,50 +48,50 @@ fn exercise(buffer_input: own ByteBuffer, at: u32) -> u32 effects(foreign, relea
     var buffer: own ByteBuffer = move(buffer_input);
     region 'r {
         let reference: &'r mut ByteBuffer = borrow_mut['r](buffer);
-        var view: &'r mut [u8] = view_bytes_mut['r](move(reference));
-        if write_split['r](move(view), at) {} else {
+        var view = view_bytes_mut['r](move(reference));
+        if write_split(move(view), at) {} else {
             release_byte_buffer(move(buffer));
             return 1u32;
         }
-        if check_bounds['r](view_bytes_mut['r](borrow_mut['r](buffer))) {} else {
+        if check_bounds(view_bytes_mut['r](borrow_mut['r](buffer))) {} else {
             release_byte_buffer(move(buffer));
             return 2u32;
         }
-        if split_edge['r](view_bytes_mut['r](borrow_mut['r](buffer)), 0u32, true) {} else {
+        if split_edge(view_bytes_mut['r](borrow_mut['r](buffer)), 0u32, true) {} else {
             release_byte_buffer(move(buffer));
             return 3u32;
         }
-        if split_edge['r](view_bytes_mut['r](borrow_mut['r](buffer)), 4u32, false) {} else {
+        if split_edge(view_bytes_mut['r](borrow_mut['r](buffer)), 4u32, false) {} else {
             release_byte_buffer(move(buffer));
             return 4u32;
         }
-        let bad: &'r mut [u8] = view_bytes_mut['r](borrow_mut['r](buffer));
+        let bad = view_bytes_mut['r](borrow_mut['r](buffer));
         match split_bytes_mut(move(bad), 4294967295u32) {
             .Split(left, right) {
                 release_byte_buffer(move(buffer));
                 return 5u32;
             }
             .OutOfBounds {
-                if eq_u32(byte_at['r](borrow['r](buffer), 0u32), 11u32) {} else {
+                if eq_u32(byte_at(borrow['r](buffer), 0u32), 11u32) {} else {
                     release_byte_buffer(move(buffer));
                     return 6u32;
                 }
-                if eq_u32(byte_at['r](borrow['r](buffer), 1u32), 22u32) {} else {
+                if eq_u32(byte_at(borrow['r](buffer), 1u32), 22u32) {} else {
                     release_byte_buffer(move(buffer));
                     return 7u32;
                 }
-                if eq_u32(byte_at['r](borrow['r](buffer), 2u32), 33u32) {} else {
+                if eq_u32(byte_at(borrow['r](buffer), 2u32), 33u32) {} else {
                     release_byte_buffer(move(buffer));
                     return 8u32;
                 }
-                if eq_u32(byte_at['r](borrow['r](buffer), 3u32), 3u32) {} else {
+                if eq_u32(byte_at(borrow['r](buffer), 3u32), 3u32) {} else {
                     release_byte_buffer(move(buffer));
                     return 9u32;
                 }
             }
         }
-        clear_bytes['r](borrow_mut['r](buffer));
-        if split_edge['r](view_bytes_mut['r](borrow_mut['r](buffer)), 0u32, true) {} else {
+        clear_bytes(borrow_mut['r](buffer));
+        if split_edge(view_bytes_mut['r](borrow_mut['r](buffer)), 0u32, true) {} else {
             release_byte_buffer(move(buffer));
             return 10u32;
         }
@@ -104,15 +104,15 @@ fn main() -> u32 effects(allocate, foreign, release) {
     var buffer: own ByteBuffer = empty_byte_buffer();
     let allocator: own Allocator = system_allocator();
     region 'r {
-        let view: &'r mut [u8] = view_bytes_mut['r](borrow_mut['r](buffer));
+        let view = view_bytes_mut['r](borrow_mut['r](buffer));
         match split_bytes_mut(move(view), 0u32) {
             .Split(left, right) {
-                if empty['r](move(left)) {} else {
+                if empty(move(left)) {} else {
                     release_byte_buffer(move(buffer));
                     release_allocator(move(allocator));
                     return 11u32;
                 }
-                if empty['r](move(right)) {} else {
+                if empty(move(right)) {} else {
                     release_byte_buffer(move(buffer));
                     release_allocator(move(allocator));
                     return 12u32;
@@ -129,7 +129,7 @@ fn main() -> u32 effects(allocate, foreign, release) {
             if eq_u32(index, 4u32) {
                 break;
             } else {}
-            if append_byte['r, 'r](borrow_mut['r](buffer), borrow['r](allocator), index) {} else {
+            if append_byte(borrow_mut['r](buffer), borrow['r](allocator), index) {} else {
                 release_byte_buffer(move(buffer));
                 release_allocator(move(allocator));
                 return 14u32;

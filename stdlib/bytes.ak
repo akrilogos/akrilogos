@@ -29,28 +29,28 @@ pub fn release_byte_buffer(buffer: own ByteBuffer) -> unit effects(foreign, rele
 }
 
 pub fn byte_len['r](buffer: &'r ByteBuffer) -> u32 effects(foreign) {
-    return unsafe { ak_std_byte_len['r](buffer) };
+    return unsafe { ak_std_byte_len(buffer) };
 }
 
 pub fn byte_at['r](buffer: &'r ByteBuffer, offset: u32) -> u32 effects(foreign) {
-    return unsafe { ak_std_byte_at['r](buffer, offset) };
+    return unsafe { ak_std_byte_at(buffer, offset) };
 }
 
 pub fn append_byte['b, 'a](buffer: &'b mut ByteBuffer, allocator: &'a Allocator, byte: u32) -> bool effects(allocate, foreign) {
-    return primitive_eq_u32(unsafe { ak_std_append_byte['b, 'a](move(buffer), allocator, byte) }, 0u32);
+    return primitive_eq_u32(unsafe { ak_std_append_byte(move(buffer), allocator, byte) }, 0u32);
 }
 
 pub fn reserve_bytes['b, 'a](buffer: &'b mut ByteBuffer, allocator: &'a Allocator, capacity: u32) -> bool effects(allocate, foreign) {
-    return primitive_eq_u32(unsafe { ak_std_reserve_bytes['b, 'a](move(buffer), allocator, capacity) }, 0u32);
+    return primitive_eq_u32(unsafe { ak_std_reserve_bytes(move(buffer), allocator, capacity) }, 0u32);
 }
 
 pub fn clear_bytes['b](buffer: &'b mut ByteBuffer) -> unit effects(foreign) {
-    unsafe { ak_std_clear_bytes['b](move(buffer)) };
+    unsafe { ak_std_clear_bytes(move(buffer)) };
     return unit;
 }
 
 pub fn get_byte['r](buffer: &'r ByteBuffer, offset: u32) -> ByteAt effects(foreign) {
-    let result = byte_at['r](buffer, offset);
+    let result = byte_at(buffer, offset);
     if primitive_eq_u32(result, 256u32) {
         return ByteAt::OutOfBounds;
     } else {
@@ -87,22 +87,22 @@ fn byte_range_comparison(status: u32) -> ByteRangeComparison {
 }
 
 pub fn equal_byte_ranges['l, 'r](left: &'l ByteBuffer, left_offset: u32, right: &'r ByteBuffer, right_offset: u32, count: u32) -> ByteRangeComparison effects(foreign) {
-    return byte_range_comparison(unsafe { ak_std_equal_byte_ranges['l, 'r](left, left_offset, right, right_offset, count) });
+    return byte_range_comparison(unsafe { ak_std_equal_byte_ranges(left, left_offset, right, right_offset, count) });
 }
 
 pub fn starts_with_bytes['b, 'n](buffer: &'b ByteBuffer, offset: u32, count: u32, needle: &'n ByteBuffer, needle_offset: u32, needle_count: u32) -> ByteRangeComparison effects(foreign) {
-    return byte_range_comparison(unsafe { ak_std_match_byte_edge['b, 'n](buffer, offset, count, needle, needle_offset, needle_count, 0u32) });
+    return byte_range_comparison(unsafe { ak_std_match_byte_edge(buffer, offset, count, needle, needle_offset, needle_count, 0u32) });
 }
 
 pub fn ends_with_bytes['b, 'n](buffer: &'b ByteBuffer, offset: u32, count: u32, needle: &'n ByteBuffer, needle_offset: u32, needle_count: u32) -> ByteRangeComparison effects(foreign) {
-    return byte_range_comparison(unsafe { ak_std_match_byte_edge['b, 'n](buffer, offset, count, needle, needle_offset, needle_count, 1u32) });
+    return byte_range_comparison(unsafe { ak_std_match_byte_edge(buffer, offset, count, needle, needle_offset, needle_count, 1u32) });
 }
 
 pub fn find_byte['b](buffer: &'b ByteBuffer, offset: u32, count: u32, byte: u32) -> FindByte effects(foreign) {
     var found_offset = 0u32;
     var status = 0u32;
     region 'out {
-        status = unsafe { ak_std_find_byte['b, 'out](buffer, offset, count, byte, borrow_mut['out](found_offset)) };
+        status = unsafe { ak_std_find_byte(buffer, offset, count, byte, borrow_mut['out](found_offset)) };
     }
     return find_byte_result(status, found_offset);
 }
@@ -111,7 +111,7 @@ pub fn find_last_byte['b](buffer: &'b ByteBuffer, offset: u32, count: u32, byte:
     var found_offset = 0u32;
     var status = 0u32;
     region 'out {
-        status = unsafe { ak_std_find_last_byte['b, 'out](buffer, offset, count, byte, borrow_mut['out](found_offset)) };
+        status = unsafe { ak_std_find_last_byte(buffer, offset, count, byte, borrow_mut['out](found_offset)) };
     }
     return find_byte_result(status, found_offset);
 }
@@ -134,7 +134,7 @@ pub fn find_bytes['b, 'n](buffer: &'b ByteBuffer, offset: u32, count: u32, needl
     var found_offset = 0u32;
     var status = 0u32;
     region 'out {
-        status = unsafe { ak_std_find_bytes['b, 'n, 'out](buffer, offset, count, needle, needle_offset, needle_count, borrow_mut['out](found_offset)) };
+        status = unsafe { ak_std_find_bytes(buffer, offset, count, needle, needle_offset, needle_count, borrow_mut['out](found_offset)) };
     }
     return find_bytes_result(status, found_offset);
 }
@@ -143,7 +143,7 @@ pub fn find_last_bytes['b, 'n](buffer: &'b ByteBuffer, offset: u32, count: u32, 
     var found_offset = 0u32;
     var status = 0u32;
     region 'out {
-        status = unsafe { ak_std_find_last_bytes['b, 'n, 'out](buffer, offset, count, needle, needle_offset, needle_count, borrow_mut['out](found_offset)) };
+        status = unsafe { ak_std_find_last_bytes(buffer, offset, count, needle, needle_offset, needle_count, borrow_mut['out](found_offset)) };
     }
     return find_bytes_result(status, found_offset);
 }
@@ -174,11 +174,11 @@ fn append_result(status: u32) -> AppendBytes {
 }
 
 pub fn append_bytes['d, 'a, 's](destination: &'d mut ByteBuffer, allocator: &'a Allocator, source: &'s ByteBuffer, offset: u32, count: u32) -> AppendBytes effects(allocate, foreign) {
-    return append_result(unsafe { ak_std_append_bytes['d, 'a, 's](move(destination), allocator, source, offset, count) });
+    return append_result(unsafe { ak_std_append_bytes(move(destination), allocator, source, offset, count) });
 }
 
 pub fn append_str['d, 'a](destination: &'d mut ByteBuffer, allocator: &'a Allocator, text: Str) -> AppendBytes effects(allocate, foreign) {
-    return append_result(unsafe { ak_std_append_str['d, 'a](move(destination), allocator, text) });
+    return append_result(unsafe { ak_std_append_str(move(destination), allocator, text) });
 }
 
 pub enum ByteOrder { Little, Big }
@@ -199,7 +199,7 @@ pub fn read_uint['b](buffer: &'b ByteBuffer, offset: u32, width: u32, order: Byt
     var value = 0u64;
     var status = 0u32;
     region 'out {
-        status = unsafe { ak_std_read_uint['b, 'out](buffer, offset, width, big_endian(order), borrow_mut['out](value)) };
+        status = unsafe { ak_std_read_uint(buffer, offset, width, big_endian(order), borrow_mut['out](value)) };
     }
     if primitive_eq_u32(status, 0u32) {
         return ReadUint::Value(value);
@@ -212,7 +212,7 @@ pub fn read_uint['b](buffer: &'b ByteBuffer, offset: u32, width: u32, order: Byt
 }
 
 pub fn append_uint['b, 'a](buffer: &'b mut ByteBuffer, allocator: &'a Allocator, value: u64, width: u32, order: ByteOrder) -> AppendUint effects(allocate, foreign) {
-    let status = unsafe { ak_std_append_uint['b, 'a](move(buffer), allocator, value, width, big_endian(order)) };
+    let status = unsafe { ak_std_append_uint(move(buffer), allocator, value, width, big_endian(order)) };
     if primitive_eq_u32(status, 0u32) {
         return AppendUint::Complete;
     }

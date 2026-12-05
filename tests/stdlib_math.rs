@@ -93,7 +93,7 @@ fn float_math_uses_typed_literals_and_links_libm() {
 fn constant(comptime value: f32) -> f32 { return value; }
 fn identity[T: Copy](value: T) -> T { return value; }
 fn float_payload() -> bool effects(foreign) {
-    match Number::Value(identity[f32](constant(comptime -0.0f32))) {
+    match Number::Value(identity(constant(-0.0f32))) {
         .Value(value) { return signbit_f32(value); }
     }
 }\n",

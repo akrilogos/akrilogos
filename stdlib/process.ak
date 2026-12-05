@@ -24,7 +24,7 @@ pub fn empty_child() -> own Child effects(foreign) {
 }
 
 pub fn push_arg['c, 'a, 'b](command: &'c mut Command, allocator: &'a Allocator, arg: &'b ByteBuffer) -> CommandArg effects(allocate, foreign) {
-    let status = unsafe { ak_std_push_command_arg['c, 'a, 'b](move(command), allocator, arg) };
+    let status = unsafe { ak_std_push_command_arg(move(command), allocator, arg) };
     if primitive_eq_u32(status, 0u32) {
         return CommandArg::Added;
     }
@@ -40,11 +40,11 @@ pub fn release_command(command: own Command) -> unit effects(foreign, release) {
 }
 
 pub fn spawn['c, 'p](command: &'c Command, child: &'p mut Child) -> SpawnChild effects(allocate, block, foreign, io, nondeterministic, spawn) {
-    return spawn_result(unsafe { ak_std_spawn_child['c, 'p](command, move(child)) });
+    return spawn_result(unsafe { ak_std_spawn_child(command, move(child)) });
 }
 
 pub fn spawn_in['c, 'p, 'd](command: &'c Command, child: &'p mut Child, directory: &'d ByteBuffer) -> SpawnChild effects(allocate, block, foreign, io, nondeterministic, spawn) {
-    return spawn_result(unsafe { ak_std_spawn_child_in['c, 'p, 'd](command, move(child), directory) });
+    return spawn_result(unsafe { ak_std_spawn_child_in(command, move(child), directory) });
 }
 
 fn spawn_result(status: u32) -> SpawnChild {
@@ -64,7 +64,7 @@ pub fn wait(child: own Child) -> ChildExit effects(block, foreign, nondeterminis
     var status = 0u32;
     var output = 0u32;
     region 'out {
-        status = unsafe { ak_std_wait_child['out](move(child), borrow_mut['out](output)) };
+        status = unsafe { ak_std_wait_child(move(child), borrow_mut['out](output)) };
     }
     return exit_result(status, output);
 }
@@ -73,7 +73,7 @@ pub fn kill['p](child: &'p mut Child) -> ChildExit effects(block, foreign, nonde
     var status = 0u32;
     var output = 0u32;
     region 'out {
-        status = unsafe { ak_std_kill_child['p, 'out](move(child), borrow_mut['out](output)) };
+        status = unsafe { ak_std_kill_child(move(child), borrow_mut['out](output)) };
     }
     return exit_result(status, output);
 }
@@ -82,7 +82,7 @@ pub fn try_wait['p](child: &'p mut Child) -> ChildPoll effects(foreign, nondeter
     var status = 0u32;
     var output = 0u32;
     region 'out {
-        status = unsafe { ak_std_try_wait_child['p, 'out](move(child), borrow_mut['out](output)) };
+        status = unsafe { ak_std_try_wait_child(move(child), borrow_mut['out](output)) };
     }
     if primitive_eq_u32(status, 4u32) {
         return ChildPoll::Running;

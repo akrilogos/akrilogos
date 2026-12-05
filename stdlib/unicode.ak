@@ -11,7 +11,7 @@ pub fn utf8_count['b](buffer: &'b ByteBuffer, offset: u32, count: u32) -> CountU
     var output = 0u32;
     var status = 0u32;
     region 'out {
-        status = unsafe { ak_std_count_utf8['b, 'out](buffer, offset, count, borrow_mut['out](output)) };
+        status = unsafe { ak_std_count_utf8(buffer, offset, count, borrow_mut['out](output)) };
     }
     if primitive_eq_u32(status, 0u32) {
         return CountUtf8::Count(output);
@@ -24,7 +24,7 @@ pub fn utf8_count['b](buffer: &'b ByteBuffer, offset: u32, count: u32) -> CountU
 }
 
 pub fn utf8_validate['b](buffer: &'b ByteBuffer, offset: u32, count: u32) -> ValidateUtf8 effects(foreign) {
-    match utf8_count['b](buffer, offset, count) {
+    match utf8_count(buffer, offset, count) {
         .Count(value) { return ValidateUtf8::Valid; }
         .OutOfBounds { return ValidateUtf8::OutOfBounds; }
         .InvalidUtf8(index) { return ValidateUtf8::InvalidUtf8(index); }
@@ -35,7 +35,7 @@ pub fn utf8_next['b, 'c](buffer: &'b ByteBuffer, cursor: &'c mut u32, end: u32) 
     var output = 0u32;
     var status = 0u32;
     region 'out {
-        status = unsafe { ak_std_next_utf8['b, 'c, 'out](buffer, move(cursor), end, borrow_mut['out](output)) };
+        status = unsafe { ak_std_next_utf8(buffer, move(cursor), end, borrow_mut['out](output)) };
     }
     if primitive_eq_u32(status, 0u32) {
         return NextUtf8::Codepoint(output);
@@ -51,7 +51,7 @@ pub fn utf8_next['b, 'c](buffer: &'b ByteBuffer, cursor: &'c mut u32, end: u32) 
 }
 
 pub fn append_utf8['b, 'a](buffer: &'b mut ByteBuffer, allocator: &'a Allocator, codepoint: u32) -> AppendUtf8 effects(allocate, foreign) {
-    let status = unsafe { ak_std_append_utf8['b, 'a](move(buffer), allocator, codepoint) };
+    let status = unsafe { ak_std_append_utf8(move(buffer), allocator, codepoint) };
     if primitive_eq_u32(status, 0u32) {
         return AppendUtf8::Complete;
     }

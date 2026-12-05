@@ -29,8 +29,9 @@ pub fn compile_source(source: &str, mode: CompileMode) -> Result<String, Diagnos
     let mut diagnostics = Diagnostics::default();
     let program = parse_source(source, 0, &mut diagnostics);
     if diagnostics.is_empty() {
-        let functions = Functions::single(&program, &mut diagnostics);
-        check_functions(&functions, &CheckOptions::default(), &mut diagnostics, None);
+        let mut functions = Functions::single(&program, &mut diagnostics);
+        functions.inferred_types =
+            check_functions(&functions, &CheckOptions::default(), &mut diagnostics, None);
         if diagnostics.is_empty() {
             return compile_functions(&functions, mode);
         }
@@ -139,7 +140,26 @@ fn compile_module(
         }
     }
     let mut index = 0;
+    // Count the final worklist, including instances discovered through cached fragments.
+    let mut specialization_counts = BTreeMap::new();
     while let Some(instance) = module.instances.get(index).cloned() {
+        if !instance.constants.is_empty() {
+            let count = specialization_counts.entry(instance.function).or_insert(0);
+            *count += 1;
+            if *count > 1024 {
+                let function = functions.definitions[instance.function];
+                return Err(Diagnostics {
+                    items: vec![Diagnostic::error(
+                        function.span,
+                        "T002",
+                        format!(
+                            "more than 1024 compile-time specializations of `{}`",
+                            function.name
+                        ),
+                    )],
+                });
+            }
+        }
         if let Some((cache, inputs, interfaces)) = &mut incremental {
             if let Some(body) = inputs[instance.function] {
                 let file = functions.definitions[instance.function].span.file;
@@ -150,6 +170,7 @@ fn compile_module(
                         body,
                         &instance.types,
                         &instance.constants,
+                        &functions.inferred_types[instance.function],
                     ),
                     functions,
                     interfaces,
@@ -513,7 +534,7 @@ fn collect_borrowed_names<'a>(block: &'a Block, names: &mut BTreeSet<&'a str>) {
             }
             ExprKind::Call { args, .. } => {
                 for arg in args {
-                    visit_expr(&arg.value, names);
+                    visit_expr(arg, names);
                 }
             }
             ExprKind::Variant {
@@ -541,7 +562,9 @@ fn collect_borrowed_names<'a>(block: &'a Block, names: &mut BTreeSet<&'a str>) {
                     collect_borrowed_names(&arm.body, names);
                 }
             }
-            Stmt::Loop(body) | Stmt::Region { body, .. } => collect_borrowed_names(body, names),
+            Stmt::Loop(body) | Stmt::Region { body, .. } | Stmt::Unroll { body, .. } => {
+                collect_borrowed_names(body, names);
+            }
             Stmt::Break(_) | Stmt::Continue(_) => {}
         }
     }
@@ -573,11 +596,13 @@ struct LoopTargets {
     header: usize,
     exit: usize,
     has_break: bool,
+    has_continue: bool,
 }
 
 struct FunctionIr<'a, 'm> {
     module: &'m mut Module<'a>,
     function: &'a Function,
+    inferred_types: &'a crate::checker::InferredTypes,
     types: BTreeMap<&'a str, &'a str>,
     constants: BTreeMap<&'a str, u64>,
     scopes: Vec<BTreeMap<&'a str, Local>>,
@@ -593,9 +618,11 @@ struct FunctionIr<'a, 'm> {
 impl<'a, 'm> FunctionIr<'a, 'm> {
     fn new(module: &'m mut Module<'a>, instance: &Instance) -> Self {
         let function = module.functions.definitions[instance.function];
+        let inferred_types = &module.functions.inferred_types[instance.function];
         Self {
             module,
             function,
+            inferred_types,
             types: type_arguments(function)
                 .zip(instance.types.iter().copied())
                 .collect(),
@@ -843,6 +870,9 @@ impl<'a, 'm> FunctionIr<'a, 'm> {
                 self.expr(expr);
             }
             Stmt::If { condition, yes, no } => {
+                if let Some(condition) = self.compile_time_value(condition) {
+                    return self.block(if condition != 0 { yes } else { no });
+                }
                 let condition = self.expr(condition);
                 let yes_label = self.fresh_label();
                 let no_label = self.fresh_label();
@@ -873,6 +903,47 @@ impl<'a, 'm> FunctionIr<'a, 'm> {
                 let value = self.expr(value);
                 return self.match_arms(value, arms);
             }
+            Stmt::Unroll {
+                name, range, body, ..
+            } => {
+                if range.is_empty() {
+                    return true;
+                }
+                let exit = self.fresh_label();
+                let mut has_exit = false;
+                for attempt in range.clone() {
+                    let next = self.fresh_label();
+                    self.loops.push(LoopTargets {
+                        header: next,
+                        exit,
+                        has_break: false,
+                        has_continue: false,
+                    });
+                    self.scopes.push(BTreeMap::new());
+                    self.bind_local(name, Value::constant("i32", u64::from(attempt)), false);
+                    self.constants.insert(name, u64::from(attempt));
+                    let falls_through = self.block(body);
+                    self.constants.remove(name.as_str());
+                    self.scopes.pop();
+                    let targets = self.loops.pop().unwrap();
+                    has_exit |= targets.has_break;
+                    if targets.has_continue {
+                        if falls_through {
+                            self.jump(next);
+                        }
+                        self.label(next);
+                    } else if !falls_through {
+                        if has_exit {
+                            self.label(exit);
+                        }
+                        return has_exit;
+                    }
+                }
+                if has_exit {
+                    self.jump(exit);
+                    self.label(exit);
+                }
+            }
             Stmt::Loop(body) => {
                 let header = self.fresh_label();
                 let exit = self.fresh_label();
@@ -880,6 +951,7 @@ impl<'a, 'm> FunctionIr<'a, 'm> {
                     header,
                     exit,
                     has_break: false,
+                    has_continue: false,
                 });
                 self.jump(header);
                 self.label(header);
@@ -901,7 +973,9 @@ impl<'a, 'm> FunctionIr<'a, 'm> {
                 return false;
             }
             Stmt::Continue(_) => {
-                let header = self.loops.last().unwrap().header;
+                let targets = self.loops.last_mut().unwrap();
+                targets.has_continue = true;
+                let header = targets.header;
                 self.jump(header);
                 return false;
             }
@@ -966,9 +1040,9 @@ impl<'a, 'm> FunctionIr<'a, 'm> {
         falls_through
     }
 
-    fn split_match(&mut self, args: &'a [Arg], arms: &'a [MatchArm]) -> bool {
-        let source = self.expr(&args[0].value);
-        let at = self.expr(&args[1].value);
+    fn split_match(&mut self, args: &'a [Expr], arms: &'a [MatchArm]) -> bool {
+        let source = self.expr(&args[0]);
+        let at = self.expr(&args[1]);
         let (data, length) = self.view_parts(&source);
         let valid = self.instruction(
             "i1",
@@ -1080,6 +1154,9 @@ impl<'a, 'm> FunctionIr<'a, 'm> {
             ExprKind::Conditional {
                 condition, yes, no, ..
             } => {
+                if let Some(condition) = self.compile_time_value(condition) {
+                    return self.expr(if condition != 0 { yes } else { no });
+                }
                 let condition = self.expr(condition);
                 let yes_label = self.fresh_label();
                 let no_label = self.fresh_label();
@@ -1133,7 +1210,8 @@ impl<'a, 'm> FunctionIr<'a, 'm> {
                 name,
                 actuals,
                 args,
-            } => self.call(name, actuals, args),
+                token_offset,
+            } => self.call(name, actuals, args, *token_offset),
             ExprKind::Variant {
                 ty,
                 variant,
@@ -1160,7 +1238,14 @@ impl<'a, 'm> FunctionIr<'a, 'm> {
                 )
                 .with_kind(kind)
             }
-            ExprKind::Integer { digits, ty } => {
+            ExprKind::Integer {
+                digits,
+                ty,
+                token_offset,
+            } => {
+                let ty = ty
+                    .as_deref()
+                    .unwrap_or_else(|| &self.inferred_types.integers[token_offset]);
                 Value::constant(scalar_type(ty), integer_value(digits).unwrap())
             }
             ExprKind::Float { number, ty } => {
@@ -1172,18 +1257,52 @@ impl<'a, 'm> FunctionIr<'a, 'm> {
         }
     }
 
-    fn compile_time_value(&self, expr: &Expr) -> u64 {
+    fn compile_time_value(&self, expr: &Expr) -> Option<u64> {
         match &expr.kind {
             ExprKind::Unsafe(value) => self.compile_time_value(value),
-            ExprKind::Integer { digits, .. } => integer_value(digits).unwrap(),
-            ExprKind::Float { number, ty } => finite_float_bits(number, ty).unwrap(),
-            ExprKind::Bool(value) => u64::from(*value),
-            ExprKind::Copy(place) => self.constants[place.name.as_str()],
-            _ => unreachable!("checker validated the comptime argument"),
+            ExprKind::Integer { digits, .. } => integer_value(digits).ok(),
+            ExprKind::Float { number, ty } => finite_float_bits(number, ty),
+            ExprKind::Bool(value) => Some(u64::from(*value)),
+            ExprKind::Copy(place) if !place.deref => {
+                self.constants.get(place.name.as_str()).copied()
+            }
+            ExprKind::Not(value) => Some(u64::from(self.compile_time_value(value)? == 0)),
+            ExprKind::Conditional {
+                condition, yes, no, ..
+            } => {
+                if self.compile_time_value(condition)? != 0 {
+                    self.compile_time_value(yes)
+                } else {
+                    self.compile_time_value(no)
+                }
+            }
+            ExprKind::Call { name, args, .. } => {
+                let operation = self
+                    .module
+                    .functions
+                    .intrinsic(self.function.span.file, name)?;
+                if !operation.comptime_u32() {
+                    return None;
+                }
+                let left = self.compile_time_value(&args[0])? as u32;
+                let right = self.compile_time_value(&args[1])? as u32;
+                Some(match operation.operator {
+                    ScalarOperator::Less => u64::from(left < right),
+                    ScalarOperator::Add => u64::from(left.wrapping_add(right)),
+                    _ => unreachable!(),
+                })
+            }
+            _ => None,
         }
     }
 
-    fn call(&mut self, name: &str, actuals: &'a [Actual], args: &'a [Arg]) -> Value {
+    fn call(
+        &mut self,
+        name: &str,
+        actuals: &'a [Actual],
+        args: &'a [Expr],
+        token_offset: usize,
+    ) -> Value {
         if let Some(operation) = ByteViewOp::named(name) {
             return self.byte_view_call(operation, args);
         }
@@ -1195,7 +1314,7 @@ impl<'a, 'm> FunctionIr<'a, 'm> {
             let [Actual::Type(ty)] = actuals else {
                 unreachable!()
             };
-            let value = self.expr(&args[0].value);
+            let value = self.expr(&args[0]);
             match conversion {
                 ScalarBits::Pack => return self.pack_scalar(value),
                 ScalarBits::Unpack => {
@@ -1208,8 +1327,8 @@ impl<'a, 'm> FunctionIr<'a, 'm> {
             .functions
             .intrinsic(self.function.span.file, name)
         {
-            let left = self.expr(&args[0].value);
-            let right = self.expr(&args[1].value);
+            let left = self.expr(&args[0]);
+            let right = self.expr(&args[1]);
             let opcode = match operation.operator {
                 ScalarOperator::Less if float_integer_type(left.ty).is_some() => "fcmp olt",
                 ScalarOperator::Equal if float_integer_type(left.ty).is_some() => "fcmp oeq",
@@ -1234,13 +1353,22 @@ impl<'a, 'm> FunctionIr<'a, 'm> {
             .find(self.function.span.file, name)
             .unwrap();
         let callee = self.module.functions.definitions[index];
-        let types: Vec<_> = actuals
-            .iter()
-            .filter_map(|actual| match actual {
-                Actual::Type(ty) => Some(instance_type(resolve_type(&self.types, ty))),
-                Actual::Lifetime(_) => None,
-            })
-            .collect();
+        let inferred = self.inferred_types.calls.get(&token_offset);
+        let types: Vec<_> = if let Some(inferred) = inferred {
+            inferred
+                .iter()
+                .map(String::as_str)
+                .map(|ty| instance_type(resolve_type(&self.types, ty)))
+                .collect()
+        } else {
+            actuals
+                .iter()
+                .filter_map(|actual| match actual {
+                    Actual::Type(ty) => Some(instance_type(resolve_type(&self.types, ty))),
+                    Actual::Lifetime(_) => None,
+                })
+                .collect()
+        };
         let type_map = type_arguments(callee).zip(types.iter().copied()).collect();
         let result = function_type(
             self.module.functions,
@@ -1252,11 +1380,14 @@ impl<'a, 'm> FunctionIr<'a, 'm> {
         let mut constants = Vec::new();
         let mut runtime = Vec::new();
         // Lower each runtime argument before proceeding to the next.
-        for arg in args {
-            if arg.comptime {
-                constants.push(self.compile_time_value(&arg.value));
+        for (param, arg) in callee.params.iter().zip(args) {
+            if param.comptime {
+                constants.push(
+                    self.compile_time_value(arg)
+                        .expect("checked comptime argument"),
+                );
             } else {
-                let value = self.expr(&arg.value);
+                let value = self.expr(arg);
                 runtime.push(format!("{} {}", value.ty, value.operand));
             }
         }
@@ -1287,10 +1418,10 @@ impl<'a, 'm> FunctionIr<'a, 'm> {
         .with_kind(kind)
     }
 
-    fn byte_view_call(&mut self, operation: ByteViewOp, args: &'a [Arg]) -> Value {
+    fn byte_view_call(&mut self, operation: ByteViewOp, args: &'a [Expr]) -> Value {
         if matches!(operation, ByteViewOp::Create) {
             self.module.uses_view_adapter = true;
-            let buffer = self.expr(&args[0].value);
+            let buffer = self.expr(&args[0]);
             return self.instruction(
                 BYTE_VIEW,
                 format_args!(
@@ -1299,7 +1430,7 @@ impl<'a, 'm> FunctionIr<'a, 'm> {
                 ),
             );
         }
-        let ExprKind::ViewPlace(name) = &args[0].value.kind else {
+        let ExprKind::ViewPlace(name) = &args[0].kind else {
             unreachable!()
         };
         let view = self.read_local(name);
@@ -1307,8 +1438,8 @@ impl<'a, 'm> FunctionIr<'a, 'm> {
         if matches!(operation, ByteViewOp::Len) {
             return length;
         }
-        let index = self.expr(&args[1].value);
-        let byte = args.get(2).map(|arg| self.expr(&arg.value));
+        let index = self.expr(&args[1]);
+        let byte = args.get(2).map(|arg| self.expr(arg));
         let valid = self.instruction(
             "i1",
             format_args!("icmp ult i32 {}, {}", index.operand, length.operand),

@@ -2,14 +2,16 @@ use std::collections::BTreeSet;
 
 use crate::{
     ast::*,
-    diagnostics::{Diagnostic, Diagnostics, Span},
+    diagnostics::{Diagnostic, Diagnostics, FixEdit, Span},
     incremental::{function_key, Key},
-    lexer::{Token, TokenKind},
+    lexer::{integer_value, Token, TokenKind},
 };
 
 pub struct Parser<'a> {
     tokens: Vec<Token>,
     pos: usize,
+    function_start: usize,
+    unroll_product: usize,
     diagnostics: &'a mut Diagnostics,
     needs_std_bytes: bool,
     format: Option<&'a mut FormatHints>,
@@ -27,6 +29,8 @@ impl<'a> Parser<'a> {
         Self {
             tokens,
             pos: 0,
+            function_start: 0,
+            unroll_product: 1,
             diagnostics,
             needs_std_bytes: false,
             format: None,
@@ -160,6 +164,7 @@ impl<'a> Parser<'a> {
         };
         while *self.peek() != TokenKind::Eof {
             let position = self.pos;
+            self.function_start = position;
             let start = self.span();
             let public = self.eat(TokenKind::Keyword("pub"));
             let parsed = match self.peek() {
@@ -416,15 +421,7 @@ impl<'a> Parser<'a> {
             }
             TokenKind::Keyword("return") => {
                 self.bump();
-                let value = if *self.peek() == TokenKind::Symbol(';') {
-                    Expr {
-                        kind: ExprKind::Unit,
-                        span: start,
-                    }
-                } else {
-                    self.expr()?
-                };
-                Stmt::Return(value, start)
+                Stmt::Return(self.expr()?, start)
             }
             TokenKind::Keyword("break" | "continue") => {
                 if *self.bump() == TokenKind::Keyword("break") {
@@ -467,6 +464,7 @@ impl<'a> Parser<'a> {
                     span: self.since(start),
                 });
             }
+            TokenKind::Keyword("comptime") => return self.unroll(),
             TokenKind::Keyword("loop") => {
                 self.bump();
                 return Some(Stmt::Loop(self.block()?));
@@ -505,8 +503,71 @@ impl<'a> Parser<'a> {
             }
             _ => Stmt::Expr(self.expr()?),
         };
+        if matches!(statement, Stmt::Return(..)) && *self.peek() == TokenKind::Symbol('}') {
+            let end = self.since(start).end;
+            let mut diagnostic = Diagnostic::error(self.span(), "S001", "expected `;`");
+            diagnostic.fix = Some(FixEdit {
+                span: Span {
+                    start: end,
+                    end,
+                    ..start
+                },
+                replacement: ";",
+            });
+            self.diagnostics.push(diagnostic);
+            return None;
+        }
         self.symbol(';')?;
         Some(statement)
+    }
+
+    fn unroll(&mut self) -> Option<Stmt> {
+        let span = self.span();
+        self.bump();
+        self.expect(TokenKind::Ident("for".into()), "`for`")?;
+        let name = self.ident()?;
+        self.expect(TokenKind::Ident("in".into()), "`in`")?;
+        let range_span = self.span();
+        let start = self.unroll_bound()?;
+        self.expect(TokenKind::Range, "`..`")?;
+        let end = self.unroll_bound()?;
+        let range = start..end;
+        let iterations = range.len();
+        if start > end || iterations > 256 || self.unroll_product * iterations.max(1) > 4096 {
+            self.diagnostics.push(Diagnostic::error(
+                self.since(range_span),
+                "T002",
+                "comptime range must be ascending with at most 256 iterations and 4096 nested iterations",
+            ));
+            return None;
+        }
+        let enclosing = self.unroll_product;
+        self.unroll_product *= iterations.max(1);
+        let body = self.block();
+        self.unroll_product = enclosing;
+        Some(Stmt::Unroll {
+            name,
+            range,
+            body: body?,
+            span,
+        })
+    }
+
+    fn unroll_bound(&mut self) -> Option<u32> {
+        let TokenKind::Integer { digits, ty } = self.peek() else {
+            return self.error("expected a u32 integer literal");
+        };
+        if ty.as_deref().is_some_and(|ty| ty != "u32") {
+            return self.error("expected a u32 integer literal");
+        }
+        let Some(value) = integer_value(digits)
+            .ok()
+            .and_then(|value| u32::try_from(value).ok())
+        else {
+            return self.error("comptime range bound is out of range for u32");
+        };
+        self.bump();
+        Some(value)
     }
 
     fn match_arm(&mut self) -> Option<MatchArm> {
@@ -566,22 +627,20 @@ impl<'a> Parser<'a> {
         }
     }
 
-    fn arg(&mut self, allow_view_place: bool) -> Option<Arg> {
-        let comptime = self.eat(TokenKind::Keyword("comptime"));
-        let value = if allow_view_place
+    fn arg(&mut self, allow_view_place: bool) -> Option<Expr> {
+        if allow_view_place
             && matches!(self.peek(), TokenKind::Ident(_))
             && matches!(self.tokens[self.pos + 1].kind, TokenKind::Symbol(',' | ')'))
         {
             let start = self.span();
             let name = self.ident()?;
-            Expr {
+            Some(Expr {
                 kind: ExprKind::ViewPlace(name),
                 span: self.since(start),
-            }
+            })
         } else {
-            self.expr()?
-        };
-        Some(Arg { comptime, value })
+            self.expr()
+        }
     }
 
     fn expr(&mut self) -> Option<Expr> {
@@ -689,6 +748,7 @@ impl<'a> Parser<'a> {
                 }
             }
             TokenKind::Ident(_) => {
+                let token_offset = self.pos - self.function_start;
                 let name = self.ident()?;
                 if self.eat(TokenKind::PathSeparator) {
                     let variant = self.ident()?;
@@ -732,19 +792,22 @@ impl<'a> Parser<'a> {
                     name,
                     actuals,
                     args,
+                    token_offset,
                 }
             }
-            TokenKind::Integer { .. }
-            | TokenKind::Float { .. }
-            | TokenKind::StringLiteral(_)
-            | TokenKind::MultilineString(_) => match self.take_kind() {
-                TokenKind::Integer { digits, ty } => ExprKind::Integer { digits, ty },
-                TokenKind::Float { number, ty } => ExprKind::Float { number, ty },
-                TokenKind::StringLiteral(text) | TokenKind::MultilineString(text) => {
-                    ExprKind::StringLiteral(text)
+            TokenKind::Integer { .. } | TokenKind::Float { .. } | TokenKind::StringLiteral(_) => {
+                let token_offset = self.pos - self.function_start;
+                match self.take_kind() {
+                    TokenKind::Integer { digits, ty } => ExprKind::Integer {
+                        digits,
+                        ty,
+                        token_offset,
+                    },
+                    TokenKind::Float { number, ty } => ExprKind::Float { number, ty },
+                    TokenKind::StringLiteral(text) => ExprKind::StringLiteral(text),
+                    _ => unreachable!(),
                 }
-                _ => unreachable!(),
-            },
+            }
             TokenKind::CAbi => {
                 self.bump();
                 ExprKind::StringLiteral("c".into())

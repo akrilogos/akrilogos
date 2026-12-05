@@ -8,7 +8,7 @@ pub fn parse_u64['b](buffer: &'b ByteBuffer, offset: u32, count: u32, base: u32)
     var value = 0u64;
     var status = 0u32;
     region 'out {
-        status = unsafe { ak_std_parse_u64['b, 'out](buffer, offset, count, base, borrow_mut['out](value)) };
+        status = unsafe { ak_std_parse_u64(buffer, offset, count, base, borrow_mut['out](value)) };
     }
     if primitive_eq_u32(status, 0u32) {
         return ParseU64::Value(value);
@@ -27,7 +27,7 @@ pub fn parse_u64['b](buffer: &'b ByteBuffer, offset: u32, count: u32, base: u32)
 }
 
 pub fn append_u64['b, 'a](buffer: &'b mut ByteBuffer, allocator: &'a Allocator, value: u64, base: u32) -> AppendU64 effects(allocate, foreign) {
-    let status = unsafe { ak_std_append_u64['b, 'a](move(buffer), allocator, value, base) };
+    let status = unsafe { ak_std_append_u64(move(buffer), allocator, value, base) };
     if primitive_eq_u32(status, 0u32) {
         return AppendU64::Complete;
     }

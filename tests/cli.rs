@@ -82,7 +82,7 @@ fn replays_borrow_diagnostics_with_and_without_related_spans() {
     let snapshot = ak(&dir.0, &["snapshot", "case.ak"]);
     assert!(snapshot.status.success());
     let mut value: serde_json::Value = serde_json::from_slice(&snapshot.stdout).unwrap();
-    assert_eq!(value["snapshot_version"], 2);
+    assert_eq!(value["snapshot_version"], 3);
     assert_eq!(value["expected"]["diagnostics"][0]["rule_id"], "B002");
     assert_eq!(
         value["expected"]["diagnostics"][0]["related"]
@@ -328,4 +328,189 @@ fn executable_cache_skips_compilation_and_tracks_module_sources() {
     let edited = fs::read(&executable).unwrap();
     assert!(build(&["--no-incremental"]).contains("source loading and parsing"));
     assert_eq!(fs::read(&executable).unwrap(), edited);
+}
+
+#[test]
+fn return_fix_checks_the_file_digest_and_replays() {
+    use sha2::{Digest, Sha256};
+
+    let dir = TestDir::new("return-fix");
+    let path = dir.0.join("case.ak");
+    let original = "// 注释\r\nfn main() -> u32 { return (42u32) // keep\r\n}\r\n";
+    fs::write(&path, original).unwrap();
+    let output = ak(&dir.0, &["check", "--json", "case.ak"]);
+    assert_eq!(output.status.code(), Some(1));
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    let [diagnostic] = report["diagnostics"].as_array().unwrap().as_slice() else {
+        panic!("{report}");
+    };
+    assert_eq!(diagnostic["rule_id"], "S001");
+    let fix = &diagnostic["fix"];
+    assert_eq!(fix["span"]["path"], "case.ak");
+    assert_eq!(
+        fix["file_digest"],
+        format!("sha256:{:x}", Sha256::digest(original))
+    );
+    assert_ne!(
+        fix["file_digest"],
+        format!("sha256:{:x}", Sha256::digest(format!("{original}\n")))
+    );
+    let start = fix["span"]["start"].as_u64().unwrap() as usize;
+    let end = fix["span"]["end"].as_u64().unwrap() as usize;
+    assert_eq!(start, original.find(" // keep").unwrap());
+    assert_eq!(start, end);
+    assert_eq!(fix["replacement"], ";");
+
+    let snapshot = ak(&dir.0, &["snapshot", "case.ak"]);
+    assert!(snapshot.status.success());
+    let mut value: serde_json::Value = serde_json::from_slice(&snapshot.stdout).unwrap();
+    assert_eq!(value["expected"], report);
+    let snapshot_path = dir.0.join("case.json");
+    fs::write(&snapshot_path, snapshot.stdout).unwrap();
+
+    let mut edited = fs::read_to_string(&path).unwrap();
+    edited.replace_range(start..end, fix["replacement"].as_str().unwrap());
+    fs::write(&path, edited).unwrap();
+    let output = ak(&dir.0, &["check", "--json", "case.ak"]);
+    assert!(output.status.success());
+    let checked: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(checked["diagnostics"], serde_json::json!([]));
+    succeeded(ak(&dir.0, &["replay", "case.json"]));
+
+    value["expected"]["diagnostics"][0]["fix"]["replacement"] = ",".into();
+    fs::write(&snapshot_path, value.to_string()).unwrap();
+    assert_eq!(ak(&dir.0, &["replay", "case.json"]).status.code(), Some(1));
+
+    value["snapshot_version"] = 2.into();
+    value["expected"]["diagnostics"][0]
+        .as_object_mut()
+        .unwrap()
+        .remove("fix");
+    fs::write(snapshot_path, value.to_string()).unwrap();
+    succeeded(ak(&dir.0, &["replay", "case.json"]));
+}
+
+#[test]
+fn explains_rechecks_after_an_effect_bound_changes() {
+    let dir = TestDir::new("effect-dependency");
+    succeeded(ak(&dir.0, &["new", "demo"]));
+    let package = dir.0.join("demo");
+    let padding: String = (0..20)
+        .map(|i| format!("let pad{i}: u32 = {i}u32;\n"))
+        .collect();
+    fs::write(
+        package.join("src/main.ak"),
+        format!("mod helper; use helper::work;\nfn main() -> unit {{ return unit; }}\nfn caller() -> unit {{ {padding} return work(); }}\nfn unrelated() -> unit {{ {padding} return unit; }}"),
+    ).unwrap();
+    let helper = package.join("src/helper.ak");
+    fs::write(&helper, "pub fn work() -> unit { return unit; }").unwrap();
+    succeeded(ak(&package, &["check"]));
+    fs::write(
+        &helper,
+        "pub fn work() -> unit effects(io) { return unit; }",
+    )
+    .unwrap();
+
+    let traced = ak(&package, &["check", "--json", "--explain-incremental"]);
+    let full = ak(&package, &["check", "--json", "--no-incremental"]);
+    assert_eq!(traced.status.code(), Some(1));
+    assert_eq!(traced.stdout, full.stdout);
+    let report: serde_json::Value = serde_json::from_slice(&traced.stdout).unwrap();
+    assert_eq!(report["diagnostics"][0]["rule_id"], "E001");
+    let trace = String::from_utf8(traced.stderr).unwrap();
+    assert!(
+        trace.contains("checked `caller`: function dependency `work` changed"),
+        "{trace}"
+    );
+    assert!(
+        trace.contains("reused `unrelated`: inputs and dependencies match"),
+        "{trace}"
+    );
+}
+
+#[test]
+fn shared_scalar_borrow_lowers_to_a_load_without_runtime_checks() {
+    let dir = TestDir::new("borrow-ir");
+    fs::write(
+        dir.0.join("main.ak"),
+        "fn read['r](value: &'r u32) -> u32 { return *value; }\n\
+         fn main() -> u32 { let value = 17u32; region 'r { return read['r](borrow['r](value)); } }",
+    )
+    .unwrap();
+    succeeded(ak(
+        &dir.0,
+        &["build", "--emit-llvm", "main.ak", "-o", "main.ll"],
+    ));
+    let ir = fs::read_to_string(dir.0.join("main.ll")).unwrap();
+    // The only internal function with a pointer parameter is read.
+    let body = ir
+        .split("define internal ")
+        .filter_map(|definition| definition.split_once(" {\n"))
+        .find_map(|(header, body)| header.contains("(ptr ").then_some(body))
+        .unwrap()
+        .split_once("\n}")
+        .unwrap()
+        .0;
+    let mut instructions = body.lines().filter_map(|line| {
+        let line = line.trim();
+        if line.ends_with(':') {
+            return None;
+        }
+        let instruction = line.split_once(" = ").map_or(line, |(_, rhs)| rhs);
+        Some(instruction)
+    });
+    assert!(
+        instructions.any(|line| line.starts_with("load i32, ptr ")),
+        "{body}"
+    );
+    assert!(
+        instructions.any(|line| line.starts_with("ret i32 ")),
+        "{body}"
+    );
+    for forbidden in [
+        "call ",
+        "invoke ",
+        "icmp ",
+        "br i1 ",
+        "switch ",
+        "unreachable",
+    ] {
+        assert!(!body.contains(forbidden), "{body}");
+    }
+}
+
+#[test]
+fn runs_comptime_ranges_with_runtime_break_continue_and_early_return() {
+    if Command::new("clang").arg("--version").output().is_err() {
+        return;
+    }
+    let dir = TestDir::new("comptime-range");
+    fs::write(
+        dir.0.join("main.ak"),
+        r#"
+fn value(comptime i: u32) -> u32 { return i; }
+fn sum(skip: u32, stop: u32) -> u32 {
+    var total = 0;
+    comptime for i in 1..8 {
+        if less_u32(i, skip) { continue; }
+        if less_u32(stop, i) { break; }
+        total = add_wrapping_u32(total, value(i));
+    }
+    return total;
+}
+fn first() -> u32 {
+    comptime for i in 2..4 { return i; }
+}
+fn main() -> u32 {
+    if less_u32(sum(3, 5), 12) or less_u32(12, sum(3, 5)) { return 1; }
+    if less_u32(sum(9, 10), 0) or less_u32(0, sum(9, 10)) { return 2; }
+    if less_u32(first(), 2) or less_u32(2, first()) { return 3; }
+    return 0;
+}
+"#,
+    )
+    .unwrap();
+    succeeded(ak(&dir.0, &["build", "main.ak", "-o", "test"]));
+    succeeded(ak(&dir.0, &["build", "main.ak", "-o", "test"]));
+    succeeded(Command::new(dir.0.join("test")).output().unwrap());
 }

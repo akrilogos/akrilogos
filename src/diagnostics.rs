@@ -26,6 +26,13 @@ pub struct Diagnostic {
     pub code: &'static str,
     pub message: String,
     pub related: Vec<RelatedSpan>,
+    pub fix: Option<FixEdit>,
+}
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct FixEdit {
+    pub span: Span,
+    pub replacement: &'static str,
 }
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
@@ -40,6 +47,7 @@ impl Diagnostic {
             code,
             message: message.into(),
             related: Vec::new(),
+            fix: None,
         }
     }
 
@@ -86,6 +94,7 @@ impl Diagnostics {
                 return false;
             }
             first.related.append(&mut later.related);
+            first.fix = first.fix.take().or_else(|| later.fix.take());
             true
         });
         for diagnostic in &mut self.items {
@@ -124,18 +133,29 @@ impl Diagnostics {
                 digest.update(bytes);
             }
         }
-        let items: Vec<_> = diagnostics.items.iter().map(|diagnostic| json!({
-            "rule_id": diagnostic.code,
-            "severity": "error",
-            "message": diagnostic.message,
-            "primary": {"path": sources[diagnostic.span.file].0, "start": diagnostic.span.start, "end": diagnostic.span.end},
-            "related": diagnostic.related.iter().map(|related| json!({
-                "path": sources[related.span.file].0,
-                "start": related.span.start,
-                "end": related.span.end,
-                "message": related.message,
-            })).collect::<Vec<_>>(),
-        })).collect();
+        let items: Vec<_> = diagnostics.items.iter().map(|diagnostic| {
+            let mut item = json!({
+                "rule_id": diagnostic.code,
+                "severity": "error",
+                "message": diagnostic.message,
+                "primary": {"path": sources[diagnostic.span.file].0, "start": diagnostic.span.start, "end": diagnostic.span.end},
+                "related": diagnostic.related.iter().map(|related| json!({
+                    "path": sources[related.span.file].0,
+                    "start": related.span.start,
+                    "end": related.span.end,
+                    "message": related.message,
+                })).collect::<Vec<_>>(),
+            });
+            if let Some(fix) = &diagnostic.fix {
+                let (path, source) = sources[fix.span.file];
+                item["fix"] = json!({
+                    "file_digest": format!("sha256:{:x}", Sha256::digest(source)),
+                    "span": {"path": path, "start": fix.span.start, "end": fix.span.end},
+                    "replacement": fix.replacement,
+                });
+            }
+            item
+        }).collect();
         json!({
             "schema_version": 1,
             "source_digest": format!("sha256:{:x}", digest.finalize()),

@@ -101,6 +101,39 @@ fn checks_syntax_names_and_literal_ranges() {
 }
 
 #[test]
+fn infers_suffixless_integers_from_concrete_contexts() {
+    accept(
+        "enum Result { Byte(u8) }
+         fn id[T: Copy](a: T) -> T { return a; }
+         fn known(comptime a: u64) -> u64 { return a; }
+         fn update['r](p: &'r mut u16) -> unit { *p = 65_535; return unit; }
+         fn f(flag: bool) -> u8 {
+             let default = 42;
+             let result = Result::Byte(0xFF);
+             var byte: u8 = 0b1;
+             byte = id[u8](0o377);
+             let wide = known(4_294_967_296);
+             return if less_u32(default, 43) and flag { byte } else { (255) };
+         }",
+    );
+    for (source, literal) in [
+        ("fn f() -> u8 { return 0x100; }", "0x100"),
+        ("fn f() -> usize { return 4_294_967_296; }", "4_294_967_296"),
+        (
+            "fn f() -> unit { let big = 4_294_967_296; return unit; }",
+            "4_294_967_296",
+        ),
+        ("fn f() -> u8 { return 255u32; }", "255u32"),
+        (
+            "fn g(x: u8) -> u8 { return x; } fn f() -> u8 { return g(256); }",
+            "256",
+        ),
+    ] {
+        reject(source, "T001", literal);
+    }
+}
+
+#[test]
 fn checks_typed_integer_bases_and_digit_separators() {
     accept("fn f() -> u8 { return 0b1111_1111u8; }");
     accept("fn f() -> u16 { return 0o17_7777u16; }");
@@ -112,7 +145,7 @@ fn checks_typed_integer_bases_and_digit_separators() {
         "0x1_0000_0000_0000_0000u64",
     ] {
         reject(
-            &format!("fn f() -> unit {{ let x = {literal}; return; }}"),
+            &format!("fn f() -> unit {{ let x = {literal}; return unit; }}"),
             "T001",
             literal,
         );
@@ -121,7 +154,7 @@ fn checks_typed_integer_bases_and_digit_separators() {
         "0b102u8", "0o8u8", "0x_u8", "0xff_u8", "0_1u8", "1__0u8", "1_0f32",
     ] {
         reject(
-            &format!("fn f() -> unit {{ let x = {literal}; return; }}"),
+            &format!("fn f() -> unit {{ let x = {literal}; return unit; }}"),
             "S001",
             literal,
         );
@@ -129,7 +162,7 @@ fn checks_typed_integer_bases_and_digit_separators() {
 }
 
 #[test]
-fn checks_short_returns_dereferences_and_trailing_commas() {
+fn checks_unit_returns_dereferences_and_trailing_commas() {
     accept(
         "enum Status { Byte(u8), End, }
          fn read['r,](reference: &'r mut u8,) -> u8 {
@@ -137,43 +170,31 @@ fn checks_short_returns_dereferences_and_trailing_commas() {
              return *reference;
          }
          fn use_status(status: Status,) -> unit {
-             match status { .Byte(byte,) { return; } .End { return; } }
+             match status { .Byte(byte,) { return unit; } .End { return unit; } }
          }",
     );
-    reject("fn f() -> u8 { return; }", "T001", "return");
+    reject("fn f() -> u8 { return unit; }", "T001", "unit");
+    reject("fn f() -> unit { return; }", "S001", ";");
     reject("fn f(x: u8) -> u8 { return *x; }", "T001", "*x");
     reject(
         "fn f() -> u8 { var x = 1u8; region 'r { let r = borrow['r](x); x = 2u8; return *r; } }",
         "B002",
         "x",
     );
-    reject("fn f(,) -> unit { return; }", "S001", ",");
-    reject("fn f(x: u8,,) -> unit { return; }", "S001", ",");
+    reject("fn f(,) -> unit { return unit; }", "S001", ",");
+    reject("fn f(x: u8,,) -> unit { return unit; }", "S001", ",");
 }
 
 #[test]
-fn formats_multiline_strings_without_changing_their_value() {
-    use crate::{
-        diagnostics::Diagnostics,
-        lexer::{lex, TokenKind},
-    };
-
-    let original = "fn f()->Str{return \\\\你好 // raw  \r\n \t\\\\\"\\n\"\r\\\\\n;}";
-    let canonical =
-        "fn f() -> Str {\n    return\n        \\\\你好 // raw  \n        \\\\\"\\n\"\n        \\\\\n    ;\n}\n";
-    assert_eq!(format_source(original).unwrap(), canonical);
-    assert_eq!(format_source(canonical).unwrap(), canonical);
+fn strings_use_quoted_literals_with_escapes() {
+    let source = r#"fn f()->Str{return "你好 // text\n\"\\\t";}"#;
+    let canonical = format_source(source).unwrap();
     assert_eq!(
-        lex(canonical, &mut Diagnostics::default())
-            .into_iter()
-            .find_map(|token| match token.kind {
-                TokenKind::MultilineString(text) => Some(text),
-                _ => None,
-            })
-            .unwrap(),
-        "你好 // raw  \n\"\\n\"\n"
+        canonical,
+        "fn f() -> Str {\n    return \"你好 // text\\n\\\"\\\\\\t\";\n}\n"
     );
-    accept(canonical);
+    accept(&canonical);
+    reject("fn f() -> Str { return \\\\旧写法\n; }", "S001", "\\");
 }
 
 #[test]
@@ -341,17 +362,44 @@ fn checks_enum_construction_and_match_flow() {
 }
 
 #[test]
-fn checks_compile_time_arguments_and_effect_bounds() {
-    accept("fn f(comptime a: u8) -> u8 { return a; } fn g(comptime b: u8) -> u8 { return f(comptime b); }");
+fn infers_call_arguments_and_checks_conflicts() {
+    accept(
+        "fn id['r, T: Copy](value: &'r T) -> &'r T from(value) { return value; }
+         fn forward['s, U: Copy](value: &'s U) -> &'s U from(value) { return id(value); }",
+    );
     reject(
-        "fn f(comptime a: u8) -> u8 { return a; } fn g(b: u8) -> u8 { return f(comptime b); }",
-        "T002",
+        "fn first[T: Copy](a: T, b: T) -> T { return a; }
+         fn f() -> u8 { return first(1u8, 2u16); }",
+        "T001",
+        "2u16",
+    );
+    reject(
+        "fn use_both['r](a: &'r u8, b: &'r u8) -> u8 { return *a; }
+         fn f['x, 'y](a: &'x u8, b: &'y u8) -> u8 { return use_both(a, b); }",
+        "B001",
         "b",
     );
     reject(
-        "fn f(comptime a: u8) -> u8 { return a; } fn g() -> u8 { return f(1u8); }",
+        "fn f[T: Copy]() -> unit { return unit; }
+         fn g() -> unit { return f(); }",
+        "T001",
+        "f()",
+    );
+}
+
+#[test]
+fn checks_compile_time_arguments_and_effect_bounds() {
+    accept("fn f(comptime a: u8) -> u8 { return a; } fn g(comptime b: u8) -> u8 { return f(b); }");
+    reject(
+        "fn f(comptime a: u8) -> u8 { return a; } fn g(b: u8) -> u8 { return f(b); }",
         "T002",
-        "1u8",
+        "b",
+    );
+    accept("fn f(comptime a: u8) -> u8 { return a; } fn g() -> u8 { return f(1u8); }");
+    reject(
+        "fn f(comptime a: u8) -> u8 { return a; } fn g() -> u8 { return f(comptime 1u8); }",
+        "S001",
+        "comptime",
     );
     accept("fn f() -> unit effects(io) { return unit; } fn g() -> unit effects(foreign, io) { return f(); }");
     reject(
@@ -580,6 +628,23 @@ fn reports_the_use_that_holds_an_exclusive_borrow() {
 }
 
 #[test]
+fn identifies_the_exit_and_declaration_of_a_live_resource() {
+    let source = "fn f(item: own Item, flag: bool) -> unit { if flag { let next = move(item); return unit; } else { loop {} } }";
+    let diagnostics = check_source_with_options(source, &options());
+    let diagnostic = diagnostics.items.iter().find(|d| d.code == "O003").unwrap();
+    assert_eq!(diagnostic.span.start, source.find("return").unwrap());
+    assert_eq!(
+        &source[diagnostic.span.start..diagnostic.span.end],
+        "return"
+    );
+    let [related] = diagnostic.related.as_slice() else {
+        panic!("{diagnostic:?}");
+    };
+    assert_eq!(related.span.start, source.find("let next").unwrap());
+    assert!(diagnostic.fix.is_none());
+}
+
+#[test]
 fn checks_return_reference_provenance() {
     accept("fn f['r](left: &'r u8, right: &'r u8) -> &'r u8 from(left, right) { var view: &'r u8 = left; if true { view = right; } else {} return view; }");
     reject("fn f['r](left: &'r u8, right: &'r u8) -> &'r u8 from(left) { var view: &'r u8 = left; if true { view = right; } else {} return view; }", "B001", "view");
@@ -652,5 +717,84 @@ fn reports_version_digest_and_utf8_byte_spans() {
     assert_eq!(
         diagnostic["primary"]["end"],
         source.find('坏').unwrap() + '坏'.len_utf8()
+    );
+}
+
+#[test]
+fn checks_comptime_range_bounds_and_flow() {
+    accept(
+        "fn f() -> u32 {
+             comptime for i in 4..5 { return i; }
+         }",
+    );
+    accept(
+        "fn send(item: own Item) -> unit { return send(move(item)); }
+         fn f(item: own Item) -> unit {
+             comptime for i in 0..1 { send(move(item)); }
+             return unit;
+         }",
+    );
+    reject(
+        "fn f() -> u32 { comptime for i in 4..4 { return i; } }",
+        "T003",
+        "}",
+    );
+    reject(
+        "fn f() -> unit { comptime for i in 0..257 {} return unit; }",
+        "T002",
+        "0..257",
+    );
+    reject(
+        "fn f() -> unit { comptime for i in 2..1 {} return unit; }",
+        "T002",
+        "2..1",
+    );
+    reject(
+        "fn f() -> unit { comptime for i in 0..256 { comptime for j in 0..17 {} } return unit; }",
+        "T002",
+        "0..17",
+    );
+    reject(
+        "fn f(n: u32) -> unit { comptime for i in 0..n {} return unit; }",
+        "S001",
+        "n",
+    );
+    reject(
+        "fn send(item: own Item) -> unit { return send(move(item)); }
+         fn f(item: own Item) -> unit {
+             comptime for i in 0..2 { send(move(item)); }
+             return unit;
+         }",
+        "O001",
+        "move(item)",
+    );
+}
+
+#[test]
+fn bounds_comptime_specialization_and_prunes_unused_calls() {
+    use crate::{compile_source, CompileMode};
+
+    let source = "fn visit(comptime depth: u32, n: u32) -> u32 {
+                      return if less_u32(depth, 6) {
+                          visit(add_wrapping_u32(depth, 1), n)
+                      } else { n };
+                  }
+                  fn main() -> u32 { return visit(0, 0); }";
+    let ir = compile_source(source, CompileMode::Module).unwrap();
+    assert_eq!(ir.matches("define internal i32 @ak.").count(), 8);
+    assert_eq!(ir.matches("call i32 @ak.").count(), 8);
+    assert!(!ir.contains("br i1"));
+    let infinite = source.replace("less_u32(depth, 6)", "true");
+    let diagnostics = compile_source(&infinite, CompileMode::Module).unwrap_err();
+    let diagnostic = &diagnostics.items[0];
+    assert_eq!(diagnostic.code, "T002");
+    assert!(diagnostic.message.contains("1024"));
+    assert!(infinite[diagnostic.span.start..diagnostic.span.end].starts_with("fn visit"));
+
+    reject(
+        "fn target(comptime n: u32) -> u32 { return n; }
+         fn f(n: u32) -> u32 { return target(add_wrapping_u32(n, 1)); }",
+        "T002",
+        "add_wrapping_u32(n, 1)",
     );
 }

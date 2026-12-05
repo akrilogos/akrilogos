@@ -20,6 +20,8 @@ For a single file, `check --json` reports the SHA-256 digest of the file content
 
 Fix edits are an optional field. Each edit is tied to the file digest, the replacement span, and the replacement text. Tools may mark a fix as verified only after applying it to a copy of the same snapshot and rechecking it. At a minimum, verification must eliminate the target diagnostic without introducing new static errors. Behavioral acceptance still depends on the tests applicable to the change. [Verification workflow](#verification-workflow)
 
+When a return value is followed by a closing brace instead of a semicolon, the `S001` diagnostic includes a `fix` object. Its `file_digest` is the SHA-256 digest of the edited file's original bytes, independent of the project digest. Its `span` uses the same path and byte range format as the primary span. A zero-length range inserts `replacement` at that byte offset. Snapshot version 3 records these edits and the resource binding notes for `O003`. Replay also accepts versions 1 and 2.
+
 The following JSON shows a diagnostic for an assignment during a borrow. The example spans are byte positions in the current snapshot.
 
 ```json
@@ -47,7 +49,7 @@ The initial version reserves the following rule IDs. Each one identifies an acce
 | `S001` | Source code conforms to the core lexical rules and EBNF | Terminating a return statement with a semicolon | Omitting the semicolon after a return value |
 | `N001` | Names resolve unambiguously and are visible | Referring to a declared local binding | Referring to a binding outside its visible scope |
 | `T001` | Types, literal ranges, generic arguments, and write permissions match their declarations | Initializing a `u32` with `1u32` | Initializing a `u32` with `1u8` |
-| `T002` | The compile-time marker and value match the parameter definition | Passing `comptime 16usize` to `comptime n: usize` | Passing a runtime binding to a `comptime` parameter |
+| `T002` | Compile-time arguments and expansion stay within their declared contracts and limits | Passing `16usize` to `comptime n: usize` | Passing a runtime binding to a `comptime` parameter or exceeding the expansion or specialization limit |
 | `T003` | Control flow follows return and jump rules | Explicit returns on all paths that can exit a `unit` function | Falling through the end of a function or using `break` outside a loop |
 | `T004` | Each `match` variant belongs to the enum being matched and appears exactly once, with a payload binding that matches its definition | Handling both `Byte(value)` and `Eof` | Omitting `Eof`, duplicating an arm, or omitting a payload binding |
 | `C001` | A native executable has a valid entry point | `fn main() -> unit` or `fn main() -> u32` | Missing `main` or using a signature that violates the entry point contract |

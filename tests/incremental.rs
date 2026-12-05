@@ -73,8 +73,8 @@ fn local_edits_recheck_only_the_body_and_regenerate_requested_instances() {
 mod helper;
 use helper::choose;
 fn main() -> u32 {
-    let first: u32 = choose[u16](comptime 1u32, 3u16);
-    return choose[u32](comptime 2u32, 4u32);
+    let first: u32 = choose(1u32, 3u16);
+    return choose(2u32, 4u32);
 }
 fn unused() -> Str { return "other"; }
 "#,
@@ -116,6 +116,33 @@ fn primitive() -> u32 { return 1u32; }
 
     let (_, cache) = project.compile(CompileMode::Module);
     assert_eq!(cache.stats(), &stats(2, 3, 3));
+}
+
+#[test]
+fn reused_checks_supply_inferred_types_for_new_ir_after_source_moves() {
+    let project = Workspace::new("inferred-types");
+    let source = r#"
+fn main() -> u32 { return 0u32; }
+fn identity[T: Copy](value: T) -> T { return value; }
+fn unused() -> u16 {
+    $padding
+    let n: u16 = 42;
+    return identity(n);
+}
+"#
+    .replace("$padding", &heavy_body());
+    project.write("main.ak", &source);
+    let (_, cache) = project.compile(CompileMode::Executable);
+    cache.save();
+
+    project.write(
+        "main.ak",
+        &source.replace("let n:", "// shift the literal and call\n    let n:"),
+    );
+    let (ir, cache) = project.compile(CompileMode::Module);
+    assert_eq!(cache.stats(), &stats(1, 2, 3));
+    assert!(ir.contains("call i16 @ak."));
+    assert!(ir.contains("(i16 42)"));
 }
 
 #[test]

@@ -11,7 +11,7 @@ use bincode::Options;
 use serde::{de::DeserializeOwned, Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::project::Functions;
+use crate::{ast::Function, diagnostics::Span, project::Functions};
 
 pub(crate) type Key = [u8; 32];
 
@@ -53,6 +53,17 @@ pub struct IncrementalStats {
     pub generated_instances: usize,
 }
 
+/// A cache decision observed while checking a project.
+pub enum CheckTrace {
+    ReusedProject,
+    Function {
+        span: Span,
+        name: String,
+        reused: bool,
+        reason: String,
+    },
+}
+
 /// A single compiler invocation's access to the persistent cache.
 pub struct IncrementalCache {
     directory: Option<PathBuf>,
@@ -60,11 +71,12 @@ pub struct IncrementalCache {
     pending: VecDeque<(String, Vec<u8>)>,
     pending_bytes: u64,
     stats: IncrementalStats,
+    check_trace: Option<Vec<CheckTrace>>,
 }
 
 #[derive(Clone, Copy)]
 pub(crate) enum TaskKind {
-    Check,
+    Check(usize),
     Generate,
 }
 
@@ -151,11 +163,42 @@ impl IncrementalCache {
             pending: VecDeque::new(),
             pending_bytes: 0,
             stats: IncrementalStats::default(),
+            check_trace: None,
         }
     }
 
     pub fn stats(&self) -> &IncrementalStats {
         &self.stats
+    }
+
+    pub fn enable_check_trace(&mut self) {
+        self.check_trace = Some(Vec::new());
+    }
+
+    pub fn check_trace(&self) -> &[CheckTrace] {
+        self.check_trace.as_deref().unwrap_or_default()
+    }
+
+    pub(crate) fn reused_project_check(&mut self) {
+        if let Some(trace) = &mut self.check_trace {
+            trace.push(CheckTrace::ReusedProject);
+        }
+    }
+
+    pub(crate) fn trace_function_check(
+        &mut self,
+        function: &Function,
+        reused: bool,
+        reason: impl FnOnce() -> String,
+    ) {
+        if let Some(trace) = &mut self.check_trace {
+            trace.push(CheckTrace::Function {
+                span: function.span,
+                name: function.name.clone(),
+                reused,
+                reason: reason(),
+            });
+        }
     }
 
     pub(crate) fn parsed(&mut self) {
@@ -164,7 +207,7 @@ impl IncrementalCache {
 
     pub(crate) fn recomputed(&mut self, kind: TaskKind) {
         match kind {
-            TaskKind::Check => self.stats.checked_functions += 1,
+            TaskKind::Check(_) => self.stats.checked_functions += 1,
             TaskKind::Generate => self.stats.generated_instances += 1,
         }
     }
@@ -177,29 +220,57 @@ impl IncrementalCache {
         interfaces: &Interfaces,
         compute: impl FnOnce() -> (T, bool),
     ) -> T {
+        let checked = match kind {
+            TaskKind::Check(index) => Some(functions.definitions[index]),
+            TaskKind::Generate => None,
+        };
         let Some(directory) = self.directory.as_ref() else {
+            if let Some(function) = checked {
+                self.trace_function_check(function, false, || "cache unavailable".into());
+            }
             self.recomputed(kind);
             return compute().0;
         };
         let category = match kind {
-            TaskKind::Check => "check",
+            TaskKind::Check(_) => "check",
             TaskKind::Generate => "ir",
         };
         let name = self.entry_name(category, &key(inputs));
+        let mut changed = None;
         if let Some((file, payload)) = read_entry(&directory.join(&name), None) {
             let decoded: Result<Entry<T>, _> = bincode::options()
                 .with_limit(payload.len() as u64)
                 .deserialize(&payload);
             if let Ok(entry) = decoded {
-                if entry.dependencies.iter().all(|(lookup, fingerprint)| {
-                    interfaces.fingerprint(functions, lookup) == *fingerprint
-                }) {
+                if let Some((lookup, _)) =
+                    entry
+                        .dependencies
+                        .into_iter()
+                        .find(|(lookup, fingerprint)| {
+                            interfaces.fingerprint(functions, lookup) != *fingerprint
+                        })
+                {
+                    changed = Some(lookup);
+                } else {
+                    if let Some(function) = checked {
+                        self.trace_function_check(function, true, || {
+                            "inputs and dependencies match".into()
+                        });
+                    }
                     touch(&file);
                     return entry.result;
                 }
             }
         }
 
+        if let Some(function) = checked {
+            self.trace_function_check(function, false, || match changed {
+                Some(Lookup::Function(_, name)) => format!("function dependency `{name}` changed"),
+                Some(Lookup::Enum(_, name)) => format!("enum dependency `{name}` changed"),
+                Some(Lookup::ByteLoad) => "enum dependency `ByteLoad` changed".into(),
+                None => "no matching cached check".into(),
+            });
+        }
         self.recomputed(kind);
         let ((result, success), lookups) = functions.trace(compute);
         if success {

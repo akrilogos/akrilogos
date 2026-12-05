@@ -1,6 +1,6 @@
 use akrilogos::{
-    check_source, check_source_with_options, format_source, CheckOptions, IncrementalCache,
-    Project, UsizeWidth,
+    check_source, check_source_with_options, format_source, CheckOptions, CheckTrace,
+    IncrementalCache, Project, UsizeWidth,
 };
 use clap::{Args, Parser, Subcommand};
 use serde_json::{json, Value};
@@ -49,6 +49,10 @@ enum Command {
         /// Check without reading or writing the incremental cache
         #[arg(long)]
         no_incremental: bool,
+
+        /// Explain incremental checker decisions on stderr
+        #[arg(long, conflicts_with = "no_incremental")]
+        explain_incremental: bool,
     },
     /// Build a package or source file
     #[command(visible_alias = "b")]
@@ -164,9 +168,16 @@ fn run(command: Command) -> Result<i32, String> {
             input,
             json,
             no_incremental,
+            explain_incremental,
         } => {
             let (file, package) = input.resolve()?;
-            check(&file, package.as_ref(), json, no_incremental)
+            check(
+                &file,
+                package.as_ref(),
+                json,
+                no_incremental,
+                explain_incremental,
+            )
         }
         Command::Build { options, emit_llvm } => {
             let artifact = build::build(options, emit_llvm)?;
@@ -190,7 +201,7 @@ fn run(command: Command) -> Result<i32, String> {
             let source = read(&file)?;
             let report = check_source(&source).report(&path, &source);
             print_json(
-                &json!({"snapshot_version": 2, "path": path, "source": source, "usize_bits": usize::BITS, "expected": report}),
+                &json!({"snapshot_version": 3, "path": path, "source": source, "usize_bits": usize::BITS, "expected": report}),
             )?;
             Ok(0)
         }
@@ -203,6 +214,7 @@ fn check(
     package: Option<&manifest::Package>,
     json: bool,
     no_incremental: bool,
+    explain_incremental: bool,
 ) -> Result<i32, String> {
     let report_root = if json {
         let root = match package {
@@ -217,8 +229,36 @@ fn check(
 
     let (project, mut cache) = load_build_project(file, package, no_incremental)?;
     let diagnostics = match &mut cache {
-        Some(cache) => project.check_incremental(cache),
-        None => project.check(),
+        Some(cache) => {
+            if explain_incremental {
+                cache.enable_check_trace();
+            }
+            let diagnostics = project.check_incremental(cache);
+            for event in cache.check_trace() {
+                match event {
+                    CheckTrace::ReusedProject => eprintln!("incremental: reused project check"),
+                    CheckTrace::Function {
+                        span,
+                        name,
+                        reused,
+                        reason,
+                    } => {
+                        let action = if *reused { "reused" } else { "checked" };
+                        eprintln!(
+                            "incremental: {}: {action} `{name}`: {reason}",
+                            project.path_for(*span).display()
+                        );
+                    }
+                }
+            }
+            diagnostics
+        }
+        None => {
+            if explain_incremental {
+                eprintln!("incremental: cache unavailable");
+            }
+            project.check()
+        }
     };
     if diagnostics.is_empty() {
         if let Some(cache) = cache {
@@ -345,9 +385,8 @@ fn report_path_from(path: &Path, root: &Path) -> Result<String, String> {
 
 fn replay(snapshot: &str) -> Result<i32, String> {
     let snapshot: Value = serde_json::from_str(snapshot).map_err(|error| error.to_string())?;
-    let legacy = match snapshot["snapshot_version"].as_u64() {
-        Some(1) => true,
-        Some(2) => false,
+    let version = match snapshot["snapshot_version"].as_u64() {
+        Some(version @ 1..=3) => version,
         _ => return Err("unsupported snapshot version".into()),
     };
     let path = snapshot["path"]
@@ -373,9 +412,11 @@ fn replay(snapshot: &str) -> Result<i32, String> {
         ..CheckOptions::default()
     };
     let mut diagnostics = check_source_with_options(source, &options);
-    // Version 1 snapshots were recorded with empty related spans.
-    if legacy {
-        for diagnostic in &mut diagnostics.items {
+    for diagnostic in &mut diagnostics.items {
+        if version < 3 {
+            diagnostic.fix = None;
+        }
+        if version == 1 || (version == 2 && diagnostic.code == "O003") {
             diagnostic.related.clear();
         }
     }

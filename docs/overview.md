@@ -27,7 +27,7 @@ Safe code has no mutable global state, thread-local singletons, or default runti
 
 Use concise surface syntax for common operations whose meaning follows from the language rules, the function body, and its direct interfaces. Define each form in terms of core operations, including evaluation order and control flow. Apply the same static checks and report diagnostics at the source that the author wrote. Keep ownership transfers, borrow creation, allocation, release, external effects, and decisions about failure or overflow visible where they occur.
 
-The prototype infers local binding types from initializers, reads copyable bindings by name, and infers the enum type of a `.Variant` pattern from the matched expression. `return;` yields `unit` through an explicit return. Positional lists allow a trailing comma, integers support base prefixes and digit separators, and raw multiline strings produce ordinary `Str` values. A `while` loop tests its condition before the first iteration and again after the body falls through or executes `continue`. [Core syntax](syntax.md)
+The prototype infers local binding types from initializers, reads copyable bindings by name, and infers the enum type of a `.Variant` pattern from the matched expression. Positional lists allow a trailing comma, and integers support base prefixes and digit separators. A `while` loop tests its condition before the first iteration and again after the body falls through or executes `continue`. [Core syntax](syntax.md)
 
 ## Native Memory Control
 

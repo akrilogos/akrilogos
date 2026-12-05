@@ -64,7 +64,7 @@ fn value['r](flag: &'r mut u32) -> u8 {
 pub fn check_bounds['r](view: &'r mut [u8]) -> bool {
     var flag: u32 = 0u32;
     region 'eval {
-        if store_byte(view, index['eval](borrow_mut['eval](flag)), value['eval](borrow_mut['eval](flag))) {
+        if store_byte(view, index(borrow_mut['eval](flag)), value(borrow_mut['eval](flag))) {
             return false;
         } else {}
     }

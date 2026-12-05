@@ -20,9 +20,9 @@ fn format_code(format: Format) -> u32 {
 }
 
 pub fn compress['d, 'a, 's](destination: &'d mut ByteBuffer, allocator: &'a Allocator, source: &'s ByteBuffer, offset: u32, count: u32, format: Format) -> Result effects(allocate, foreign) {
-    return result(unsafe { ak_std_compress['d, 'a, 's](move(destination), allocator, source, offset, count, format_code(format)) });
+    return result(unsafe { ak_std_compress(move(destination), allocator, source, offset, count, format_code(format)) });
 }
 
 pub fn decompress['d, 'a, 's](destination: &'d mut ByteBuffer, allocator: &'a Allocator, source: &'s ByteBuffer, offset: u32, count: u32, format: Format, limit: u32) -> Result effects(allocate, foreign) {
-    return result(unsafe { ak_std_decompress['d, 'a, 's](move(destination), allocator, source, offset, count, format_code(format), limit) });
+    return result(unsafe { ak_std_decompress(move(destination), allocator, source, offset, count, format_code(format), limit) });
 }
