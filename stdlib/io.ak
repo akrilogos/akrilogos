@@ -167,19 +167,13 @@ fn write_bytes_result(status: u32, written: u32) -> WriteBytes {
 
 pub fn write_output_bytes['s, 'b](stream: &'s Stdout, buffer: &'b ByteBuffer, offset: u32, count: u32) -> WriteBytes effects(block, foreign, io, nondeterministic) {
     var written = 0;
-    var status = 0;
-    region 'out {
-        status = unsafe { ak_std_write_output_bytes(stream, buffer, offset, count, borrow_mut['out](written)) };
-    }
+    let status = unsafe { ak_std_write_output_bytes(stream, buffer, offset, count, borrow_mut(written)) };
     return write_bytes_result(status, written);
 }
 
 pub fn write_error_bytes['s, 'b](stream: &'s Stderr, buffer: &'b ByteBuffer, offset: u32, count: u32) -> WriteBytes effects(block, foreign, io, nondeterministic) {
     var written = 0;
-    var status = 0;
-    region 'out {
-        status = unsafe { ak_std_write_error_bytes(stream, buffer, offset, count, borrow_mut['out](written)) };
-    }
+    let status = unsafe { ak_std_write_error_bytes(stream, buffer, offset, count, borrow_mut(written)) };
     return write_bytes_result(status, written);
 }
 

@@ -101,19 +101,13 @@ pub fn ends_with_bytes['b, 'n](buffer: &'b ByteBuffer, offset: u32, count: u32, 
 
 pub fn find_byte['b](buffer: &'b ByteBuffer, offset: u32, count: u32, byte: u32) -> FindByte effects(foreign) {
     var found_offset = 0;
-    var status = 0;
-    region 'out {
-        status = unsafe { ak_std_find_byte(buffer, offset, count, byte, borrow_mut['out](found_offset)) };
-    }
+    let status = unsafe { ak_std_find_byte(buffer, offset, count, byte, borrow_mut(found_offset)) };
     return find_byte_result(status, found_offset);
 }
 
 pub fn find_last_byte['b](buffer: &'b ByteBuffer, offset: u32, count: u32, byte: u32) -> FindByte effects(foreign) {
     var found_offset = 0;
-    var status = 0;
-    region 'out {
-        status = unsafe { ak_std_find_last_byte(buffer, offset, count, byte, borrow_mut['out](found_offset)) };
-    }
+    let status = unsafe { ak_std_find_last_byte(buffer, offset, count, byte, borrow_mut(found_offset)) };
     return find_byte_result(status, found_offset);
 }
 
@@ -133,19 +127,13 @@ fn find_byte_result(status: u32, found_offset: u32) -> FindByte {
 
 pub fn find_bytes['b, 'n](buffer: &'b ByteBuffer, offset: u32, count: u32, needle: &'n ByteBuffer, needle_offset: u32, needle_count: u32) -> FindBytes effects(foreign) {
     var found_offset = 0;
-    var status = 0;
-    region 'out {
-        status = unsafe { ak_std_find_bytes(buffer, offset, count, needle, needle_offset, needle_count, borrow_mut['out](found_offset)) };
-    }
+    let status = unsafe { ak_std_find_bytes(buffer, offset, count, needle, needle_offset, needle_count, borrow_mut(found_offset)) };
     return find_bytes_result(status, found_offset);
 }
 
 pub fn find_last_bytes['b, 'n](buffer: &'b ByteBuffer, offset: u32, count: u32, needle: &'n ByteBuffer, needle_offset: u32, needle_count: u32) -> FindBytes effects(foreign) {
     var found_offset = 0;
-    var status = 0;
-    region 'out {
-        status = unsafe { ak_std_find_last_bytes(buffer, offset, count, needle, needle_offset, needle_count, borrow_mut['out](found_offset)) };
-    }
+    let status = unsafe { ak_std_find_last_bytes(buffer, offset, count, needle, needle_offset, needle_count, borrow_mut(found_offset)) };
     return find_bytes_result(status, found_offset);
 }
 
@@ -194,18 +182,12 @@ extern "c" fn ak_std_read_uint['b, 'o](buffer: &'b ByteBuffer, offset: u32, widt
 extern "c" fn ak_std_append_uint['b, 'a](buffer: &'b mut ByteBuffer, allocator: &'a Allocator, value: u64, width: u32, big_endian: u32) -> u32 effects(allocate, foreign);
 
 fn big_endian(order: ByteOrder) -> u32 {
-    match order {
-        .Little { return 0; }
-        .Big { return 1; }
-    }
+    return if order is .Big { 1 } else { 0 };
 }
 
 pub fn read_uint['b](buffer: &'b ByteBuffer, offset: u32, width: u32, order: ByteOrder) -> ReadUint effects(foreign) {
     var value = 0u64;
-    var status = 0;
-    region 'out {
-        status = unsafe { ak_std_read_uint(buffer, offset, width, big_endian(order), borrow_mut['out](value)) };
-    }
+    let status = unsafe { ak_std_read_uint(buffer, offset, width, big_endian(order), borrow_mut(value)) };
     if primitive_eq_u32(status, 0) {
         return ReadUint::Value(value);
     }

@@ -59,10 +59,7 @@ pub fn close_file(file: own File) -> bool effects(block, foreign, io, nondetermi
 
 pub fn write_file_bytes['f, 'b](file: &'f mut File, buffer: &'b ByteBuffer, offset: u32, count: u32) -> WriteFileBytes effects(block, foreign, io, nondeterministic) {
     var written = 0;
-    var status = 0;
-    region 'out {
-        status = unsafe { ak_std_write_file_bytes(move(file), buffer, offset, count, borrow_mut['out](written)) };
-    }
+    let status = unsafe { ak_std_write_file_bytes(move(file), buffer, offset, count, borrow_mut(written)) };
     if primitive_eq_u32(status, 0) {
         return WriteFileBytes::Complete;
     }
@@ -106,10 +103,7 @@ pub fn seek_file_from_end['f](file: &'f mut File, distance: u64) -> SeekFile eff
 
 pub fn file_position['f](file: &'f mut File) -> FilePosition effects(block, foreign, io, nondeterministic) {
     var offset = 0u64;
-    var status = 0;
-    region 'out {
-        status = unsafe { ak_std_file_position(move(file), borrow_mut['out](offset)) };
-    }
+    let status = unsafe { ak_std_file_position(move(file), borrow_mut(offset)) };
     match seek_result(status) {
         .Complete { return FilePosition::Offset(offset); }
         .NotOpen { return FilePosition::NotOpen; }

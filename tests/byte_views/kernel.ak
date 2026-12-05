@@ -1,4 +1,3 @@
-use std::bytes::ByteLoad;
 use std::num::eq_u8;
 use std::num::eq_u32;
 pub fn write_three['r](first: &'r mut [u8], second: &'r mut [u8], third: &'r mut [u8]) -> bool {
@@ -36,15 +35,8 @@ pub fn empty['r](view: &'r mut [u8]) -> bool {
     }
     if store_byte(view, 0, 7) {
         return false;
-    } else {}
-    match load_byte(view, 0) {
-        .Byte(value) {
-            return false;
-        }
-        .OutOfBounds {
-            return true;
-        }
     }
+    return load_byte(view, 0) is .OutOfBounds;
 }
 
 fn index['r](flag: &'r mut u32) -> u32 {
@@ -63,20 +55,11 @@ fn value['r](flag: &'r mut u32) -> u8 {
 
 pub fn check_bounds['r](view: &'r mut [u8]) -> bool {
     var flag: u32 = 0;
-    region 'eval {
-        if store_byte(view, index(borrow_mut['eval](flag)), value(borrow_mut['eval](flag))) {
-            return false;
-        } else {}
+    if store_byte(view, index(borrow_mut(flag)), value(borrow_mut(flag))) {
+        return false;
     }
     if !eq_u32(flag, 2) {
         return false;
     }
-    match load_byte(view, view_len(view)) {
-        .Byte(byte) {
-            return false;
-        }
-        .OutOfBounds {
-            return true;
-        }
-    }
+    return load_byte(view, view_len(view)) is .OutOfBounds;
 }

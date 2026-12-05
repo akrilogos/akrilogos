@@ -9,14 +9,7 @@ pub enum HexResult {
 extern "c" fn ak_std_hex_encode['d, 'a, 's](destination: &'d mut ByteBuffer, allocator: &'a Allocator, source: &'s ByteBuffer, offset: u32, count: u32, uppercase: u32) -> u32 effects(allocate, foreign);
 extern "c" fn ak_std_hex_decode['d, 'a, 's](destination: &'d mut ByteBuffer, allocator: &'a Allocator, source: &'s ByteBuffer, offset: u32, count: u32) -> u32 effects(allocate, foreign);
 fn uppercase(case: HexCase) -> u32 {
-    match case {
-        .Lower {
-            return 0;
-        }
-        .Upper {
-            return 1;
-        }
-    }
+    return if case is .Upper { 1 } else { 0 };
 }
 
 fn hex_result(status: u32) -> HexResult {

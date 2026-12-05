@@ -55,10 +55,8 @@ fn search(seed: u32, rounds: u32) -> u32 {
     var checksum = seed;
     var index = 0;
     while less_u32(index, rounds) {
-        region 'step {
-            let delta = search_round(borrow_mut['step](state));
-            checksum = add_wrapping_u32(checksum, delta);
-        }
+        let delta = search_round(borrow_mut(state));
+        checksum = add_wrapping_u32(checksum, delta);
         index = add_wrapping_u32(index, 1);
     }
     return checksum;
@@ -85,16 +83,11 @@ fn borrow_state(seed: u32, rounds: u32) -> u32 {
     var right = 2_654_435_769;
     var index = 0;
     while less_u32(index, rounds) {
-        var previous = 0;
-        region 'read {
-            previous = read_state(borrow['read](left));
-        }
-        region 'write {
-            if less_u32(previous, 2_147_483_648) {
-                mix_state(borrow_mut['write](left), borrow_mut['write](right), false);
-            } else {
-                mix_state(borrow_mut['write](left), borrow_mut['write](right), true);
-            }
+        let previous = read_state(borrow(left));
+        if less_u32(previous, 2_147_483_648) {
+            mix_state(borrow_mut(left), borrow_mut(right), false);
+        } else {
+            mix_state(borrow_mut(left), borrow_mut(right), true);
         }
         index = add_wrapping_u32(index, 1);
     }

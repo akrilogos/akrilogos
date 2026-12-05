@@ -40,11 +40,8 @@ pub fn detach['t](thread: &'t mut Thread) -> DetachThread effects(foreign, nonde
 }
 
 pub fn join(thread: own Thread) -> ThreadExit effects(block, foreign, nondeterministic, release, sync) {
-    var status = 0;
     var output = 0;
-    region 'out {
-        status = unsafe { ak_std_join_thread(move(thread), borrow_mut['out](output)) };
-    }
+    let status = unsafe { ak_std_join_thread(move(thread), borrow_mut(output)) };
     if primitive_eq_u32(status, 0) {
         return ThreadExit::Empty;
     }

@@ -9,7 +9,6 @@ use std::bytes::release_allocator;
 use std::bytes::release_byte_buffer;
 use std::bytes::system_allocator;
 use std::io::flush_output;
-use std::io::ReadToEnd;
 use std::io::read_to_end;
 use std::io::write_byte_to;
 use std::io::write_u32_to;
@@ -330,10 +329,7 @@ fn scan_number['src, 'out](source: &'src ByteBuffer, start: u32, negative: bool,
     let base = if eq_u32(first, 48) { integer_base(byte_at(source, after)) } else { 10 };
     var valid_integer = true;
     if !eq_u32(base, 10) {
-        var suffix = after;
-        region 'digits {
-            suffix = scan_integer_digits(source, next(after), base, borrow_mut['digits](valid_integer));
-        }
+        let suffix = scan_integer_digits(source, next(after), base, borrow_mut(valid_integer));
         let end = scan_ident(source, suffix);
         *kind_out = 7;
         if negative {
@@ -347,9 +343,7 @@ fn scan_number['src, 'out](source: &'src ByteBuffer, start: u32, negative: bool,
     let plain_end = scan_digits(source, after);
     var integer_end = plain_end;
     if eq_u32(byte_at(source, plain_end), 95) {
-        region 'digits {
-            integer_end = scan_integer_digits(source, start, base, borrow_mut['digits](valid_integer));
-        }
+        integer_end = scan_integer_digits(source, start, base, borrow_mut(valid_integer));
     }
     var suffix = integer_end;
     var valid_float = eq_u32(plain_end, integer_end);
@@ -557,10 +551,7 @@ fn tokenize['src, 'out](source: &'src ByteBuffer, output: &'out Stdout) -> bool 
             pos = next(pos);
             continue;
         }
-        var end = 0;
-        region 'kind {
-            end = scan_token(source, pos, length, borrow_mut['kind](kind));
-        }
+        let end = scan_token(source, pos, length, borrow_mut(kind));
         if emit_token(output, kind, pos, end) {
             pos = end;
         } else {
@@ -573,20 +564,15 @@ fn tokenize['src, 'out](source: &'src ByteBuffer, output: &'out Stdout) -> bool 
 fn main(input: own Stdin, output: own Stdout) -> u32 effects(allocate, block, foreign, io, nondeterministic, release) {
     let allocator = system_allocator();
     var source = empty_byte_buffer();
-    var result = ReadToEnd::Complete;
-    region 'read {
-        // Leave room for two bytes of lookahead in u32 offsets.
-        result = read_to_end(borrow['read](input), borrow_mut['read](source), borrow['read](allocator), 4294967294);
-    }
+    // Leave room for two bytes of lookahead in u32 offsets.
+    let result = read_to_end(borrow(input), borrow_mut(source), borrow(allocator), 4294967294);
     release_stdin(move(input));
     release_allocator(move(allocator));
     var status = 0;
     match result {
         .Complete {
-            region 'scan {
-                if !tokenize(borrow['scan](source), borrow['scan](output)) {
-                    status = 4;
-                }
+            if !tokenize(borrow(source), borrow(output)) {
+                status = 4;
             }
         }
         .IoError {

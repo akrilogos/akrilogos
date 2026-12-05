@@ -8,8 +8,6 @@ fn main() -> u32 effects(foreign) {
         return 1;
     }
     let byte = 97u8;
-    region 'read {
-        let checksum = unsafe { ak_crc32_byte(seed, borrow['read](byte)) };
-        return if eq_u32(checksum, 3_904_355_907) { 0 } else { 2 };
-    }
+    let checksum = unsafe { ak_crc32_byte(seed, borrow(byte)) };
+    return if eq_u32(checksum, 3_904_355_907) { 0 } else { 2 };
 }

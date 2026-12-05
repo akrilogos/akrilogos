@@ -58,10 +58,7 @@ pub fn array_list_insert['l, 'a, T: Copy](list: &'l mut ArrayList[T], allocator:
 
 pub fn array_list_get['l, 'o, T: Copy](list: &'l ArrayList[T], index: u32, output: &'o mut T) -> bool effects(foreign) {
     var raw_output = 0u64;
-    var status = 0;
-    region 'out {
-        status = unsafe { ak_std_array_list_get(list, index, borrow_mut['out](raw_output)) };
-    }
+    let status = unsafe { ak_std_array_list_get(list, index, borrow_mut(raw_output)) };
     if primitive_eq_u32(status, 0) {
         *output = primitive_unpack_scalar[T](raw_output);
         return true;
@@ -72,10 +69,7 @@ pub fn array_list_get['l, 'o, T: Copy](list: &'l ArrayList[T], index: u32, outpu
 
 pub fn array_list_pop['l, 'o, T: Copy](list: &'l mut ArrayList[T], output: &'o mut T) -> bool effects(foreign) {
     var raw_output = 0u64;
-    var status = 0;
-    region 'out {
-        status = unsafe { ak_std_array_list_pop(move(list), borrow_mut['out](raw_output)) };
-    }
+    let status = unsafe { ak_std_array_list_pop(move(list), borrow_mut(raw_output)) };
     if primitive_eq_u32(status, 0) {
         *output = primitive_unpack_scalar[T](raw_output);
         return true;
@@ -86,10 +80,7 @@ pub fn array_list_pop['l, 'o, T: Copy](list: &'l mut ArrayList[T], output: &'o m
 
 pub fn array_list_ordered_remove['l, 'o, T: Copy](list: &'l mut ArrayList[T], index: u32, output: &'o mut T) -> bool effects(foreign) {
     var raw_output = 0u64;
-    var status = 0;
-    region 'out {
-        status = unsafe { ak_std_array_list_ordered_remove(move(list), index, borrow_mut['out](raw_output)) };
-    }
+    let status = unsafe { ak_std_array_list_ordered_remove(move(list), index, borrow_mut(raw_output)) };
     if primitive_eq_u32(status, 0) {
         *output = primitive_unpack_scalar[T](raw_output);
         return true;
@@ -130,10 +121,7 @@ pub fn hash_map_put['m, 'a, K: Copy, V: Copy](map: &'m mut HashMap[K, V], alloca
 
 pub fn hash_map_get['m, 'o, K: Copy, V: Copy](map: &'m HashMap[K, V], key: K, output: &'o mut V) -> bool effects(foreign) {
     var raw_output = 0u64;
-    var status = 0;
-    region 'out {
-        status = unsafe { ak_std_hash_map_get(map, primitive_pack_scalar[K](key), borrow_mut['out](raw_output)) };
-    }
+    let status = unsafe { ak_std_hash_map_get(map, primitive_pack_scalar[K](key), borrow_mut(raw_output)) };
     if primitive_eq_u32(status, 0) {
         *output = primitive_unpack_scalar[V](raw_output);
         return true;
@@ -149,10 +137,7 @@ pub fn hash_map_remove['m, K: Copy, V: Copy](map: &'m mut HashMap[K, V], key: K)
 pub fn hash_map_next['m, 'c, 'k, 'v, K: Copy, V: Copy](map: &'m HashMap[K, V], cursor: &'c mut u32, key: &'k mut K, value: &'v mut V) -> bool effects(foreign) {
     var raw_key = 0u64;
     var raw_value = 0u64;
-    var status = 0;
-    region 'out {
-        status = unsafe { ak_std_hash_map_next(map, move(cursor), borrow_mut['out](raw_key), borrow_mut['out](raw_value)) };
-    }
+    let status = unsafe { ak_std_hash_map_next(map, move(cursor), borrow_mut(raw_key), borrow_mut(raw_value)) };
     if primitive_eq_u32(status, 0) {
         *key = primitive_unpack_scalar[K](raw_key);
         *value = primitive_unpack_scalar[V](raw_value);
@@ -194,10 +179,7 @@ pub fn string_hash_map_put['m, 'a, 'k, V: Copy](map: &'m mut StringHashMap[V], a
 
 pub fn string_hash_map_get['m, 'k, 'o, V: Copy](map: &'m StringHashMap[V], key: &'k ByteBuffer, output: &'o mut V) -> bool effects(foreign) {
     var raw_output = 0u64;
-    var status = 0;
-    region 'out {
-        status = unsafe { ak_std_string_hash_map_get(map, key, borrow_mut['out](raw_output)) };
-    }
+    let status = unsafe { ak_std_string_hash_map_get(map, key, borrow_mut(raw_output)) };
     if primitive_eq_u32(status, 0) {
         *output = primitive_unpack_scalar[V](raw_output);
         return true;
@@ -212,10 +194,7 @@ pub fn string_hash_map_remove['m, 'k, V: Copy](map: &'m mut StringHashMap[V], ke
 
 pub fn string_hash_map_next['m, 'c, 'k, 'a, 'v, V: Copy](map: &'m StringHashMap[V], cursor: &'c mut u32, key: &'k mut ByteBuffer, allocator: &'a Allocator, value: &'v mut V) -> StringHashMapNext effects(allocate, foreign) {
     var raw_value = 0u64;
-    var status = 0;
-    region 'out {
-        status = unsafe { ak_std_string_hash_map_next(map, move(cursor), move(key), allocator, borrow_mut['out](raw_value)) };
-    }
+    let status = unsafe { ak_std_string_hash_map_next(map, move(cursor), move(key), allocator, borrow_mut(raw_value)) };
     if primitive_eq_u32(status, 0) {
         *value = primitive_unpack_scalar[V](raw_value);
         return StringHashMapNext::Entry;

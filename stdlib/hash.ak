@@ -19,28 +19,19 @@ fn hash32_result(status: u32, value: u32) -> Hash32 {
 
 pub fn crc32['b](buffer: &'b ByteBuffer, offset: u32, count: u32) -> Hash32 effects(foreign) {
     var value = 0u32;
-    var status = 0u32;
-    region 'out {
-        status = unsafe { ak_std_hash_crc32(buffer, offset, count, borrow_mut['out](value)) };
-    }
+    let status = unsafe { ak_std_hash_crc32(buffer, offset, count, borrow_mut(value)) };
     return hash32_result(status, value);
 }
 
 pub fn adler32['b](buffer: &'b ByteBuffer, offset: u32, count: u32) -> Hash32 effects(foreign) {
     var value = 0u32;
-    var status = 0u32;
-    region 'out {
-        status = unsafe { ak_std_hash_adler32(buffer, offset, count, borrow_mut['out](value)) };
-    }
+    let status = unsafe { ak_std_hash_adler32(buffer, offset, count, borrow_mut(value)) };
     return hash32_result(status, value);
 }
 
 pub fn fnv1a_64['b](buffer: &'b ByteBuffer, offset: u32, count: u32) -> Hash64 effects(foreign) {
     var value = 0u64;
-    var status = 0u32;
-    region 'out {
-        status = unsafe { ak_std_hash_fnv1a_64(buffer, offset, count, borrow_mut['out](value)) };
-    }
+    let status = unsafe { ak_std_hash_fnv1a_64(buffer, offset, count, borrow_mut(value)) };
     if primitive_eq_u32(status, 0) {
         return Hash64::Value(value);
     } else {

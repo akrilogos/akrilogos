@@ -6,10 +6,7 @@ extern "c" fn ak_std_append_u64['b, 'a](buffer: &'b mut ByteBuffer, allocator: &
 
 pub fn parse_u64['b](buffer: &'b ByteBuffer, offset: u32, count: u32, base: u32) -> ParseU64 effects(foreign) {
     var value = 0u64;
-    var status = 0;
-    region 'out {
-        status = unsafe { ak_std_parse_u64(buffer, offset, count, base, borrow_mut['out](value)) };
-    }
+    let status = unsafe { ak_std_parse_u64(buffer, offset, count, base, borrow_mut(value)) };
     if primitive_eq_u32(status, 0) {
         return ParseU64::Value(value);
     }

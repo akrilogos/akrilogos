@@ -61,29 +61,20 @@ fn spawn_result(status: u32) -> SpawnChild {
 }
 
 pub fn wait(child: own Child) -> ChildExit effects(block, foreign, nondeterministic, release, sync) {
-    var status = 0;
     var output = 0;
-    region 'out {
-        status = unsafe { ak_std_wait_child(move(child), borrow_mut['out](output)) };
-    }
+    let status = unsafe { ak_std_wait_child(move(child), borrow_mut(output)) };
     return exit_result(status, output);
 }
 
 pub fn kill['p](child: &'p mut Child) -> ChildExit effects(block, foreign, nondeterministic, release, sync) {
-    var status = 0;
     var output = 0;
-    region 'out {
-        status = unsafe { ak_std_kill_child(move(child), borrow_mut['out](output)) };
-    }
+    let status = unsafe { ak_std_kill_child(move(child), borrow_mut(output)) };
     return exit_result(status, output);
 }
 
 pub fn try_wait['p](child: &'p mut Child) -> ChildPoll effects(foreign, nondeterministic, release, sync) {
-    var status = 0;
     var output = 0;
-    region 'out {
-        status = unsafe { ak_std_try_wait_child(move(child), borrow_mut['out](output)) };
-    }
+    let status = unsafe { ak_std_try_wait_child(move(child), borrow_mut(output)) };
     if primitive_eq_u32(status, 4) {
         return ChildPoll::Running;
     }
