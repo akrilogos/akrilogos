@@ -215,7 +215,13 @@ pub(super) fn build(options: BuildOptions, emit_llvm: bool) -> Result<Option<Pat
     let ir_path = scratch.0.join("program.ll");
     fs::write(&ir_path, &ir).map_err(|error| format!("writing LLVM IR: {error}"))?;
 
-    let adapters = project.native_sources().collect::<Vec<_>>();
+    let mut adapters = project.native_sources().collect::<Vec<_>>();
+    if ir
+        .lines()
+        .any(|line| line.starts_with("declare ") && line.contains("@ak_task_runtime_"))
+    {
+        adapters.push(("std-task.c", include_str!("../stdlib/task.c")));
+    }
     for &(name, source) in &adapters {
         fs::write(scratch.0.join(name), source)
             .map_err(|error| format!("writing {name}: {error}"))?;

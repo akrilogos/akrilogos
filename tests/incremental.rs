@@ -345,3 +345,62 @@ fn warm_snapshots_skip_frontend_work_and_keep_current_diagnostic_locations() {
         .compile_incremental(CompileMode::Executable, &mut cache)
         .is_err());
 }
+
+#[test]
+fn task_frames_remap_symbols_when_fragments_are_reused() {
+    let project = Workspace::new("task-frames");
+    project.write(
+        "main.ak",
+        r#"
+mod worker;
+use worker::parent;
+async fn main(allocator: TaskAllocator) -> u32 effects(allocate, release) { return start_task(allocator, parent(allocator), return 99).await; }
+"#,
+    );
+    let worker = r#"
+pub async fn parent(allocator: TaskAllocator) -> u32 effects(allocate, release) {
+    $padding
+    return start_task(allocator, child(), return 99).await;
+}
+async fn child() -> u32 {
+    $padding
+    yield;
+    return 42;
+}
+"#
+    .replace("$padding", &heavy_body());
+    project.write("worker.ak", &worker);
+    let (cold, cache) = project.compile(CompileMode::Executable);
+    assert_eq!(cache.stats(), &stats(2, 3, 3));
+    cache.save();
+
+    let (warm, cache) = project.compile(CompileMode::Executable);
+    assert_eq!(cache.stats(), &stats(2, 1, 1));
+    assert_eq!(cold, warm);
+    cache.save();
+
+    project.write("worker.ak", &worker.replace("yield;", "yield; yield;"));
+    let (edited, cache) = project.compile(CompileMode::Executable);
+    assert_eq!(cache.stats(), &stats(2, 2, 2));
+    assert_ne!(cold, edited);
+}
+
+#[test]
+fn cached_recursive_tasks_remap_frame_constructors_and_cleanup() {
+    let workspace = Workspace::new("recursive-task-symbols");
+    workspace.write(
+        "main.ak",
+        &format!(
+            "async fn a(allocator: TaskAllocator) -> unit effects(allocate, release) {{ {} return start_task(allocator, b(allocator), return unit).await; }}
+             async fn b(allocator: TaskAllocator) -> unit effects(allocate, release) {{ {} return start_task(allocator, a(allocator), return unit).await; }}
+             async fn main(allocator: TaskAllocator) -> unit effects(allocate, release) {{ return start_task(allocator, a(allocator), return unit).await; }}",
+            heavy_body(),
+            heavy_body()
+        ),
+    );
+    let (cold, cache) = workspace.compile(CompileMode::Executable);
+    cache.save();
+    let (warm, cache) = workspace.compile(CompileMode::Executable);
+    assert_eq!(cold, warm);
+    assert_eq!(cache.stats(), &stats(1, 1, 1));
+}

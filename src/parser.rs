@@ -12,6 +12,7 @@ pub struct Parser<'a> {
     pos: usize,
     function_start: usize,
     unroll_product: usize,
+    in_task: bool,
     diagnostics: &'a mut Diagnostics,
     needs_std_bytes: bool,
     format: Option<&'a mut FormatHints>,
@@ -21,6 +22,8 @@ pub struct Parser<'a> {
 pub(crate) struct FormatHints {
     pub multiline_lists: BTreeSet<usize>,
     pub groups: BTreeSet<usize>,
+    pub awaits: BTreeSet<usize>,
+    pub task_declarations: BTreeSet<usize>,
     pub expression_braces: BTreeSet<usize>,
 }
 
@@ -31,6 +34,7 @@ impl<'a> Parser<'a> {
             pos: 0,
             function_start: 0,
             unroll_product: 1,
+            in_task: false,
             diagnostics,
             needs_std_bytes: false,
             format: None,
@@ -89,6 +93,19 @@ impl<'a> Parser<'a> {
             Some(())
         } else {
             self.error(format!("expected {text}"))
+        }
+    }
+
+    fn at_word(&self, offset: usize, word: &str) -> bool {
+        matches!(self.tokens.get(self.pos + offset), Some(Token { kind: TokenKind::Ident(name), .. }) if name == word)
+    }
+
+    fn eat_word(&mut self, word: &str) -> bool {
+        if self.at_word(0, word) {
+            self.bump();
+            true
+        } else {
+            false
         }
     }
 
@@ -177,30 +194,42 @@ impl<'a> Parser<'a> {
                 TokenKind::Keyword("enum") => self
                     .enum_decl(start, public)
                     .map(|decl| program.enums.push(decl)),
-                _ => self.function(start, public).map(|function| {
-                    if let Some((source, keys)) = keys.as_mut() {
-                        keys.push(function_key(self.tokens[position..self.pos].iter().map(
-                            |token| &source.as_bytes()[token.span.start..token.span.end],
-                        )));
+                _ => {
+                    if self.at_word(0, "async") || self.at_word(0, "coroutine") {
+                        let modifier = self.span().start;
+                        if let Some(format) = &mut self.format {
+                            format.task_declarations.insert(modifier);
+                        }
                     }
-                    program.functions.push(function);
-                }),
+                    self.function(start, public).map(|function| {
+                        if let Some((source, keys)) = keys.as_mut() {
+                            keys.push(function_key(self.tokens[position..self.pos].iter().map(
+                                |token| &source.as_bytes()[token.span.start..token.span.end],
+                            )));
+                        }
+                        program.functions.push(function);
+                    })
+                }
             };
             if parsed.is_none() {
                 if self.pos == position {
                     self.bump();
                 }
-                while !matches!(
-                    self.peek(),
-                    TokenKind::Eof
-                        | TokenKind::Keyword("fn" | "enum" | "extern" | "pub" | "mod" | "use")
-                ) {
+                while !self.at_declaration() {
                     self.bump();
                 }
             }
         }
         program.needs_std_bytes = self.needs_std_bytes;
         program
+    }
+
+    fn at_declaration(&self) -> bool {
+        matches!(
+            self.peek(),
+            TokenKind::Eof | TokenKind::Keyword("fn" | "enum" | "extern" | "pub" | "mod" | "use")
+        ) || ((self.at_word(0, "async") || self.at_word(0, "coroutine"))
+            && self.tokens[self.pos + 1].kind == TokenKind::Keyword("fn"))
     }
 
     fn enum_decl(&mut self, start: Span, public: bool) -> Option<EnumDecl> {
@@ -275,6 +304,8 @@ impl<'a> Parser<'a> {
         if foreign {
             self.expect(TokenKind::CAbi, "\"c\"")?;
         }
+        let asynchronous = !foreign && self.eat_word("async");
+        let coroutine = !foreign && !asynchronous && self.eat_word("coroutine");
         self.expect(TokenKind::Keyword("fn"), "`fn`")?;
         let name = self.ident()?;
         let formals = if self.eat(TokenKind::Symbol('[')) {
@@ -286,16 +317,36 @@ impl<'a> Parser<'a> {
         let params = self.list(')', true, Self::param)?;
         self.expect(TokenKind::Arrow, "`->`")?;
         let result = self.ty()?;
+        let kind = if coroutine {
+            if !self.eat_word("yields") {
+                return self.error("expected `yields`");
+            }
+            let item = self.plain_type()?;
+            let input = if self.eat_word("resumes") {
+                self.plain_type()?
+            } else {
+                "unit".into()
+            };
+            FunctionKind::Coroutine(item, input)
+        } else if asynchronous {
+            FunctionKind::Async
+        } else {
+            FunctionKind::Sync
+        };
         let origins = self.clause("from")?;
         let effects = self.clause("effects")?;
         let body = if foreign {
             self.symbol(';')?;
             None
         } else {
-            Some(self.block()?)
+            self.in_task = kind.is_task();
+            let body = self.block();
+            self.in_task = false;
+            Some(body?)
         };
         Some(Function {
             public,
+            kind,
             name,
             formals,
             params,
@@ -372,7 +423,27 @@ impl<'a> Parser<'a> {
                 target: self.type_name(name)?,
             });
         }
-        Some(Type::Plain(self.plain_type()?))
+        let name = self.plain_type()?;
+        if matches!(name.as_str(), "Poll" | "CoroutineState" | "Timeout")
+            && self.eat(TokenKind::Symbol('['))
+        {
+            let kind = match name.as_str() {
+                "Poll" => TaskStepKind::Poll,
+                "Timeout" => TaskStepKind::Timeout,
+                _ => {
+                    let item = self.plain_type()?;
+                    self.symbol(',')?;
+                    TaskStepKind::Coroutine(item)
+                }
+            };
+            let output = self.plain_type()?;
+            self.symbol(']')?;
+            return Some(Type::TaskStep {
+                kind,
+                output: Box::new(Type::Plain(output)),
+            });
+        }
+        Some(Type::Plain(name))
     }
 
     fn type_name(&mut self, name: String) -> Option<TypeName> {
@@ -417,6 +488,27 @@ impl<'a> Parser<'a> {
                     value,
                     span: start,
                 }
+            }
+            TokenKind::Ident(name)
+                if name == "yield"
+                    && !matches!(
+                        self.tokens[self.pos + 1].kind,
+                        TokenKind::Symbol('=' | '[' | '(' | '.')
+                            | TokenKind::PathSeparator
+                            | TokenKind::Arrow
+                    )
+                    && self.in_task =>
+            {
+                self.bump();
+                let value = if *self.peek() == TokenKind::Symbol(';') {
+                    Expr {
+                        kind: ExprKind::Unit,
+                        span: start,
+                    }
+                } else {
+                    self.expr()?
+                };
+                Stmt::Yield(value, start)
             }
             TokenKind::Keyword("return") => {
                 self.bump();
@@ -673,7 +765,7 @@ impl<'a> Parser<'a> {
 
     fn variant_test(&mut self) -> Option<Expr> {
         let start = self.span();
-        let value = self.primary_expr()?;
+        let value = self.unary_expr()?;
         if !matches!(self.peek(), TokenKind::Ident(name) if name == "is") {
             return Some(value);
         }
@@ -691,13 +783,34 @@ impl<'a> Parser<'a> {
         })
     }
 
+    fn unary_expr(&mut self) -> Option<Expr> {
+        let start = self.span();
+        if self.eat(TokenKind::Symbol('!')) {
+            let inner = self.unary_expr()?;
+            return Some(Expr {
+                kind: ExprKind::Not(Box::new(inner)),
+                span: self.since(start),
+            });
+        }
+        let mut value = self.primary_expr()?;
+        if *self.peek() == TokenKind::Symbol('.') && self.at_word(1, "await") {
+            let dot = self.span().start;
+            if let Some(format) = &mut self.format {
+                format.awaits.insert(dot);
+            }
+            self.bump();
+            self.bump();
+            value = Expr {
+                kind: ExprKind::Await(Box::new(value)),
+                span: self.since(start),
+            };
+        }
+        Some(value)
+    }
+
     fn primary_expr(&mut self) -> Option<Expr> {
         let start = self.span();
         let kind = match self.peek() {
-            TokenKind::Symbol('!') => {
-                self.bump();
-                ExprKind::Not(Box::new(self.primary_expr()?))
-            }
             TokenKind::Symbol('(') => {
                 if let Some(format) = &mut self.format {
                     format.groups.insert(start.start);
@@ -706,6 +819,15 @@ impl<'a> Parser<'a> {
                 let value = self.expr()?;
                 self.symbol(')')?;
                 return Some(value);
+            }
+            TokenKind::Ident(name)
+                if self.in_task
+                    && name == "yield"
+                    && self.tokens[self.pos + 1].kind == TokenKind::Arrow =>
+            {
+                self.bump();
+                self.bump();
+                ExprKind::Yield(Box::new(self.braced_expr()?))
             }
             TokenKind::Keyword("if") => {
                 self.bump();
@@ -799,7 +921,19 @@ impl<'a> Parser<'a> {
                     op,
                     Some(ByteViewOp::Len | ByteViewOp::Load | ByteViewOp::Store)
                 );
+                let mut index = 0;
                 let args = self.list(')', true, |parser| {
+                    index += 1;
+                    if name == "start_task" && actuals.is_empty() && index == 3 {
+                        let start = parser.span();
+                        if parser.eat(TokenKind::Keyword("return")) {
+                            let value = parser.expr()?;
+                            return Some(Expr {
+                                kind: ExprKind::TaskFailure(Box::new(value)),
+                                span: parser.since(start),
+                            });
+                        }
+                    }
                     parser.arg(std::mem::take(&mut allow_view_place))
                 })?;
                 ExprKind::Call {

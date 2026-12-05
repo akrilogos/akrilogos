@@ -9,7 +9,7 @@ use crate::{
     IncrementalCache,
 };
 
-mod liveness;
+pub(crate) mod liveness;
 
 use liveness::Liveness;
 
@@ -88,6 +88,9 @@ struct Binding {
     comptime: bool,
     depth: usize,
     moved: bool,
+    task_origin: Option<Span>,
+    task_advanced: bool,
+    task_may_advance: bool,
     origins: BTreeSet<Origin>,
 }
 
@@ -97,6 +100,7 @@ struct Env {
     regions: BTreeMap<String, usize>,
     depth: usize,
     operand_origins: BTreeMap<Origin, Span>,
+    owned_operands: usize,
     indexed_views: BTreeSet<String>,
 }
 
@@ -121,6 +125,18 @@ fn plain(name: &str) -> Type {
     Type::Plain(name.into())
 }
 
+fn task_type(function: &Function, output: Type) -> Type {
+    Type::Task {
+        kind: function.kind.clone(),
+        output: Box::new(output),
+        effects: function.effects.clone(),
+    }
+}
+
+fn task_scalar(name: &str) -> bool {
+    name == "unit" || scalar(name)
+}
+
 fn scalar(name: &str) -> bool {
     name == "bool" || INTEGER_TYPES.contains(&name) || FLOAT_TYPES.contains(&name)
 }
@@ -143,6 +159,7 @@ pub fn check_with_options(
 pub(crate) struct InferredTypes {
     pub calls: BTreeMap<usize, Vec<String>>,
     pub integers: BTreeMap<usize, String>,
+    pub task_operations: BTreeSet<usize>,
 }
 
 pub(crate) fn check_functions(
@@ -155,6 +172,7 @@ pub(crate) fn check_functions(
     for decl in &functions.enums {
         if scalar(&decl.name)
             || matches!(decl.name.as_str(), "Str" | "ThreadEntry")
+            || task_capability(&decl.name)
             || options.resource_types.contains(&decl.name)
         {
             diagnostics.push(Diagnostic::error(
@@ -203,6 +221,8 @@ pub(crate) fn check_functions(
                 liveness: Liveness::default(),
                 in_unsafe: false,
                 inferred_types: InferredTypes::default(),
+                iterations: Vec::new(),
+                constants: BTreeMap::new(),
             };
             checker.run();
             (checker.inferred_types, before == diagnostics.items.len())
@@ -235,9 +255,17 @@ struct FunctionCheck<'a> {
     liveness: Liveness<'a>,
     in_unsafe: bool,
     inferred_types: InferredTypes,
+    iterations: Vec<u32>,
+    constants: BTreeMap<String, u64>,
 }
 
 impl FunctionCheck<'_> {
+    fn constant_condition(&self, condition: &Expr) -> Option<bool> {
+        self.functions
+            .compile_time_value(self.function.span.file, &self.constants, condition)
+            .map(|value| value != 0)
+    }
+
     fn resolve_type(&self, ty: &Type) -> Type {
         self.functions.resolve_type(self.function.span.file, ty)
     }
@@ -289,6 +317,7 @@ impl FunctionCheck<'_> {
         let valid = match ty {
             Type::Plain(name) => {
                 name == "ThreadEntry"
+                    || task_capability(name)
                     || self.copy_value_type(name)
                     || self
                         .functions
@@ -296,6 +325,12 @@ impl FunctionCheck<'_> {
                         .is_some()
             }
             Type::Enum { .. } | Type::ByteView { .. } => true,
+            Type::Task { .. } => false,
+            Type::TaskStep { kind, output } => {
+                (matches!(&**output, Type::Plain(name) if self.copy_type(name))
+                    || matches!(self.resolve_type(output), Type::Enum { .. }))
+                    && !matches!(kind, TaskStepKind::Coroutine(item) if !task_scalar(item))
+            }
             Type::Own(name) => self.resource_type(name),
             Type::Ref { target, .. } => {
                 (target.args.is_empty() && self.copy_value_type(&target.name))
@@ -314,6 +349,30 @@ impl FunctionCheck<'_> {
         let mut lifetimes = BTreeSet::new();
         let mut types = BTreeSet::new();
         let start_errors = self.diagnostics.items.len();
+        if function.kind.is_task() {
+            let valid_type = |ty: &Type| {
+                matches!(self.resolve_type(ty), Type::Enum { .. })
+                    || matches!(ty, Type::Plain(name) if self.copy_type(name))
+            };
+            if function
+                .formals
+                .iter()
+                .any(|formal| matches!(formal, Formal::Lifetime(_)))
+                || function.params.iter().any(|param| {
+                    param.comptime
+                        || !(valid_type(&param.ty)
+                            || matches!(&param.ty, Type::Plain(name) if task_capability(name)))
+                })
+                || !valid_type(&function.result)
+                || matches!(&function.kind, FunctionKind::Coroutine(item, input) if !task_scalar(item) || !task_scalar(input))
+            {
+                self.error(
+                    function.span,
+                    "T005",
+                    "task signatures require scalar, enum, or Copy type parameters and results, with a concrete scalar yield type",
+                );
+            }
+        }
         for formal in &function.formals {
             match formal {
                 Formal::Lifetime(name) if !lifetimes.insert(name) => self.error(
@@ -324,6 +383,7 @@ impl FunctionCheck<'_> {
                 Formal::Type { name, bound } => {
                     if scalar(name)
                         || matches!(name.as_str(), "Str" | "ThreadEntry")
+                        || task_capability(name)
                         || self.options.resource_types.contains(name)
                         || self.functions.find_enum(function.span.file, name).is_some()
                         || !types.insert(name)
@@ -416,11 +476,11 @@ impl FunctionCheck<'_> {
         if self.diagnostics.items.len() != start_errors {
             return;
         }
-        self.liveness = Liveness::analyze(body);
+        self.liveness = Liveness::analyze(body, self.functions, function.span.file);
         let flow = self.block(body, env, 0, None, true);
         if let Some(env) = flow.next {
             let end = Self::block_end(body);
-            self.check_exit(&env, 0, end);
+            self.check_exit(&env, 0, end, false);
             self.error(end, "T003", "function can exit without an explicit return");
         }
     }
@@ -436,6 +496,13 @@ impl FunctionCheck<'_> {
                 function.span,
                 "E001",
                 "a C declaration requires the `foreign` effect",
+            );
+        }
+        if function.name.starts_with("ak_task_runtime_") {
+            self.error(
+                function.span,
+                "C002",
+                "C symbol prefix `ak_task_runtime_` is reserved",
             );
         }
         if function.name == "main" {
@@ -464,7 +531,11 @@ impl FunctionCheck<'_> {
             let resource = standard
                 && match &param.ty {
                     Type::Own(name) | Type::Ref { target: name, .. } => self.resource_type(name),
-                    Type::Plain(_) | Type::Enum { .. } | Type::ByteView { .. } => false,
+                    Type::Plain(_)
+                    | Type::Enum { .. }
+                    | Type::ByteView { .. }
+                    | Type::Task { .. }
+                    | Type::TaskStep { .. } => false,
                 };
             let byte_view = standard
                 && matches!(
@@ -536,6 +607,9 @@ impl FunctionCheck<'_> {
                 comptime,
                 depth: env.depth,
                 moved: value.is_none(),
+                task_origin: None,
+                task_advanced: false,
+                task_may_advance: false,
                 origins: value.map_or_else(BTreeSet::new, |value| value.origins),
             },
         );
@@ -564,9 +638,47 @@ impl FunctionCheck<'_> {
         }
     }
 
-    fn check_exit(&mut self, env: &Env, depth: usize, span: Span) {
+    fn check_return(
+        &mut self,
+        env: &mut Env,
+        value: &Expr,
+        span: Span,
+        reachable: bool,
+        allocation_failure: bool,
+    ) {
+        let expected = self.resolve_type(&self.function.result);
+        if let Some(info) = self.expr_expected(env, value, reachable, Some(&expected)) {
+            if matches!(info.ty, Type::ByteView { .. }) {
+            self.error(value.span, "B001", "a byte view cannot be returned");
+        } else if self.require(&info, &expected, value.span) && matches!(info.ty, Type::Ref { .. }) &&
+            (info.origins.is_empty() || info.origins.iter().any(|origin| !matches!(origin, Origin::Param(name) if self.function.origins.contains(name)))) {
+            self.error(value.span, "B001", "returned reference has an undeclared origin");
+        }
+        }
+        if reachable {
+            self.check_exit(env, 0, span, allocation_failure);
+        }
+    }
+
+    fn check_exit(&mut self, env: &Env, depth: usize, span: Span, allocation_failure: bool) {
         for (name, binding) in &env.bindings {
-            if binding.depth >= depth && matches!(binding.ty, Type::Own(_)) && !binding.moved {
+            if binding.depth < depth {
+                continue;
+            }
+            if let Some(origin) = binding.task_origin {
+                if !allocation_failure && !binding.task_advanced {
+                    let mut diagnostic = Diagnostic::error(
+                        origin,
+                        "T006",
+                        format!(
+                            "task `{name}` may exit its scope without being advanced or cancelled"
+                        ),
+                    );
+                    diagnostic.add_related(span, "scope exits here");
+                    self.diagnostics.push(diagnostic);
+                }
+            }
+            if matches!(binding.ty, Type::Own(_)) && !binding.moved {
                 let mut diagnostic = Diagnostic::error(
                     span,
                     "O003",
@@ -604,6 +716,8 @@ impl FunctionCheck<'_> {
                 );
             }
             binding.moved |= incoming.moved;
+            binding.task_advanced &= incoming.task_advanced;
+            binding.task_may_advance |= incoming.task_may_advance;
             binding.origins.extend(incoming.origins.iter().cloned());
         }
     }
@@ -649,7 +763,7 @@ impl FunctionCheck<'_> {
         }
         if live {
             if reachable {
-                self.check_exit(&env, depth, end);
+                self.check_exit(&env, depth, end, false);
             }
             Self::leave(&mut env, depth, region);
             flow.next = Some(env);
@@ -687,11 +801,18 @@ impl FunctionCheck<'_> {
                     };
                     (info.ty.clone(), Some(info))
                 };
+                let task = matches!(ty, Type::Task { .. });
+                if *mutable && task {
+                    self.error(*span, "T005", "a task must be bound with `let`");
+                }
                 if env.bindings.contains_key(name) {
                     self.error(*span, "N001", format!("duplicate binding `{name}`"));
-                } else {
+                } else if !task || name != "_" {
                     self.check_storage(env, &ty, env.depth, *span);
                     Self::bind(env, name, ty, *mutable, false, value_info, *span);
+                    if task {
+                        env.bindings.get_mut(name).unwrap().task_origin = Some(value.span);
+                    }
                 }
             }
             Stmt::Assign { place, value } => {
@@ -708,24 +829,37 @@ impl FunctionCheck<'_> {
                 self.assign(env, place, info, value.span, reachable);
             }
             Stmt::Return(value, span) => {
-                let expected = self.resolve_type(&self.function.result);
-                if let Some(info) = self.expr_expected(env, value, reachable, Some(&expected)) {
-                    if matches!(info.ty, Type::ByteView { .. }) {
-                        self.error(value.span, "B001", "a byte view cannot be returned");
-                    } else if self.require(&info, &expected, value.span) && matches!(info.ty, Type::Ref { .. }) &&
-                        (info.origins.is_empty() || info.origins.iter().any(|origin| !matches!(origin, Origin::Param(name) if self.function.origins.contains(name)))) {
-                        self.error(value.span, "B001", "returned reference has an undeclared origin");
-                    }
-                }
-                if reachable {
-                    self.check_exit(env, 0, *span);
-                }
+                self.check_return(env, value, *span, reachable, false);
                 return StatementFlow::Branch(Flow::default());
+            }
+            Stmt::Yield(value, span) => {
+                let expected = match &self.function.kind {
+                    FunctionKind::Coroutine(item, _) => plain(item),
+                    FunctionKind::Async => plain("unit"),
+                    FunctionKind::Sync => {
+                        self.error(
+                            *span,
+                            "T005",
+                            "`yield` requires an async or coroutine function",
+                        );
+                        return StatementFlow::Next;
+                    }
+                };
+                if let Some(info) = self.expr_expected(env, value, reachable, Some(&expected)) {
+                    self.require(&info, &expected, value.span);
+                }
+                self.check_suspension(env, *span, reachable);
             }
             Stmt::Expr(expr) => {
                 let ty = plain("unit");
                 if let Some(info) = self.expr_expected(env, expr, reachable, Some(&ty)) {
-                    self.require(&info, &ty, expr.span);
+                    if matches!(info.ty, Type::Task { .. }) {
+                        if reachable {
+                            self.error(expr.span, "T006", "task is never advanced or cancelled");
+                        }
+                    } else {
+                        self.require(&info, &ty, expr.span);
+                    }
                 }
             }
             Stmt::If { condition, yes, no } => {
@@ -733,8 +867,24 @@ impl FunctionCheck<'_> {
                 if let Some(info) = self.expr_expected(env, condition, reachable, Some(&ty)) {
                     self.require(&info, &ty, condition.span);
                 }
-                let mut left = self.block(yes, env.clone(), loop_depth, None, reachable);
-                let right = self.block(no, env.clone(), loop_depth, None, reachable);
+                let selected = self.constant_condition(condition);
+                let mut left = self.block(
+                    yes,
+                    env.clone(),
+                    loop_depth,
+                    None,
+                    reachable && selected != Some(false),
+                );
+                let right = self.block(
+                    no,
+                    env.clone(),
+                    loop_depth,
+                    None,
+                    reachable && selected != Some(true),
+                );
+                if let Some(take_left) = selected {
+                    return StatementFlow::Branch(if take_left { left } else { right });
+                }
                 for (slot, other) in [
                     (&mut left.next, right.next),
                     (&mut left.breaks, right.breaks),
@@ -762,13 +912,38 @@ impl FunctionCheck<'_> {
                 let Some(info) = self.expr(env, value, reachable) else {
                     return StatementFlow::Next;
                 };
+                if let Type::TaskStep { kind, output } = info.ty {
+                    let (name, item) = match &kind {
+                        TaskStepKind::Poll => ("Poll", plain("unit")),
+                        TaskStepKind::Coroutine(item) => ("CoroutineState", plain(item)),
+                        TaskStepKind::Timeout => ("Timeout", plain("unit")),
+                    };
+                    let payload = |ty| (ty != plain("unit")).then_some(ty).into_iter().collect();
+                    let mut payloads = [payload(item), payload(*output), Vec::new()].into_iter();
+                    let variants: Vec<_> =
+                        kind.variants().iter().copied().zip(&mut payloads).collect();
+                    return StatementFlow::Branch(
+                        self.match_arms(env, name, &variants, arms, *span, loop_depth, reachable),
+                    );
+                }
                 let Type::Enum { id, .. } = info.ty else {
                     self.error(value.span, "T004", "match requires an enum value");
                     return StatementFlow::Next;
                 };
-                return StatementFlow::Branch(
-                    self.match_arms(env, id, arms, *span, loop_depth, reachable),
-                );
+                let decl = self.functions.enums[id];
+                let variants: Vec<_> = decl
+                    .variants
+                    .iter()
+                    .map(|variant| {
+                        (
+                            variant.name.as_str(),
+                            variant.payload.iter().map(|ty| plain(ty)).collect(),
+                        )
+                    })
+                    .collect();
+                return StatementFlow::Branch(self.match_arms(
+                    env, &decl.name, &variants, arms, *span, loop_depth, reachable,
+                ));
             }
             Stmt::Unroll {
                 name,
@@ -780,7 +955,7 @@ impl FunctionCheck<'_> {
                 let mut exit = None;
                 let end = Self::block_end(body);
                 let iterations = range.len();
-                for _ in 0..iterations.max(1) {
+                for iteration in 0..iterations.max(1) {
                     let Some(mut entry) = next.take() else { break };
                     if entry.bindings.contains_key(name) {
                         self.error(*span, "N001", format!("duplicate binding `{name}`"));
@@ -798,6 +973,9 @@ impl FunctionCheck<'_> {
                         *span,
                     );
                     entry.depth -= 1;
+                    let attempt = range.start + iteration as u32;
+                    self.constants.insert(name.clone(), u64::from(attempt));
+                    self.iterations.push(attempt);
                     let mut flow = self.block(
                         body,
                         entry,
@@ -805,6 +983,8 @@ impl FunctionCheck<'_> {
                         None,
                         reachable && iterations != 0,
                     );
+                    self.iterations.pop();
+                    self.constants.remove(name);
                     if iterations == 0 {
                         return StatementFlow::Next;
                     }
@@ -861,7 +1041,7 @@ impl FunctionCheck<'_> {
                     return StatementFlow::Next;
                 }
                 if reachable {
-                    self.check_exit(env, loop_depth, *span);
+                    self.check_exit(env, loop_depth, *span, false);
                 }
                 return StatementFlow::Branch(if matches!(stmt, Stmt::Break(_)) {
                     Flow {
@@ -882,24 +1062,19 @@ impl FunctionCheck<'_> {
     fn match_arms(
         &mut self,
         env: &Env,
-        id: usize,
+        ty: &str,
+        variants: &[(&str, Vec<Type>)],
         arms: &[MatchArm],
         span: Span,
         loop_depth: usize,
         reachable: bool,
     ) -> Flow {
-        let decl = self.functions.enums[id];
-        let ty = &decl.name;
         let mut seen = BTreeSet::new();
         let mut flow = Flow::default();
         for arm in arms {
             let mut branch = env.clone();
-            if let Some(variant) = decl
-                .variants
-                .iter()
-                .find(|variant| variant.name == arm.variant)
-            {
-                if !seen.insert(&variant.name) {
+            if let Some((name, payload)) = variants.iter().find(|(name, _)| *name == arm.variant) {
+                if !seen.insert(*name) {
                     self.error(
                         arm.span,
                         "T004",
@@ -907,25 +1082,24 @@ impl FunctionCheck<'_> {
                     );
                 }
                 let bindings = arm.bindings.as_deref().unwrap_or_default();
-                if bindings.len() != variant.payload.len()
+                if bindings.len() != payload.len()
                     || (bindings.is_empty() && arm.bindings.is_some())
                 {
                     self.error(arm.span, "T004", "pattern must match the variant payload");
                 } else {
                     branch.depth += 1;
-                    for (binding, ty) in bindings.iter().zip(&variant.payload) {
+                    for (binding, ty) in bindings.iter().zip(payload) {
                         if branch.bindings.contains_key(binding) {
                             self.error(arm.span, "N001", format!("duplicate binding `{binding}`"));
                             continue;
                         }
-                        let ty = plain(ty);
                         Self::bind(
                             &mut branch,
                             binding,
                             ty.clone(),
                             false,
                             false,
-                            Some(Value::new(ty)),
+                            Some(Value::new(ty.clone())),
                             arm.span,
                         );
                     }
@@ -940,11 +1114,10 @@ impl FunctionCheck<'_> {
             }
             self.merge_arm(&mut flow, arm, branch, loop_depth, reachable);
         }
-        let missing: Vec<_> = decl
-            .variants
+        let missing: Vec<_> = variants
             .iter()
-            .filter(|variant| !seen.contains(&variant.name))
-            .map(|variant| format!("`{}::{}`", decl.name, variant.name))
+            .filter(|(name, _)| !seen.contains(name))
+            .map(|(name, _)| format!("`{ty}::{name}`"))
             .collect();
         if !missing.is_empty() {
             self.error(
@@ -1103,7 +1276,7 @@ impl FunctionCheck<'_> {
         }
         let live_origins = self
             .liveness
-            .before(span)
+            .before(span, &self.iterations)
             .filter_map(|(name, use_span)| Some((env.bindings.get(name)?, use_span)))
             .flat_map(|(binding, use_span)| {
                 binding.origins.iter().map(move |origin| (origin, use_span))
@@ -1214,6 +1387,101 @@ impl FunctionCheck<'_> {
         }
     }
 
+    fn check_suspension(&mut self, env: &Env, span: Span, reachable: bool) {
+        if !reachable {
+            return;
+        }
+        if env.owned_operands != 0
+            || env
+                .bindings
+                .values()
+                .any(|binding| !binding.moved && matches!(binding.ty, Type::Own(_)))
+        {
+            self.error(
+                span,
+                "O003",
+                "release or move owned resources before suspending",
+            );
+        }
+    }
+
+    fn task_operand(
+        &mut self,
+        env: &mut Env,
+        task: &Expr,
+        reachable: bool,
+        advance: bool,
+    ) -> Option<Value> {
+        match &task.kind {
+            ExprKind::Copy(place) if !place.deref => {
+                let binding = self.binding(env, &place.name, place.span)?;
+                if advance && matches!(binding.ty, Type::Task { .. }) && reachable {
+                    Self::record_task_advance(env.bindings.get_mut(&place.name).unwrap());
+                }
+                Some(Value::new(binding.ty))
+            }
+            ExprKind::Call { .. } => self.expr(env, task, reachable),
+            _ => {
+                self.error(
+                    task.span,
+                    "T005",
+                    "expected a task binding or direct task call",
+                );
+                None
+            }
+        }
+    }
+
+    fn record_task_advance(binding: &mut Binding) {
+        binding.task_advanced = true;
+        binding.task_may_advance = true;
+    }
+
+    fn await_fresh_task(&mut self, env: &mut Env, task: &Expr, reachable: bool) {
+        if reachable {
+            if let ExprKind::Copy(place) = &task.kind {
+                let binding = env.bindings.get_mut(&place.name).unwrap();
+                if binding.task_may_advance {
+                    self.error(
+                        task.span,
+                        "T005",
+                        "await requires a task that has never been advanced or cancelled",
+                    );
+                }
+                Self::record_task_advance(binding);
+            }
+        }
+    }
+
+    fn check_task_capability(&mut self, env: &mut Env, expr: &Expr, name: &str, reachable: bool) {
+        let expected = plain(name);
+        if let Some(value) = self.expr_expected(env, expr, reachable, Some(&expected)) {
+            if value.ty != expected {
+                self.error(
+                    expr.span,
+                    "E002",
+                    format!("expected an explicit `{name}` capability"),
+                );
+            }
+        }
+    }
+
+    fn check_task_effects(&mut self, effects: &[impl AsRef<str>], span: Span) {
+        if effects.iter().any(|effect| {
+            !self
+                .function
+                .effects
+                .iter()
+                .any(|declared| declared == effect.as_ref())
+        }) {
+            self.error(
+                span,
+                "E001",
+                "task operation exceeds the caller's declared effects",
+            );
+        }
+    }
+
     fn expr(&mut self, env: &mut Env, expr: &Expr, reachable: bool) -> Option<Value> {
         self.expr_expected(env, expr, reachable, None)
     }
@@ -1227,6 +1495,156 @@ impl FunctionCheck<'_> {
     ) -> Option<Value> {
         let span = expr.span;
         match &expr.kind {
+            ExprKind::TaskFailure(_) => {
+                self.error(span, "T005", "`return` is only allowed in the allocation failure arm of built-in `start_task`");
+                None
+            }
+            ExprKind::Yield(value) => {
+                let FunctionKind::Coroutine(item, input) = &self.function.kind else {
+                    self.error(
+                        span,
+                        "T005",
+                        "a yield expression requires a coroutine function",
+                    );
+                    return None;
+                };
+                let item = plain(item);
+                let input = plain(input);
+                let yielded = self.expr_expected(env, value, reachable, Some(&item))?;
+                self.require(&yielded, &item, value.span);
+                self.check_suspension(env, span, reachable);
+                Some(Value::new(input))
+            }
+            ExprKind::Await(task) => {
+                if self.function.kind != FunctionKind::Async {
+                    self.error(span, "T005", "`.await` requires an async function");
+                    return None;
+                }
+                if let ExprKind::Call {
+                    name,
+                    actuals,
+                    args,
+                    token_offset,
+                } = &task.kind
+                {
+                    if matches!(name.as_str(), "join" | "race")
+                        && actuals.is_empty()
+                        && self.functions.find(self.function.span.file, name).is_none()
+                    {
+                        let [left, right] = args.as_slice() else {
+                            self.error(task.span, "T005", format!("`{name}` requires two futures"));
+                            return None;
+                        };
+                        if matches!((&left.kind, &right.kind),
+                            (ExprKind::Copy(left), ExprKind::Copy(right)) if left.name == right.name)
+                        {
+                            self.error(
+                                task.span,
+                                "T005",
+                                "cannot advance the same future twice in a combination",
+                            );
+                            return None;
+                        }
+                        let mut result = plain("unit");
+                        for (index, operand) in args.iter().enumerate() {
+                            let Type::Task {
+                                kind: FunctionKind::Async,
+                                output,
+                                effects,
+                            } = self.task_operand(env, operand, reachable, false)?.ty
+                            else {
+                                self.error(operand.span, "T005", "expected a future");
+                                return None;
+                            };
+                            self.check_task_effects(&effects, operand.span);
+                            if index == 0 && name == "race" {
+                                result = *output;
+                            } else {
+                                self.require(&Value::new(*output), &result, operand.span);
+                            }
+                        }
+                        for operand in args {
+                            self.await_fresh_task(env, operand, reachable);
+                        }
+                        self.check_suspension(env, span, reachable);
+                        self.inferred_types.task_operations.insert(*token_offset);
+                        return Some(Value::new(result));
+                    }
+                    if name == "timeout"
+                        && actuals.is_empty()
+                        && self.functions.find(self.function.span.file, name).is_none()
+                    {
+                        let [clock, operand, duration] = args.as_slice() else {
+                            self.error(
+                                task.span,
+                                "T005",
+                                "`timeout` requires a clock, a future, and a millisecond duration",
+                            );
+                            return None;
+                        };
+                        self.check_task_capability(env, clock, TASK_CLOCK, reachable);
+                        let Type::Task {
+                            kind: FunctionKind::Async,
+                            output,
+                            effects,
+                        } = self.task_operand(env, operand, reachable, false)?.ty
+                        else {
+                            self.error(operand.span, "T005", "expected a future");
+                            return None;
+                        };
+                        let ty = plain("u64");
+                        let value = self.expr_expected(env, duration, reachable, Some(&ty))?;
+                        self.require(&value, &ty, duration.span);
+                        self.check_task_effects(&effects, operand.span);
+                        self.check_task_effects(&["nondeterministic"], span);
+                        self.await_fresh_task(env, operand, reachable);
+                        self.check_suspension(env, span, reachable);
+                        self.inferred_types.task_operations.insert(*token_offset);
+                        return Some(Value::new(Type::TaskStep {
+                            kind: TaskStepKind::Timeout,
+                            output,
+                        }));
+                    }
+                    if name == "sleep_ms"
+                        && actuals.is_empty()
+                        && self.functions.find(self.function.span.file, name).is_none()
+                    {
+                        let [clock, duration] = args.as_slice() else {
+                            self.error(
+                                task.span,
+                                "T005",
+                                "`sleep_ms` requires a clock and a millisecond duration",
+                            );
+                            return None;
+                        };
+                        self.check_task_capability(env, clock, TASK_CLOCK, reachable);
+                        let ty = plain("u64");
+                        let value = self.expr_expected(env, duration, reachable, Some(&ty))?;
+                        self.require(&value, &ty, duration.span);
+                        self.check_task_effects(&["nondeterministic"], span);
+                        self.check_suspension(env, span, reachable);
+                        self.inferred_types.task_operations.insert(*token_offset);
+                        return Some(Value::new(plain("unit")));
+                    }
+                }
+                let result = match &task.kind {
+                    ExprKind::Call { .. } => self.expr_expected(env, task, reachable, expected)?,
+                    _ => self.task_operand(env, task, reachable, false)?,
+                };
+                let Type::Task {
+                    kind: FunctionKind::Async,
+                    output,
+                    effects,
+                } = result.ty
+                else {
+                    self.error(task.span, "T005", "`.await` requires a future");
+                    return None;
+                };
+                self.check_task_effects(&effects, span);
+                self.await_fresh_task(env, task, reachable);
+                self.check_suspension(env, span, reachable);
+                Some(Value::new(*output))
+            }
             ExprKind::Unsafe(value) => {
                 let enclosing = std::mem::replace(&mut self.in_unsafe, true);
                 let result = self.expr_expected(env, value, reachable, expected);
@@ -1247,16 +1665,22 @@ impl FunctionCheck<'_> {
                 variant_span,
             } => {
                 let info = self.expr(env, value, reachable)?;
-                let Type::Enum { id, .. } = info.ty else {
-                    self.error(value.span, "T004", "`is` requires an enum value");
-                    return None;
+                let exists = match &info.ty {
+                    Type::Enum { id, .. } => self.functions.enums[*id]
+                        .variants
+                        .iter()
+                        .any(|item| item.name == *variant),
+                    Type::TaskStep { kind, .. } => kind.variants().contains(&variant.as_str()),
+                    _ => {
+                        self.error(value.span, "T004", "`is` requires an enum value");
+                        return None;
+                    }
                 };
-                let decl = self.functions.enums[id];
-                if !decl.variants.iter().any(|item| item.name == *variant) {
+                if !exists {
                     self.error(
                         *variant_span,
                         "T004",
-                        format!("unknown variant `{}::{variant}`", decl.name),
+                        format!("unknown variant `{variant}` for {}", info.ty),
                     );
                     return None;
                 }
@@ -1284,11 +1708,24 @@ impl FunctionCheck<'_> {
                         branch_type.as_ref()
                     }
                 };
-                let yes_info = self.expr_expected(&mut yes_env, yes, reachable, expected);
-                let no_info = self.expr_expected(env, no, reachable, expected);
-                let mut joined = Some(yes_env);
-                self.merge(&mut joined, Some(std::mem::take(env)), span, reachable);
-                *env = joined.unwrap();
+                let selected = self.constant_condition(condition);
+                let yes_info = self.expr_expected(
+                    &mut yes_env,
+                    yes,
+                    reachable && selected != Some(false),
+                    expected,
+                );
+                let no_info =
+                    self.expr_expected(env, no, reachable && selected != Some(true), expected);
+                match selected {
+                    Some(true) => *env = yes_env,
+                    Some(false) => {}
+                    None => {
+                        let mut joined = Some(yes_env);
+                        self.merge(&mut joined, Some(std::mem::take(env)), span, reachable);
+                        *env = joined.unwrap();
+                    }
+                }
 
                 let (yes_info, no_info) = (yes_info?, no_info?);
                 let comptime = condition_info.is_some_and(|info| info.comptime)
@@ -1324,6 +1761,7 @@ impl FunctionCheck<'_> {
                 };
                 let function = self.functions.definitions[index];
                 if function.body.is_some()
+                    && !function.kind.is_task()
                     && function.formals.is_empty()
                     && function.effects.is_empty()
                     && function.result == plain("u32")
@@ -1413,6 +1851,14 @@ impl FunctionCheck<'_> {
                     return None;
                 }
                 match binding.ty {
+                    Type::Task { .. } => {
+                        self.error(
+                            span,
+                            "T005",
+                            "use `poll` or `resume` to advance a task binding",
+                        );
+                        None
+                    }
                     Type::Own(_) => {
                         self.error(span, "O001", "cannot copy an owned resource");
                         None
@@ -1479,7 +1925,7 @@ impl FunctionCheck<'_> {
                 );
                 None
             }
-            ExprKind::Call { .. } => self.call(env, expr, reachable, expected),
+            ExprKind::Call { .. } => self.call(env, expr, reachable, expected, false),
             ExprKind::ViewPlace(_) => unreachable!("view places are checked by their operation"),
             ExprKind::Variant {
                 ty,
@@ -1584,6 +2030,14 @@ impl FunctionCheck<'_> {
     fn type_hint(&self, env: &Env, expr: &Expr) -> Option<Type> {
         match &expr.kind {
             ExprKind::Unsafe(value) => self.type_hint(env, value),
+            ExprKind::Await(task) => match self.type_hint(env, task)? {
+                Type::Task {
+                    kind: FunctionKind::Async,
+                    output,
+                    ..
+                } => Some(*output),
+                _ => None,
+            },
             ExprKind::Integer { ty, .. } => ty.as_deref().map(plain),
             ExprKind::Float { ty, .. } => Some(plain(ty)),
             ExprKind::Unit => Some(plain("unit")),
@@ -1643,8 +2097,21 @@ impl FunctionCheck<'_> {
                 if let Some(operation) = self.functions.intrinsic(file, name) {
                     return Some(plain(operation.result()));
                 }
-                let callee = self.functions.definitions[self.functions.find(file, name)?];
+                let Some(id) = self.functions.find(file, name) else {
+                    return match (name.as_str(), actuals.as_slice(), args.as_slice()) {
+                        ("start_task", [], [_, task, _]) => self.type_hint(env, task),
+                        ("is_complete", [], _) => Some(plain("bool")),
+                        _ => None,
+                    };
+                };
+                let callee = self.functions.definitions[id];
                 let types = self.call_type_hints(env, callee, actuals, args, None);
+                if callee.kind.is_task() {
+                    return Some(task_type(
+                        callee,
+                        self.context_type(callee, &callee.result, &types)?,
+                    ));
+                }
                 self.context_type(callee, &callee.result, &types)
             }
             _ => None,
@@ -1741,6 +2208,7 @@ impl FunctionCheck<'_> {
         expr: &Expr,
         reachable: bool,
         expected: Option<&Type>,
+        start_task: bool,
     ) -> Option<Value> {
         let ExprKind::Call {
             name,
@@ -1765,11 +2233,145 @@ impl FunctionCheck<'_> {
         } else {
             None
         };
+        if callee.is_none() && actuals.is_empty() {
+            match name.as_str() {
+                "start_task" => {
+                    let [allocator, task, failure] = args.as_slice() else {
+                        self.error(
+                            span,
+                            "T005",
+                            "expected start_task(allocator, task_call, return failure)",
+                        );
+                        return None;
+                    };
+                    let ExprKind::TaskFailure(failure) = &failure.kind else {
+                        self.error(
+                            failure.span,
+                            "T005",
+                            "write `return` before the allocation failure value",
+                        );
+                        return None;
+                    };
+                    if !matches!(&task.kind, ExprKind::Call { name, .. }
+                        if self.functions.find(file, name).is_some_and(|id|
+                            self.functions.definitions[id].kind.is_task()))
+                    {
+                        self.error(
+                            task.span,
+                            "T005",
+                            "expected a direct async or coroutine call",
+                        );
+                        return None;
+                    }
+                    self.check_task_capability(env, allocator, TASK_ALLOCATOR, reachable);
+                    self.check_task_effects(&["allocate", "release"], span);
+                    let task = self.call(env, task, reachable, expected, true)?;
+                    let mut failure_env = env.clone();
+                    self.check_return(&mut failure_env, failure, failure.span, reachable, true);
+                    if reachable && env.owned_operands != 0 {
+                        self.error(
+                            failure.span,
+                            "O003",
+                            "an owned argument would be lost on allocation failure",
+                        );
+                    }
+                    self.inferred_types.task_operations.insert(*token_offset);
+                    return Some(task);
+                }
+                "poll" | "resume" => {
+                    let Some(task) = args.first() else {
+                        self.error(span, "T005", format!("`{name}` requires a task operand"));
+                        return None;
+                    };
+                    let Type::Task {
+                        kind,
+                        output,
+                        effects,
+                    } = self.task_operand(env, task, reachable, true)?.ty
+                    else {
+                        self.error(task.span, "T005", "expected a task");
+                        return None;
+                    };
+                    if (name == "poll") != (kind == FunctionKind::Async) {
+                        self.error(
+                            task.span,
+                            "T005",
+                            "use `poll` for a future and `resume` for a coroutine",
+                        );
+                        return None;
+                    }
+                    let kind = match kind {
+                        FunctionKind::Coroutine(item, input) => {
+                            match (&args[1..], input.as_str()) {
+                                ([], "unit") => {}
+                                ([value], _) => {
+                                    let expected = plain(&input);
+                                    let value_info =
+                                        self.expr_expected(env, value, reachable, Some(&expected))?;
+                                    self.require(&value_info, &expected, value.span);
+                                }
+                                _ => self.error(
+                                    span,
+                                    "T005",
+                                    "`resume` requires one value of the coroutine's resume type",
+                                ),
+                            }
+                            TaskStepKind::Coroutine(item)
+                        }
+                        _ => {
+                            if args.len() != 1 {
+                                self.error(span, "T005", "`poll` requires one task operand");
+                            }
+                            TaskStepKind::Poll
+                        }
+                    };
+                    self.check_task_effects(&effects, span);
+                    self.inferred_types.task_operations.insert(*token_offset);
+                    return Some(Value::new(Type::TaskStep { kind, output }));
+                }
+                "cancel" => {
+                    let [task] = args.as_slice() else {
+                        self.error(span, "T005", "`cancel` requires one task binding");
+                        return None;
+                    };
+                    if !matches!(&task.kind, ExprKind::Copy(place) if !place.deref)
+                        || !matches!(
+                            self.task_operand(env, task, reachable, true)?.ty,
+                            Type::Task { .. }
+                        )
+                    {
+                        self.error(task.span, "T005", "`cancel` requires a task binding");
+                        return None;
+                    }
+                    self.inferred_types.task_operations.insert(*token_offset);
+                    return Some(Value::new(plain("unit")));
+                }
+                "is_complete" => {
+                    let [task] = args.as_slice() else {
+                        self.error(span, "T005", "`is_complete` requires one task binding");
+                        return None;
+                    };
+                    if !matches!(&task.kind, ExprKind::Copy(place) if !place.deref)
+                        || !matches!(
+                            self.task_operand(env, task, reachable, false)?.ty,
+                            Type::Task { .. }
+                        )
+                    {
+                        self.error(task.span, "T005", "`is_complete` requires a task binding");
+                        return None;
+                    }
+                    self.inferred_types.task_operations.insert(*token_offset);
+                    return Some(Value::new(plain("bool")));
+                }
+                _ => {}
+            }
+        }
         let mut types = callee.map_or_else(TypeArguments::new, |callee| {
             self.call_type_hints(env, callee, actuals, args, expected.map(|ty| (ty, span)))
         });
         // Earlier argument values remain in use while later arguments evaluate.
         let enclosing_origins = env.operand_origins.clone();
+        let enclosing_owned = env.owned_operands;
         let mut values = Vec::with_capacity(args.len());
         let mut temporary_lifetimes = BTreeMap::new();
         for (index, arg) in args.iter().enumerate() {
@@ -1809,6 +2411,7 @@ impl FunctionCheck<'_> {
                 self.expr_expected(env, arg, reachable, expected.as_ref())
             };
             if let Some(value) = &value {
+                env.owned_operands += usize::from(matches!(value.ty, Type::Own(_)));
                 env.operand_origins.extend(
                     value
                         .origins
@@ -1820,6 +2423,7 @@ impl FunctionCheck<'_> {
             values.push(value);
         }
         env.operand_origins = enclosing_origins;
+        env.owned_operands = enclosing_owned;
         if let Some(conversion) = conversion {
             let ([Actual::Type(ty)], [arg]) = (actuals.as_slice(), args.as_slice()) else {
                 self.error(span, "T001", "incorrect scalar conversion arguments");
@@ -1859,6 +2463,14 @@ impl FunctionCheck<'_> {
             self.error(span, "N001", format!("unknown function `{name}`"));
             return None;
         };
+        if callee.kind.is_task() && !start_task {
+            self.error(
+                span,
+                "T005",
+                "construct a task with start_task(allocator, task_call, failure)",
+            );
+            return None;
+        }
         if callee.body.is_none() && !self.in_unsafe {
             let mut diagnostic = Diagnostic::error(
                 span,
@@ -1868,10 +2480,11 @@ impl FunctionCheck<'_> {
             diagnostic.add_related(callee.span, "foreign function declared here");
             self.diagnostics.push(diagnostic);
         }
-        if callee
-            .effects
-            .iter()
-            .any(|effect| !self.function.effects.contains(effect))
+        if !callee.kind.is_task()
+            && callee
+                .effects
+                .iter()
+                .any(|effect| !self.function.effects.contains(effect))
         {
             self.error(
                 span,
@@ -2016,15 +2629,22 @@ impl FunctionCheck<'_> {
                 self.inferred_types.calls.insert(*token_offset, arguments);
             }
         }
-        valid.then(|| Value {
-            origins,
-            ..Value::new(substitute(
+        valid.then(|| {
+            let output = substitute(
                 &self
                     .functions
                     .resolve_type(callee.span.file, &callee.result),
                 &types,
                 &lifetimes,
-            ))
+            );
+            if callee.kind.is_task() {
+                Value::new(task_type(callee, output))
+            } else {
+                Value {
+                    origins,
+                    ..Value::new(output)
+                }
+            }
         })
     }
 
@@ -2223,6 +2843,13 @@ fn type_argument_pairs<'a>(
 ) -> impl Iterator<Item = (&'a str, &'a str)> {
     use std::slice::from_ref;
 
+    let (mut pattern, mut actual) = (pattern, actual);
+    while let (Type::TaskStep { output: left, .. }, Type::TaskStep { output: right, .. }) =
+        (pattern, actual)
+    {
+        pattern = left;
+        actual = right;
+    }
     let (pattern, actual) = match (pattern, actual) {
         (Type::Plain(pattern), Type::Plain(actual)) => (from_ref(pattern), from_ref(actual)),
         (Type::Own(pattern), Type::Own(actual)) => target_arguments(pattern, actual),
@@ -2308,7 +2935,11 @@ fn substitute(ty: &Type, types: &TypeArguments, lifetimes: &BTreeMap<&str, &str>
                 .unwrap_or(lifetime)
                 .into(),
         },
-        Type::Enum { .. } => ty.clone(),
+        Type::TaskStep { kind, output } => Type::TaskStep {
+            kind: kind.clone(),
+            output: Box::new(substitute(output, types, lifetimes)),
+        },
+        Type::Enum { .. } | Type::Task { .. } => ty.clone(),
     }
 }
 

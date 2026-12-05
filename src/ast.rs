@@ -44,6 +44,7 @@ pub struct Import {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Function {
     pub public: bool,
+    pub kind: FunctionKind,
     pub name: String,
     pub formals: Vec<Formal>,
     pub params: Vec<Param>,
@@ -52,6 +53,44 @@ pub struct Function {
     pub effects: Vec<String>,
     pub body: Option<Block>,
     pub span: Span,
+}
+
+#[derive(Clone, Debug, Default, Eq, PartialEq, Deserialize, Serialize)]
+pub enum FunctionKind {
+    #[default]
+    Sync,
+    Async,
+    Coroutine(String, String),
+}
+
+impl FunctionKind {
+    pub(crate) fn is_task(&self) -> bool {
+        !matches!(self, Self::Sync)
+    }
+}
+
+#[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
+pub enum TaskStepKind {
+    Poll,
+    Coroutine(String),
+    Timeout,
+}
+
+impl TaskStepKind {
+    pub(crate) fn variants(&self) -> &'static [&'static str] {
+        match self {
+            Self::Poll => &["Pending", "Ready", "Terminated"],
+            Self::Coroutine(_) => &["Yielded", "Complete", "Terminated"],
+            Self::Timeout => &["TimedOut", "Ready"],
+        }
+    }
+}
+
+pub(crate) const TASK_ALLOCATOR: &str = "TaskAllocator";
+pub(crate) const TASK_CLOCK: &str = "TaskClock";
+
+pub(crate) fn task_capability(name: &str) -> bool {
+    matches!(name, TASK_ALLOCATOR | TASK_CLOCK)
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
@@ -71,6 +110,15 @@ pub struct Param {
 #[derive(Clone, Debug, Eq, PartialEq, Deserialize, Serialize)]
 pub enum Type {
     Plain(String),
+    Task {
+        kind: FunctionKind,
+        output: Box<Type>,
+        effects: Vec<String>,
+    },
+    TaskStep {
+        kind: TaskStepKind,
+        output: Box<Type>,
+    },
     Enum {
         id: usize,
         name: String,
@@ -106,6 +154,28 @@ impl fmt::Display for Type {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Plain(name) | Self::Enum { name, .. } => formatter.write_str(name),
+            Self::Task { kind, output, .. } => match kind {
+                FunctionKind::Async => write!(formatter, "future returning {output}"),
+                FunctionKind::Coroutine(item, _) => write!(
+                    formatter,
+                    "coroutine yielding {item} and returning {output}"
+                ),
+                FunctionKind::Sync => unreachable!(),
+            },
+            Self::TaskStep {
+                kind: TaskStepKind::Poll,
+                output,
+            } => write!(formatter, "Poll[{output}]"),
+            Self::TaskStep {
+                kind: TaskStepKind::Coroutine(item),
+                output,
+            } => {
+                write!(formatter, "CoroutineState[{item}, {output}]")
+            }
+            Self::TaskStep {
+                kind: TaskStepKind::Timeout,
+                output,
+            } => write!(formatter, "Timeout[{output}]"),
             Self::Own(name) => write!(formatter, "own {name}"),
             Self::ByteView { lifetime } => write!(formatter, "&'{lifetime} mut [u8]"),
             Self::Ref {
@@ -156,6 +226,7 @@ pub enum Stmt {
         value: Expr,
     },
     Return(Expr, Span),
+    Yield(Expr, Span),
     Expr(Expr),
     If {
         condition: Expr,
@@ -213,6 +284,9 @@ pub struct Expr {
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub enum ExprKind {
     Unsafe(Box<Expr>),
+    Await(Box<Expr>),
+    Yield(Box<Expr>),
+    TaskFailure(Box<Expr>),
     ThreadEntry(String),
     Copy(Place),
     ViewPlace(String),
@@ -263,6 +337,25 @@ pub enum ExprKind {
         variant: String,
         variant_span: Span,
     },
+}
+
+impl Expr {
+    pub(crate) fn can_suspend(&self) -> bool {
+        match &self.kind {
+            ExprKind::Await(_) | ExprKind::Yield(_) => true,
+            ExprKind::Unsafe(value)
+            | ExprKind::Not(value)
+            | ExprKind::TaskFailure(value)
+            | ExprKind::IsVariant { value, .. } => value.can_suspend(),
+            ExprKind::Conditional {
+                condition, yes, no, ..
+            } => condition.can_suspend() || yes.can_suspend() || no.can_suspend(),
+            ExprKind::Call { args, .. } | ExprKind::Variant { payload: args, .. } => {
+                args.iter().any(Self::can_suspend)
+            }
+            _ => false,
+        }
+    }
 }
 
 type FloatTypeName = &'static str;

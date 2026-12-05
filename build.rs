@@ -32,7 +32,7 @@ fn main() {
         println!("cargo:rerun-if-env-changed={name}");
     }
 
-    let adapters = ["io", "http", "math", "thread"];
+    let adapters = ["io", "http", "math", "thread", "task"];
     for adapter in adapters {
         println!("cargo:rerun-if-changed=stdlib/{adapter}.c");
     }

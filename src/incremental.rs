@@ -123,6 +123,7 @@ impl Interfaces {
                             .map(|param| (&param.name, &param.ty, param.comptime))
                             .collect::<Vec<_>>(),
                         &function.result,
+                        &function.kind,
                         &function.origins,
                         &function.effects,
                         function.body.is_some(),

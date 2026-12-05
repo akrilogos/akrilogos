@@ -10,7 +10,7 @@ For a suffixless integer, the compiler uses the unsigned integer type supplied b
 
 A `typed_float` starts with an optional minus sign and one or more decimal digits. It may have a fractional part with a dot and one or more digits, followed by an optional exponent. The exponent starts with `e` or `E`, has an optional sign, and ends with one or more digits. Finish the token with the suffix `f32` or `f64`, as in `-0.5f32`, `6.02e23f64`, or `1f64`. The compiler rounds the literal to the specified IEEE 754 format and rejects literals that overflow to infinity.
 
-ASCII spaces, tabs, CR, and LF, along with comments starting with `//` and extending to the end of the line, can separate tokens. Module declarations, imports, foreign function declarations, binding declarations, assignments, expression statements, and jumps end with a semicolon. Control flow statements end with the matching closing brace. The keywords are `pub extern unsafe fn enum mod use crate from effects comptime own mut unit let var if match else loop while break continue return region move borrow borrow_mut true false`.
+ASCII spaces, tabs, CR, and LF, along with comments starting with `//` and extending to the end of the line, can separate tokens. Module declarations, imports, foreign function declarations, binding declarations, assignments, expression statements, and jumps end with a semicolon. Control flow statements end with the matching closing brace. The keywords are `pub extern unsafe fn enum mod use crate from effects comptime own mut unit let var if match else loop while break continue return region move borrow borrow_mut true false`. Task syntax uses the contextual words `async`, `coroutine`, `yields`, `resumes`, `yield`, and `await`.
 
 A double-quoted string literal can contain UTF-8 text directly, as in `"你好，世界！"`. Within the quotes, `\"` represents a double quote, `\\` a backslash, `\0` a NUL byte, `\n` LF, `\r` CR, and `\t` a tab. Raw line breaks and unknown escapes are lexical errors.
 
@@ -26,7 +26,10 @@ enum_decl   = [ "pub" ] "enum" ident "{" variant { "," variant } [ "," ] "}" ;
 variant     = ident [ "(" plain_type { "," plain_type } [ "," ] ")" ] ;
 module      = [ "pub" ] "mod" ident ";" ;
 import      = "use" ( "crate" | ident ) "::" ident { "::" ident } ";" ;
-function    = [ "pub" ] "fn" ident [ formals ] "(" [ params ] ")" "->" type [ origins ] [ effect_set ] block ;
+function    = [ "pub" ] (
+                [ "async" ] "fn" ident [ formals ] "(" [ params ] ")" "->" type [ origins ]
+              | "coroutine" "fn" ident [ formals ] "(" [ params ] ")" "->" type "yields" plain_type [ "resumes" plain_type ] [ origins ]
+              ) [ effect_set ] block ;
 foreign_fn  = [ "pub" ] "extern" '"c"' "fn" ident [ formals ] "(" [ params ] ")" "->" type [ origins ] [ effect_set ] ";" ;
 origins     = "from" "(" ident { "," ident } [ "," ] ")" ;
 effect_set  = "effects" "(" ident { "," ident } [ "," ] ")" ;
@@ -35,6 +38,8 @@ formal      = lifetime | ident ":" ident ;
 params      = param { "," param } [ "," ] ;
 param       = [ "comptime" ] ident ":" type ;
 type        = plain_type | "own" ident [ type_args ]
+            | "Poll" "[" plain_type "]" | "CoroutineState" "[" plain_type "," plain_type "]"
+            | "Timeout" "[" plain_type "]"
             | "&" lifetime [ "mut" ] plain_type [ type_args ]
             | "&" lifetime "mut" "[" "u8" "]" ;
 plain_type  = ident | "unit" ;
@@ -42,7 +47,7 @@ type_args   = "[" plain_type { "," plain_type } [ "," ] "]" ;
 block       = "{" { statement } "}" ;
 statement   = ( "let" | "var" ) ident [ ":" type ] "=" expr ";"
             | place "=" expr ";" | expr ";"
-            | "return" expr ";" | ( "break" | "continue" ) ";"
+            | "return" expr ";" | "yield" [ expr ] ";" | ( "break" | "continue" ) ";"
             | if_stmt
             | "match" expr "{" { match_arm } "}"
             | "loop" block | "while" expr block | "region" lifetime block
@@ -53,8 +58,9 @@ match_pattern = "." ident [ "(" ident { "," ident } [ "," ] ")" ] ;
 expr        = conjunction { "or" conjunction } ;
 conjunction = variant_test { "and" variant_test } ;
 variant_test = unary [ "is" "." ident ] ;
-unary       = "!" unary | primary ;
-primary     = "(" expr ")" | if_expr
+unary       = "!" unary | primary [ "." "await" ] ;
+primary     = "(" expr ")" | if_expr | "yield" "->" "{" expr "}"
+            | "start_task" "(" expr "," expr "," "return" expr [ "," ] ")"
             | place | "move" "(" ident ")"
             | "unsafe" "{" expr "}"
             | ( "borrow" | "borrow_mut" ) [ "[" lifetime "]" ] "(" ident ")"
@@ -82,7 +88,7 @@ In value position, `if small { 64usize } else { 256usize }` evaluates the `bool`
 
 The expression `result is .Complete` evaluates `result` once and returns a `bool` indicating whether the enum value has that variant. A variant can carry a payload. Use `match` to bind the payload. Variant tests are runtime expressions. The word `is` remains available as an identifier outside the operator position.
 
-The operators bind in the order `!`, `is`, `and`, then `or`, from tightest to loosest. Use parentheses to group expressions, as in `!(result is .Complete)`. `and` and `or` associate to the left and evaluate their left operand first. `and` evaluates the right operand only when the left operand is true, and `or` evaluates it only when the left operand is false. Both operands must have type `bool`. The words `and` and `or` remain available as identifiers outside the operator position. The compiler checks the effects and tracks the ownership and borrows of each possible path. The Boolean operators also support compile-time evaluation when their operands are compile-time values.
+The operators bind in the order `.await`, `!`, `is`, `and`, then `or`, from tightest to loosest. Use parentheses to group expressions, as in `!(result is .Complete)`. `and` and `or` associate to the left and evaluate their left operand first. `and` evaluates the right operand only when the left operand is true, and `or` evaluates it only when the left operand is false. Both operands must have type `bool`. The words `and` and `or` remain available as identifiers outside the operator position. The compiler checks the effects and tracks the ownership and borrows of each possible path. The Boolean operators also support compile-time evaluation when their operands are compile-time values.
 
 Use `borrow(binding)` or `borrow_mut(binding)` as a direct argument to a function with an inferred reference lifetime. The receiving call bounds the borrow. [Borrowing and lifetimes](language-core.md#borrowing-and-lifetimes)
 
@@ -93,6 +99,7 @@ A `comptime for attempt in 1..16 { ... }` expands its body once for each value f
 The expression `&worker` resolves `worker` in the function namespace and produces a `ThreadEntry`. [Thread interface](../stdlib/README.md#stdthread)
 
 Returning a reference requires `from(param, …)` after the result type to declare its possible origins. List them in parameter declaration order, once each. Omit `from` for nonreference results. Write `effects(name, …)` for a nonempty effect set, listing each effect name once in ascending ASCII order. Omitting `effects` denotes an empty set. [Local state and effects](language-core.md#local-state-and-effects) · [Borrowing and lifetimes](language-core.md#borrowing-and-lifetimes)
+
 
 ## Source Modules
 
@@ -225,3 +232,63 @@ fn next_offset(result: ScanResult, current: u32) -> u32 {
     }
 }
 ```
+
+## Async Functions and Coroutines
+
+A direct async or coroutine call supplies the task description in `start_task(allocator, task_call, return failure)`. The operation evaluates the allocator and then the task arguments from left to right. It allocates the frame through the supplied `TaskAllocator` and requires the `allocate` and `release` effects. The third operand is an explicit failure branch. If allocation fails, `return failure` evaluates `failure` and returns its value from the enclosing function. This branch checks the return type and ordinary ownership obligations. Scoped tasks are released during the return, including tasks awaiting their first advance. An async task body starts on the first `poll` or `.await`. Inside an async function, `yield;` suspends execution for one poll. When an awaited child returns pending, the parent returns pending too. On the next poll the parent resumes polling that same child.
+
+```ak
+async fn next(value: u32) -> u32 {
+    yield;
+    return add_wrapping_u32(value, 1);
+}
+
+async fn main(allocator: TaskAllocator) -> u32 effects(allocate, release) {
+    let task = start_task(allocator, next(41), return 1);
+    return task.await;
+}
+```
+
+An `async fn main` returning `unit` or `u32` is a native entry point. It can request one `TaskAllocator` and one `TaskClock` by declaring parameters of those types. A synchronous `main` can request them as well. Capabilities can be passed to helper functions and child tasks. The native driver stores its root frame on the stack and runs the future on the calling thread. A cooperative yield requests another poll. If a pending future registers a timer deadline, the entry point sleeps until the earliest registered deadline. To drive a future manually, use `match poll(task)` with `.Pending`, `.Ready(value)`, and `.Terminated` arms. Use `.Ready` without a binding for a future returning `unit`.
+
+A `coroutine fn` has separate return and yield types. Each `resume` runs the body until its next `yield` or `return`. After yielding, it resumes at the following statement with its local state intact. Write `yield value;` to suspend and discard the next resume input.
+
+```ak
+coroutine fn count(start: u32) -> unit yields u32 {
+    var value = start;
+    while less_u32(value, 3) {
+        yield value;
+        value = add_wrapping_u32(value, 1);
+    }
+    return unit;
+}
+
+fn drain(allocator: TaskAllocator) -> unit effects(allocate, release) {
+    let counter = start_task(allocator, count(0), return unit);
+    loop {
+        match resume(counter) {
+            .Yielded(value) {}
+            .Complete {
+                break;
+            }
+            .Terminated {
+                break;
+            }
+        }
+    }
+    return unit;
+}
+```
+
+A coroutine can declare a scalar resume input using `resumes Type` after its yield type. In a value position, `yield -> { value }` evaluates to the input supplied by the next `resume(task, input)` call. The input supplied on the first call is ignored. A statement-form yield discards the next input. Omitting the resume type uses `unit`.
+
+- A task operand is a `let` binding or a `start_task` expression. Each successful construction creates a fresh instance. Task frames have stable addresses and are allocated independently of their parents, so tasks can construct themselves recursively.
+- `poll(task)` yields a `Poll[Output]` value. `resume(task)` or `resume(task, input)` yields a `CoroutineState[Yield, Output]` value. These results can be stored, returned, passed to functions, matched exhaustively, and tested with `is .Variant`. A `unit` yield or completion has no payload binding.
+- `is_complete(task)` reports whether the task has completed or been cancelled. `cancel(task)` terminates the task and releases its constructed child frames. Cancelling a completed or already cancelled task is allowed. Polling or resuming a completed or cancelled task returns `.Terminated`. Scope exit releases frames created in that scope, including unstarted tasks.
+- A named task must be advanced or cancelled on every reachable ordinary exit from its scope. A single `poll` satisfies the obligation on the path where it runs, including when it returns `.Pending`. `let _ = start_task(allocator, work(), return failure);` evaluates the arguments and releases the resulting frame immediately without starting its body.
+- Direct `.await`, `join`, `race`, and `timeout` require tasks with no prior advancement or cancellation on any incoming path. In an async function, `.await` can appear inside arguments, conditions, short-circuit expressions and enum payloads. Evaluation proceeds left to right. Short-circuit expressions skip the unselected operand.
+- Task parameters and results support scalars, `unit`, ordinary enums and type parameters with a `Copy` bound. Task parameters can also carry `TaskAllocator` and `TaskClock`. Coroutine yield and resume types are concrete scalars or `unit`. Task handles are local to the scope that creates them.
+- Task effects are checked when advancing the task. Argument evaluation follows the ordinary effect rules. A suspension point requires all owned resources to have been consumed. References and byte views may stay live across suspension under the ordinary borrowing and region rules.
+- `sleep_ms(clock, duration).await` takes a `TaskClock` and a `u64` duration in milliseconds and requires the `nondeterministic` effect. The standard provider uses the system monotonic clock. Manual `poll` returns `.Pending` before the deadline and the caller decides when to poll again.
+- `join(left, right).await` advances two `unit` futures and waits for both to finish. `race(left, right).await` accepts two futures with the same output type, returns the first available result and cancels the other future. Both poll from left to right. These operations accept bindings or `start_task` expressions and are available when their names do not resolve to functions in scope.
+- `timeout(clock, task, duration).await` returns a `Timeout[Output]`. It produces `.Ready(value)` if the task completes and `.TimedOut` if the deadline expires and the task is cancelled. When both are ready in the same poll, the task wins. It requires the `nondeterministic` effect.

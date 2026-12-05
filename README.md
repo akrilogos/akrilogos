@@ -51,6 +51,8 @@ The command line uses the host's `usize` width. When embedding the frontend, use
 
 ## Building and Running
 
+The prototype supports lazy `async fn`, cooperative `.await`, and resumable `coroutine fn` with `yield`. Construct child tasks with `start_task` and an explicit allocator. Use `poll` and `resume` to advance them explicitly. [Async functions and coroutines](docs/syntax.md#async-functions-and-coroutines)
+
 `check` and `build` load the root file and its explicitly declared source modules. `build` first runs static checks, then compiles the source modules together into an executable for the host platform. Native builds require Clang 15 or later on PATH and system linking tools. `--release` enables LLVM's `-O2` optimization level. `--emit-llvm` emits the whole program as a single textual LLVM IR file. Use this mode to inspect a program without an entry point or pass the IR to Clang for linking when a compatible entry point exists. This mode runs without Clang installed. For standalone files, the default output goes beside the root file and uses its base name and the extension for the selected output type. Pass `-o` to choose an output path.
 
 Pass `--target <triple>` to cross-compile for `x86_64-unknown-linux-gnu`, `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-gnu`, `aarch64-unknown-linux-musl`, `x86_64-apple-darwin`, or `aarch64-apple-darwin`. Cross-compilation requires a Clang toolchain with the target's linker, system libraries, and SDK or sysroot available. Package outputs are stored under `target/<triple>/debug/` or `target/<triple>/release/`. `ak run` only runs host builds.

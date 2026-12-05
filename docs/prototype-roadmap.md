@@ -47,3 +47,13 @@ Demonstrate the capability on one documented target with two programs written in
 
 - Implement an arena allocator over caller-supplied storage. Verify object layout, allocation alignment, and exhaustion, and check that the allocator only uses the supplied region for allocation.
 - Implement a minimal memory-mapped I/O driver. Exercise it on hardware or an emulator and inspect the optimized machine code for the specified access width and ordering, including any required barriers.
+
+## Async Tasks and Coroutines
+
+The native task driver handles cooperative yields and monotonic timers. Task frames use independent allocations and release constructed children on cancellation. Step results have named types, and the compiler supports nested awaits, local borrows across suspension, coroutine resume inputs and two-future combinations. [Task syntax and current semantics](syntax.md#async-functions-and-coroutines)
+
+1. Expose a polling context and wake registration to libraries. Add a ready queue, nonblocking I/O and channels, and test notifications arriving during a poll, duplicate notifications and shutdown.
+2. Add transferable task handles with exclusive advancement, type erasure, containers and user-defined futures. Define task signatures with captured lifetimes and owned values, including cleanup of partially initialized resources.
+3. Add async blocks and closures, coroutine expressions with captures, iterator adapters, asynchronous streams and general-purpose composition over transferable handles.
+4. Define spawn, join handles, structured task scopes, blocking work offload, backpressure, fairness and cross-thread transfer. Test concurrent completion and cancellation.
+5. Extend frame layout to reuse slots with disjoint live ranges and expose suspension state to debuggers. The task benchmark compares a fixed-depth workload with a C state machine and reports the paired runtime ratio, frame layouts and native stack usage.

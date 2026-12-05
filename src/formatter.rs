@@ -90,11 +90,17 @@ pub fn format_source(source: &str) -> Result<String, Diagnostics> {
                     {
                         output.push_str("\n\n")
                     }
+                    (Symbol('}'), _)
+                        if depth == 0 && hints.task_declarations.contains(&token.span.start) =>
+                    {
+                        output.push_str("\n\n")
+                    }
                     (Symbol('{' | '}' | ';'), _) | (_, Symbol('}')) => output.push('\n'),
                     (Symbol(','), Symbol(')' | ']')) => {}
                     (_, Symbol('{'))
                     | (Arrow | Symbol(',' | ':' | '='), _)
                     | (_, Arrow | Symbol('=')) => output.push(' '),
+                    (_, Symbol('.')) if hints.awaits.contains(&token.span.start) => {}
                     (Keyword("mut"), Symbol('[')) => output.push(' '),
                     _ if group_open && !matches!(last, Symbol('(' | '[' | '!')) => output.push(' '),
                     (

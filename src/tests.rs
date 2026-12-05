@@ -31,23 +31,24 @@ fn checks_examples_directly_from_the_spec() {
         .skip(1)
         .map(|example| example.split_once("```").unwrap().0)
         .collect();
-    assert_eq!(examples.len(), 5);
-    accept(examples[0]);
-    reject(examples[1], "B002", "n");
-    accept(examples[2]);
-    accept(examples[3]);
-    accept(examples[4]);
-    for example in examples {
+    assert_eq!(examples.len(), 7);
+    for (index, example) in examples.into_iter().enumerate() {
+        if index == 1 {
+            reject(example, "B002", "n");
+        } else {
+            accept(example);
+        }
         assert_eq!(format_source(example).unwrap(), example);
     }
 }
 
 #[test]
-fn checks_conditional_sugar_with_the_existing_control_flow_rules() {
+fn checks_conditional_sugar_and_reachable_control_flow() {
     accept("fn f() -> u32 { if false { return 1u32; } else if true { return 2u32; } else { return 3u32; } }");
-    reject("fn f() -> unit { if true { return unit; } }", "T003", "}");
+    accept("fn f() -> unit { if true { return unit; } }");
+    accept("fn f() -> unit { while true { return unit; } }");
     reject(
-        "fn f() -> unit { while true { return unit; } }",
+        "fn f() -> unit { while false { return unit; } }",
         "T003",
         "}",
     );
@@ -57,7 +58,7 @@ fn checks_conditional_sugar_with_the_existing_control_flow_rules() {
         "1u32",
     );
     reject(
-        "fn consume(item: own Item) -> unit { return consume(move(item)); } fn f(item: own Item) -> unit { if true { consume(move(item)); } consume(move(item)); return unit; }",
+        "fn consume(item: own Item) -> unit { return consume(move(item)); } fn f(flag: bool, item: own Item) -> unit { if flag { consume(move(item)); } consume(move(item)); return unit; }",
         "O004",
         "}",
     );
@@ -588,7 +589,7 @@ fn checks_explicit_exits_and_resource_transfers() {
     accept(
         "fn f(item: own Item) -> own Item { return move(item); let dead: own Item = move(item); }",
     );
-    reject("fn consume(item: own Item) -> unit { return consume(move(item)); } fn f(item: own Item) -> unit { if true { consume(move(item)); } else {} return unit; }", "O004", "}");
+    accept("fn consume(item: own Item) -> unit { return consume(move(item)); } fn f(item: own Item) -> unit { if true { consume(move(item)); } else {} return unit; }");
     reject("fn consume(item: own Item) -> unit { return consume(move(item)); } fn f(item: own Item) -> unit { loop { consume(move(item)); } }", "O004", "}");
 }
 
@@ -948,5 +949,256 @@ fn bounds_comptime_specialization_and_prunes_unused_calls() {
          fn f(n: u32) -> u32 { return target(add_wrapping_u32(n, 1)); }",
         "T002",
         "add_wrapping_u32(n, 1)",
+    );
+}
+
+#[test]
+fn checks_task_effects_suspension_and_frame_layouts() {
+    accept(
+        "async fn work() -> unit effects(io) { yield; return unit; }
+            fn lazy(allocator: TaskAllocator) -> unit effects(allocate, release) { let _ = start_task(allocator, work(), return unit); return unit; }",
+    );
+    reject(
+        "async fn work() -> unit effects(io) { return unit; }
+         fn drive(allocator: TaskAllocator) -> unit effects(allocate, release) { match poll(start_task(allocator, work(), return unit)) { .Pending {} .Ready {} } return unit; }",
+        "E001",
+        "poll(start_task(allocator, work(), return unit))",
+    );
+    reject(
+        "async fn work() -> unit effects(io) { return unit; }
+         async fn parent(allocator: TaskAllocator) -> unit effects(allocate, release) { start_task(allocator, work(), return unit).await; return unit; }",
+        "E001",
+        "start_task(allocator, work(), return unit).await",
+    );
+    accept("fn main() -> unit { let yield = unit; yield; return unit; }");
+    accept("async fn work(yield: u32) -> u32 { return yield; }");
+    accept("async fn work(yield: bool) -> unit { if yield { return unit; } return unit; }");
+    accept(
+        "fn yield(value: u32) -> u32 { return value; }
+         async fn work() -> u32 { let _ = yield(1); return yield(42); }
+         coroutine fn conversation() -> u32 yields u32 resumes u32 {
+             return yield -> { yield(42) };
+         }",
+    );
+    accept(
+        "async fn work() -> u32 {
+        var x = 1;
+        region 'r { let r = borrow['r](x); let y = *r; yield; return y; }
+    }",
+    );
+    reject(
+        "fn own_item() -> own Item { return own_item(); }
+         fn release_item(item: own Item) -> unit { return release_item(move(item)); }
+         async fn work() -> unit { let item = own_item(); yield; return release_item(move(item)); }",
+        "O003", "yield",
+    );
+    reject(
+        "coroutine fn seq() -> unit yields u8 { yield true; return unit; }",
+        "T001",
+        "true",
+    );
+    reject(
+        "async fn work() -> unit { return unit; }
+         fn drive(allocator: TaskAllocator) -> unit effects(allocate, release) { match resume(start_task(allocator, work(), return unit)) { .Pending {} .Ready {} } return unit; }",
+        "T005",
+        "start_task(allocator, work(), return unit)",
+    );
+    let formatted = format_source("async fn main()->unit{yield;return work() . await;}").unwrap();
+    assert!(formatted.contains("return work().await;"), "{formatted}");
+}
+
+#[test]
+fn recursive_task_layouts_compile() {
+    use crate::{compile_source, CompileMode};
+
+    let dead = "async fn work(allocator: TaskAllocator) -> unit effects(allocate, release) {
+        comptime for i in 0..0 { let child = start_task(allocator, work(allocator), return unit); }
+        if false { let child = start_task(allocator, work(allocator), return unit); }
+        comptime for j in 2..4 { if less_u32(j, 2) { let child = start_task(allocator, work(allocator), return unit); } }
+        return unit;
+        let child = start_task(allocator, work(allocator), return unit);
+    }";
+    assert!(compile_source(dead, CompileMode::Module).is_ok());
+
+    let source = "async fn root(allocator: TaskAllocator) -> unit effects(allocate, release) { return start_task(allocator, a(allocator), return unit).await; }
+        async fn a(allocator: TaskAllocator) -> unit effects(allocate, release) { return start_task(allocator, b(allocator), return unit).await; }
+        async fn b(allocator: TaskAllocator) -> unit effects(allocate, release) { return start_task(allocator, a(allocator), return unit).await; }
+        async fn c(allocator: TaskAllocator) -> unit effects(allocate, release) { return start_task(allocator, c(allocator), return unit).await; }";
+    assert!(compile_source(source, CompileMode::Module).is_ok());
+}
+
+#[test]
+fn task_bindings_require_an_advance_or_discard_on_each_exit_path() {
+    let source = "async fn work() -> unit { return unit; }
+        async fn parent(allocator: TaskAllocator) -> unit effects(allocate, release) {
+            let child = start_task(allocator, work(), return unit);
+            if is_complete(child) {}
+            return unit;
+            child.await;
+        }";
+    reject(source, "T006", "start_task(allocator, work(), return unit)");
+    reject(
+        "async fn work() -> unit { return unit; }
+        async fn parent(allocator: TaskAllocator) -> unit effects(allocate, release) {
+            let child = start_task(allocator, work(), return unit);
+            if false { child.await; }
+            return unit;
+        }",
+        "T006",
+        "start_task(allocator, work(), return unit)",
+    );
+    let conditional = "async fn work() -> unit { return unit; }
+        async fn parent(allocator: TaskAllocator, enabled: bool) -> unit effects(allocate, release) {
+            let child = start_task(allocator, work(), return unit);
+            if enabled { let _ = poll(child); }
+            return unit;
+        }";
+    reject(
+        conditional,
+        "T006",
+        "start_task(allocator, work(), return unit)",
+    );
+    accept(&conditional.replace(
+        "return unit;\n        }",
+        "cancel(child); return unit;\n        }",
+    ));
+    reject(
+        &conditional.replace("return unit;\n        }", "return child.await;\n        }"),
+        "T005",
+        "child",
+    );
+    let looped = "async fn work() -> unit { return unit; }
+        async fn parent(allocator: TaskAllocator) -> unit effects(allocate, release) {
+            let child = start_task(allocator, work(), return unit);
+            loop { child.await; }
+        }";
+    reject(looped, "T005", "child");
+    accept(&source.replace(
+        "return unit;\n            child.await;",
+        "return child.await;",
+    ));
+    accept(
+        "async fn work() -> unit { return unit; }
+        fn discard(allocator: TaskAllocator) -> unit effects(allocate, release) { let _ = start_task(allocator, work(), return unit); let _ = start_task(allocator, work(), return unit); return unit; }",
+    );
+}
+
+#[test]
+fn constant_branch_exit_makes_following_task_construction_unreachable() {
+    use crate::{compile_source, CompileMode};
+
+    let source = "async fn work() -> unit { return unit; }
+        async fn parent(allocator: TaskAllocator) -> unit effects(allocate, release) {
+            if true { return unit; }
+            let recursive = start_task(allocator, parent(allocator), return unit);
+            let unused = start_task(allocator, work(), return unit);
+            start_task(allocator, work(), return unit);
+        }";
+    compile_source(source, CompileMode::Module).unwrap();
+
+    reject(
+        "async fn work() -> unit { return unit; }
+         async fn parent(allocator: TaskAllocator) -> unit effects(allocate, release) {
+             let task = start_task(allocator, work(), return unit);
+             if true { return unit; }
+             task.await;
+         }",
+        "T006",
+        "start_task(allocator, work(), return unit)",
+    );
+}
+
+#[test]
+fn suspended_frame_borrows_follow_constant_branches() {
+    let source = "async fn work(flag: bool) -> u32 {
+        var x = 1;
+        region 'r {
+            let r = borrow['r](x);
+            yield;
+            x = 2;
+            if false { return *r; }
+        }
+        return x;
+    }";
+    accept(source);
+    reject(&source.replace("if false", "if flag"), "B002", "x");
+    accept(&source.replace("if false", "if flag").replace("x = 2;", ""));
+
+    let awaited = format!(
+        "async fn pause() -> unit {{ yield; return unit; }} {}",
+        source
+            .replace(
+                "flag: bool) -> u32",
+                "allocator: TaskAllocator, flag: bool) -> u32 effects(allocate, release)"
+            )
+            .replace("yield;", "start_task(allocator, pause(), return 0).await;")
+    );
+    accept(&awaited);
+    reject(&awaited.replace("if false", "if flag"), "B002", "x");
+}
+
+#[test]
+fn task_frames_exclude_immutable_locals_dead_at_suspension() {
+    use crate::{compile_source, CompileMode};
+
+    let ir = compile_source(
+        "async fn work(input: u32) -> u32 {
+            let before = add_wrapping_u32(input, 1);
+            let across = add_wrapping_u32(before, 2);
+            yield;
+            let after = add_wrapping_u32(across, 3);
+            return after;
+        }",
+        CompileMode::Module,
+    )
+    .unwrap();
+    assert!(
+        ir.contains("%ak.0.frame = type { i32, ptr, i32, i32 }"),
+        "{ir}"
+    );
+}
+
+#[test]
+fn task_boundaries_require_capabilities_and_effects() {
+    let source = "async fn work() -> unit { return unit; }
+        fn drive(allocator: TaskAllocator) -> unit effects(allocate, release) {
+            let _ = start_task(allocator, work(), return unit);
+            return unit;
+        }";
+    accept(source);
+    reject(
+        &source.replace(" effects(allocate, release)", ""),
+        "E001",
+        "start_task(allocator, work(), return unit)",
+    );
+    reject(
+        &source.replace("start_task(allocator, work(), return unit)", "work()"),
+        "T005",
+        "work()",
+    );
+    reject(
+        &source.replace("start_task(allocator,", "start_task(0,"),
+        "E002",
+        "0",
+    );
+    reject(
+        &source.replace("work(), return unit", "work(), unit"),
+        "T005",
+        "unit",
+    );
+    reject(
+        &source.replace("work(), return unit", "work(), return true"),
+        "T001",
+        "true",
+    );
+    reject(
+        "async fn timer() -> unit effects(nondeterministic) { return sleep_ms(0, 1).await; }",
+        "E002",
+        "0",
+    );
+    reject(
+        "extern \"c\" fn ak_task_runtime_alloc(size: usize) -> usize effects(foreign);",
+        "C002",
+        "extern \"c\" fn ak_task_runtime_alloc(size: usize) -> usize effects(foreign);",
     );
 }

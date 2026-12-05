@@ -72,11 +72,18 @@ fn compile_module(
         .enumerate()
         .find(|(_, function)| function.span.file == 0 && function.name == "main");
     let entry = main.filter(|(_, function)| {
-        let mut streams = BTreeSet::new();
+        let mut capabilities = BTreeSet::new();
         function.body.is_some()
+            && !matches!(function.kind, FunctionKind::Coroutine(..))
+            && (function.kind != FunctionKind::Async
+                || function
+                    .params
+                    .iter()
+                    .all(|param| matches!(&param.ty, Type::Plain(name) if task_capability(name))))
             && function.formals.is_empty()
             && function.params.iter().all(|param| {
-                !param.comptime && entry_stream(&param.ty).is_some_and(|name| streams.insert(name))
+                !param.comptime
+                    && entry_capability(&param.ty).is_some_and(|name| capabilities.insert(name))
             })
             && matches!(&function.result, Type::Plain(name) if name == "unit" || name == "u32")
     });
@@ -85,7 +92,7 @@ fn compile_module(
             items: vec![Diagnostic::error(
                 main.map_or(Span::new(0, 0), |(_, function)| function.span),
                 "C001",
-                "an executable requires `main` returning `unit` or `u32`, with at most one parameter of each of `own Stdin`, `own Stdout`, and `own Stderr`",
+                "an executable requires `main` returning `unit` or `u32`, with at most one parameter of each supported entry capability",
             )],
         });
     }
@@ -194,6 +201,22 @@ fn compile_module(
     if module.uses_view_adapter {
         writeln!(ir, "declare ccc {BYTE_VIEW} @{BYTE_VIEW_ADAPTER}(ptr)").unwrap();
     }
+    if module
+        .instances
+        .iter()
+        .any(|instance| functions.definitions[instance.function].kind.is_task())
+    {
+        let size = scalar_type("usize");
+        writeln!(ir, "declare ptr @ak_task_runtime_alloc(ptr, {size})").unwrap();
+        writeln!(ir, "declare void @ak_task_runtime_free(ptr, ptr)").unwrap();
+        writeln!(ir, "declare i64 @ak_task_runtime_deadline(ptr, i64)").unwrap();
+        writeln!(
+            ir,
+            "declare zeroext i1 @ak_task_runtime_wait_until(ptr, ptr, i64)"
+        )
+        .unwrap();
+        writeln!(ir, "declare void @ak_task_runtime_wait(ptr, i64)").unwrap();
+    }
     ir.push_str(&module.string_globals);
 
     if let Some((function, entry)) = entry {
@@ -202,15 +225,74 @@ fn compile_module(
             types: Vec::new(),
             constants: Vec::new(),
         }];
+        for param in &entry.params {
+            if matches!(&param.ty, Type::Plain(name) if task_capability(name)) {
+                let symbol = entry_capability(&param.ty).unwrap();
+                writeln!(ir, "declare ptr @{symbol}()").unwrap();
+            }
+        }
         writeln!(ir, "define i32 @main() {{\nentry:").unwrap();
         let mut args = Vec::new();
+        let mut clock = "null".to_string();
         for (param_index, param) in entry.params.iter().enumerate() {
-            let symbol = entry_stream(&param.ty).unwrap();
+            let symbol = entry_capability(&param.ty).unwrap();
             writeln!(ir, "  %stream{param_index} = call ccc ptr @{symbol}()").unwrap();
+            if param.ty == Type::Plain(TASK_CLOCK.into()) {
+                clock = format!("%stream{param_index}");
+            }
             args.push(format!("ptr %stream{param_index}"));
         }
         let args = args.join(", ");
-        if entry.result == Type::Plain("unit".into()) {
+        if entry.kind == FunctionKind::Async {
+            writeln!(ir, "  %frame = alloca %ak.{index}.frame").unwrap();
+            let init_args = if args.is_empty() {
+                String::new()
+            } else {
+                format!(", {args}")
+            };
+            writeln!(
+                ir,
+                "  call void @ak.{index}.init(ptr %frame, ptr null{init_args})"
+            )
+            .unwrap();
+            writeln!(ir, "  %wake = alloca i64").unwrap();
+            writeln!(
+                ir,
+                "  br label %poll
+poll:"
+            )
+            .unwrap();
+            let step_type = task_step_type(functions, entry, &BTreeMap::new());
+            writeln!(ir, "  store i64 -1, ptr %wake").unwrap();
+            writeln!(
+                ir,
+                "  %step = call {step_type} @ak.{index}(ptr %frame, ptr %wake, i8 0)"
+            )
+            .unwrap();
+            writeln!(ir, "  %tag = extractvalue {step_type} %step, 0").unwrap();
+            writeln!(ir, "  %ready = icmp eq i32 %tag, 1").unwrap();
+            writeln!(
+                ir,
+                "  br i1 %ready, label %ready_exit, label %wait
+wait:
+  %deadline = load i64, ptr %wake
+  call void @ak_task_runtime_wait(ptr {clock}, i64 %deadline)
+  br label %poll
+ready_exit:"
+            )
+            .unwrap();
+            writeln!(ir, "  call void @ak.{index}.cancel(ptr %frame)").unwrap();
+            if entry.result == Type::Plain("unit".into()) {
+                writeln!(ir, "  ret i32 0").unwrap();
+            } else {
+                writeln!(
+                    ir,
+                    "  %result = extractvalue {step_type} %step, 2
+  ret i32 %result"
+                )
+                .unwrap();
+            }
+        } else if entry.result == Type::Plain("unit".into()) {
             writeln!(ir, "  call i8 @ak.{index}({args})\n  ret i32 0").unwrap();
         } else {
             writeln!(
@@ -221,11 +303,22 @@ fn compile_module(
         }
         writeln!(ir, "}}").unwrap();
     }
-    Ok(ir)
+    if module.frame_layouts.is_empty() {
+        return Ok(ir);
+    }
+    let mut output = String::new();
+    // LLVM must see the complete frame types before the first alloca or GEP.
+    let (header, definitions) = ir.split_once("\n\n").unwrap();
+    writeln!(output, "{header}\n").unwrap();
+    output.push_str(&module.frame_layouts);
+    output.push_str(definitions);
+    Ok(output)
 }
 
-fn entry_stream(ty: &Type) -> Option<&'static str> {
+fn entry_capability(ty: &Type) -> Option<&'static str> {
     match ty {
+        Type::Plain(name) if name == TASK_ALLOCATOR => Some("ak_task_runtime_entry_allocator"),
+        Type::Plain(name) if name == TASK_CLOCK => Some("ak_task_runtime_entry_clock"),
         Type::Own(name) if name.args.is_empty() => match name.name.as_str() {
             "Stdin" => Some("ak_std_entry_stdin"),
             "Stdout" => Some("ak_std_entry_stdout"),
@@ -249,6 +342,7 @@ struct Module<'a> {
     instances: Vec<Instance>,
     strings: BTreeMap<String, usize>,
     string_globals: String,
+    frame_layouts: String,
     uses_view_adapter: bool,
 }
 
@@ -260,6 +354,7 @@ impl<'a> Module<'a> {
             instances: Vec::new(),
             strings: BTreeMap::new(),
             string_globals: String::new(),
+            frame_layouts: String::new(),
             uses_view_adapter: false,
         }
     }
@@ -301,6 +396,7 @@ impl<'a> Module<'a> {
 #[derive(Deserialize, Serialize)]
 pub(crate) struct Fragment {
     ir: String,
+    frame_layout: String,
     callees: Vec<StoredInstance>,
     strings: Vec<String>,
     uses_view_adapter: bool,
@@ -338,6 +434,7 @@ impl Fragment {
         strings.sort_unstable_by_key(|(_, id)| *id);
         Self {
             ir,
+            frame_layout: module.frame_layouts,
             callees,
             strings: strings.into_iter().map(|(text, _)| text).collect(),
             uses_view_adapter: module.uses_view_adapter,
@@ -365,10 +462,19 @@ impl Fragment {
             .collect::<Vec<_>>();
         module.uses_view_adapter |= self.uses_view_adapter;
 
-        // All @ak.* references in a function body are emitted by this backend.
+        Self::remap(
+            &self.frame_layout,
+            &symbols,
+            &strings,
+            &mut module.frame_layouts,
+        );
+        Self::remap(&self.ir, &symbols, &strings, output);
+    }
+
+    fn remap(mut remaining: &str, symbols: &[usize], strings: &[Value], output: &mut String) {
+        // All @ak.* and %ak.* references are emitted by this backend.
         // Foreign identifiers cannot contain dots and literal bytes live in globals.
-        let mut remaining = self.ir.as_str();
-        while let Some((before, symbol)) = remaining.split_once("@ak.") {
+        while let Some((before, symbol)) = remaining.split_once("ak.") {
             output.push_str(before);
             let (is_string, number) = match symbol.strip_prefix("str.") {
                 Some(number) => (true, number),
@@ -379,9 +485,9 @@ impl Fragment {
                 .unwrap_or(number.len());
             let id: usize = number[..end].parse().unwrap();
             if is_string {
-                output.push_str(&strings[id].operand);
+                output.push_str(strings[id].operand.strip_prefix('@').unwrap());
             } else {
-                write!(output, "@ak.{}", symbols[id]).unwrap();
+                write!(output, "ak.{}", symbols[id]).unwrap();
             }
             remaining = &number[end..];
         }
@@ -401,12 +507,14 @@ fn instance_type(ty: &str) -> &'static str {
 type IrType = &'static str;
 
 const TAGGED_VALUE: IrType = "{ i32, i64 }";
+const TASK_FINISHED: i32 = -1;
 const BYTE_VIEW: IrType = "{ ptr, i32 }";
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum ValueType {
     Simple(IrType),
     EnumPayload(usize),
+    TaskStep { item: IrType, output: TaskOutput },
 }
 
 impl From<IrType> for ValueType {
@@ -420,18 +528,92 @@ impl fmt::Display for ValueType {
         match self {
             Self::Simple(ty) => formatter.write_str(ty),
             Self::EnumPayload(count) => write!(formatter, "{{ i32, [{count} x i64] }}"),
+            Self::TaskStep { item, output } => write!(formatter, "{{ i32, {item}, {output} }}"),
         }
     }
 }
 
-fn enum_type(decl: &EnumDecl) -> ValueType {
-    match decl
-        .variants
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TaskOutput {
+    Scalar(IrType),
+    Enum(usize, usize),
+}
+
+impl TaskOutput {
+    fn value_type(self) -> ValueType {
+        match self {
+            Self::Scalar(ty) => ty.into(),
+            Self::Enum(_, fields) => enum_layout(fields),
+        }
+    }
+}
+
+impl fmt::Display for TaskOutput {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        self.value_type().fmt(formatter)
+    }
+}
+
+fn task_input_type(kind: &FunctionKind) -> IrType {
+    match kind {
+        FunctionKind::Coroutine(_, input) => scalar_type(input),
+        _ => scalar_type("unit"),
+    }
+}
+
+fn task_step_type(
+    functions: &Functions<'_>,
+    function: &Function,
+    types: &BTreeMap<&str, &str>,
+) -> ValueType {
+    task_step_layout(
+        functions,
+        function.span.file,
+        types,
+        &match &function.kind {
+            FunctionKind::Async => TaskStepKind::Poll,
+            FunctionKind::Coroutine(item, _) => TaskStepKind::Coroutine(item.clone()),
+            FunctionKind::Sync => unreachable!(),
+        },
+        &function.result,
+    )
+}
+
+fn task_step_layout(
+    functions: &Functions<'_>,
+    file: usize,
+    types: &BTreeMap<&str, &str>,
+    kind: &TaskStepKind,
+    output: &Type,
+) -> ValueType {
+    let item = match kind {
+        TaskStepKind::Poll | TaskStepKind::Timeout => scalar_type("unit"),
+        TaskStepKind::Coroutine(ty) => scalar_type(ty),
+    };
+    let Type::Plain(name) = output else {
+        unreachable!("checked task result is a scalar or enum")
+    };
+    let output = match functions.find_enum(file, name) {
+        Some(id) => TaskOutput::Enum(id, max_enum_fields(functions.enums[id])),
+        None => TaskOutput::Scalar(scalar_type(resolve_type(types, name))),
+    };
+    ValueType::TaskStep { item, output }
+}
+
+fn max_enum_fields(decl: &EnumDecl) -> usize {
+    decl.variants
         .iter()
         .map(|variant| variant.payload.len())
         .max()
         .unwrap()
-    {
+}
+
+fn enum_type(decl: &EnumDecl) -> ValueType {
+    enum_layout(max_enum_fields(decl))
+}
+
+fn enum_layout(fields: usize) -> ValueType {
+    match fields {
         0 => "i32".into(),
         1 => TAGGED_VALUE.into(),
         count => ValueType::EnumPayload(count),
@@ -471,11 +653,13 @@ fn resolve_type<'a>(types: &BTreeMap<&'a str, &'a str>, name: &'a str) -> &'a st
 
 fn ir_type(types: &BTreeMap<&str, &str>, ty: &Type) -> IrType {
     match ty {
-        Type::Plain(name) if name == "ThreadEntry" => "ptr",
+        Type::Plain(name) if name == "ThreadEntry" || task_capability(name) => "ptr",
         Type::Plain(name) => scalar_type(resolve_type(types, name)),
-        Type::Ref { .. } | Type::Own(_) => "ptr",
+        Type::Ref { .. } | Type::Own(_) | Type::Task { .. } => "ptr",
         Type::ByteView { .. } => BYTE_VIEW,
-        Type::Enum { .. } => unreachable!("enum layout requires its declaration"),
+        Type::Enum { .. } | Type::TaskStep { .. } => {
+            unreachable!("aggregate layout requires type information")
+        }
     }
 }
 
@@ -485,6 +669,9 @@ fn function_type(
     types: &BTreeMap<&str, &str>,
     ty: &Type,
 ) -> ValueType {
+    if let Type::TaskStep { kind, output } = ty {
+        return task_step_layout(functions, file, types, kind, output);
+    }
     if let Type::Plain(name) = ty {
         if let Some(id) = functions.find_enum(file, name) {
             return enum_type(functions.enums[id]);
@@ -520,6 +707,8 @@ enum ValueKind {
     Plain,
     Enum(usize),
     Reference(ValueType),
+    Task(usize),
+    TaskStep(&'static [&'static str]),
 }
 
 impl Value {
@@ -547,6 +736,13 @@ impl Value {
     }
 }
 
+fn task_id(task: &Value) -> usize {
+    let ValueKind::Task(id) = task.kind else {
+        unreachable!("checked operation requires a task")
+    };
+    id
+}
+
 fn float_integer_type(ty: ValueType) -> Option<IrType> {
     match ty {
         ValueType::Simple("float") => Some("i32"),
@@ -558,9 +754,12 @@ fn float_integer_type(ty: ValueType) -> Option<IrType> {
 fn collect_borrowed_names<'a>(block: &'a Block, names: &mut BTreeSet<&'a str>) {
     fn visit_expr<'a>(expr: &'a Expr, names: &mut BTreeSet<&'a str>) {
         match &expr.kind {
-            ExprKind::Unsafe(value) | ExprKind::Not(value) | ExprKind::IsVariant { value, .. } => {
-                visit_expr(value, names)
-            }
+            ExprKind::Unsafe(value)
+            | ExprKind::Not(value)
+            | ExprKind::IsVariant { value, .. }
+            | ExprKind::Await(value)
+            | ExprKind::Yield(value)
+            | ExprKind::TaskFailure(value) => visit_expr(value, names),
             ExprKind::Conditional {
                 condition, yes, no, ..
             } => {
@@ -585,6 +784,7 @@ fn collect_borrowed_names<'a>(block: &'a Block, names: &mut BTreeSet<&'a str>) {
             Stmt::Bind { value, .. }
             | Stmt::Assign { value, .. }
             | Stmt::Return(value, _)
+            | Stmt::Yield(value, _)
             | Stmt::Expr(value) => visit_expr(value, names),
             Stmt::If { condition, yes, no } => {
                 visit_expr(condition, names);
@@ -632,6 +832,14 @@ struct LoopTargets {
     exit: usize,
     has_break: bool,
     has_continue: bool,
+    cleanup_depth: usize,
+}
+
+struct TaskFrame {
+    id: usize,
+    fields: Vec<String>,
+    resume_labels: Vec<usize>,
+    children: Vec<(usize, usize)>,
 }
 
 struct FunctionIr<'a, 'm> {
@@ -640,7 +848,9 @@ struct FunctionIr<'a, 'm> {
     inferred_types: &'a crate::checker::InferredTypes,
     types: BTreeMap<&'a str, &'a str>,
     constants: BTreeMap<&'a str, u64>,
+    cleanups: Vec<Vec<(String, usize)>>,
     scopes: Vec<BTreeMap<&'a str, Local>>,
+    suspended_locals: BTreeSet<&'a str>,
     borrowed_names: BTreeSet<&'a str>,
     loops: Vec<LoopTargets>,
     allocas: String,
@@ -648,6 +858,7 @@ struct FunctionIr<'a, 'm> {
     next_value: usize,
     next_label: usize,
     current_label: usize,
+    task: Option<TaskFrame>,
 }
 
 impl<'a, 'm> FunctionIr<'a, 'm> {
@@ -668,7 +879,9 @@ impl<'a, 'm> FunctionIr<'a, 'm> {
                 .map(|param| param.name.as_str())
                 .zip(instance.constants.iter().copied())
                 .collect(),
+            cleanups: Vec::new(),
             scopes: vec![BTreeMap::new()],
+            suspended_locals: BTreeSet::new(),
             borrowed_names: BTreeSet::new(),
             loops: Vec::new(),
             allocas: String::new(),
@@ -676,10 +889,15 @@ impl<'a, 'm> FunctionIr<'a, 'm> {
             next_value: 0,
             next_label: 0,
             current_label: 0,
+            task: None,
         }
     }
 
     fn emit(mut self, id: usize, ir: &mut String) {
+        if self.function.kind.is_task() {
+            self.emit_task(id, ir);
+            return;
+        }
         let result = self.local_type(&self.function.result);
         let body = self.function.body.as_ref().unwrap();
         // A borrow also makes same-named locals in disjoint scopes addressable.
@@ -713,6 +931,200 @@ impl<'a, 'm> FunctionIr<'a, 'm> {
         writeln!(ir, "}}\n").unwrap();
     }
 
+    fn emit_task(mut self, id: usize, ir: &mut String) {
+        let body = self.function.body.as_ref().unwrap();
+        self.suspended_locals = crate::checker::liveness::Liveness::analyze(
+            body,
+            self.module.functions,
+            self.function.span.file,
+        )
+        .across_suspensions();
+        collect_borrowed_names(body, &mut self.borrowed_names);
+        let entry = self.fresh_label();
+        self.task = Some(TaskFrame {
+            id,
+            fields: vec!["i32".into(), "ptr".into()],
+            resume_labels: vec![entry],
+            children: Vec::new(),
+        });
+        let mut initialize = String::new();
+        let mut arguments = Vec::new();
+        for (index, param) in self.function.params.iter().enumerate() {
+            let ty = self.local_type(&param.ty);
+            let slot = self.frame_slot(ty.to_string());
+            writeln!(
+                initialize,
+                "  %arg_slot{index} = getelementptr %ak.{id}.frame, ptr %frame, i32 0, i32 {}
+  store {ty} %arg{index}, ptr %arg_slot{index}",
+                index + 2
+            )
+            .unwrap();
+            arguments.push(format!(", {ty} %arg{index}"));
+            let kind = self.value_kind(self.function.span.file, &self.types, &param.ty);
+            self.scopes[0].insert(
+                &param.name,
+                Local {
+                    ty,
+                    storage: Storage::Stack(slot),
+                    kind,
+                },
+            );
+        }
+        self.label(entry);
+        assert!(!self.block(self.function.body.as_ref().unwrap()));
+        let frame = self.task.unwrap();
+        writeln!(
+            self.module.frame_layouts,
+            "%ak.{id}.frame = type {{ {} }}",
+            frame.fields.join(", ")
+        )
+        .unwrap();
+        for &(field, _) in &frame.children {
+            writeln!(
+                initialize,
+                "  %child_slot{field} = getelementptr %ak.{id}.frame, ptr %frame, i32 0, i32 {field}
+  store ptr null, ptr %child_slot{field}"
+            )
+            .unwrap();
+        }
+        let size = scalar_type("usize");
+        writeln!(
+            ir,
+            "define internal void @ak.{id}.init(ptr %frame, ptr %allocator{args}) {{
+entry:
+  store i32 0, ptr %frame
+  %allocator_slot = getelementptr %ak.{id}.frame, ptr %frame, i32 0, i32 1
+  store ptr %allocator, ptr %allocator_slot
+{initialize}  ret void
+}}
+define internal ptr @ak.{id}.new(ptr %allocator{args}) {{
+entry:
+  %end = getelementptr %ak.{id}.frame, ptr null, i32 1
+  %size = ptrtoint ptr %end to {size}
+  %frame = call ptr @ak_task_runtime_alloc(ptr %allocator, {size} %size)
+  %failed = icmp eq ptr %frame, null
+  br i1 %failed, label %done, label %initialize
+initialize:
+  call void @ak.{id}.init(ptr %frame, ptr %allocator{args})
+  br label %done
+done:
+  ret ptr %frame
+}}",
+            args = arguments.concat(),
+        )
+        .unwrap();
+        writeln!(
+            ir,
+            "define internal void @ak.{id}.cancel(ptr %frame) {{
+entry:"
+        )
+        .unwrap();
+        for &(field, child) in frame.children.iter().rev() {
+            writeln!(
+                ir,
+                "  %slot{field} = getelementptr %ak.{id}.frame, ptr %frame, i32 0, i32 {field}
+  %child{field} = load ptr, ptr %slot{field}
+  call void @ak.{child}.drop(ptr %child{field})
+  store ptr null, ptr %slot{field}"
+            )
+            .unwrap();
+        }
+        writeln!(
+            ir,
+            "  store i32 {TASK_FINISHED}, ptr %frame
+  ret void
+}}
+define internal void @ak.{id}.drop(ptr %frame) {{
+entry:
+  %empty = icmp eq ptr %frame, null
+  br i1 %empty, label %done, label %cleanup
+cleanup:
+  call void @ak.{id}.cancel(ptr %frame)
+  %allocator_slot = getelementptr %ak.{id}.frame, ptr %frame, i32 0, i32 1
+  %allocator = load ptr, ptr %allocator_slot
+  call void @ak_task_runtime_free(ptr %allocator, ptr %frame)
+  br label %done
+done:
+  ret void
+}}"
+        )
+        .unwrap();
+
+        let input = task_input_type(&self.function.kind);
+        let step_type = task_step_type(self.module.functions, self.function, &self.types);
+        writeln!(
+            ir,
+            "define internal {step_type} @ak.{id}(ptr %frame, ptr %wake, {input} %input) {{
+entry:"
+        )
+        .unwrap();
+        ir.push_str(&self.allocas);
+        writeln!(
+            ir,
+            "  %state = load i32, ptr %frame
+  switch i32 %state, label %finished ["
+        )
+        .unwrap();
+        for (state, label) in frame.resume_labels.iter().enumerate() {
+            writeln!(ir, "    i32 {state}, label %bb{label}").unwrap();
+        }
+        writeln!(
+            ir,
+            "  ]
+finished:
+  %terminal = insertvalue {step_type} zeroinitializer, i32 2, 0
+  ret {step_type} %terminal"
+        )
+        .unwrap();
+        ir.push_str(&self.body);
+        writeln!(
+            ir,
+            "}}
+"
+        )
+        .unwrap();
+    }
+
+    fn frame_slot(&mut self, ty: String) -> String {
+        let slot = self.fresh_value();
+        let frame = self.task.as_mut().unwrap();
+        writeln!(
+            self.allocas,
+            "  {slot} = getelementptr %ak.{}.frame, ptr %frame, i32 0, i32 {}",
+            frame.id,
+            frame.fields.len()
+        )
+        .unwrap();
+        frame.fields.push(ty);
+        slot
+    }
+
+    fn task_return(&mut self, ready: bool, value: Value) {
+        let ty = task_step_type(self.module.functions, self.function, &self.types);
+        let tag = u32::from(ready);
+        let tagged = self.instruction(
+            ty,
+            format_args!("insertvalue {ty} zeroinitializer, i32 {tag}, 0"),
+        );
+        let field = if ready { 2 } else { 1 };
+        let result = self.instruction(
+            ty,
+            format_args!(
+                "insertvalue {ty} {}, {} {}, {field}",
+                tagged.operand, value.ty, value.operand
+            ),
+        );
+        writeln!(self.body, "  ret {ty} {}", result.operand).unwrap();
+    }
+
+    fn suspend(&mut self, label: usize, value: Value) {
+        let frame = self.task.as_mut().unwrap();
+        let state = frame.resume_labels.len();
+        frame.resume_labels.push(label);
+        writeln!(self.body, "  store i32 {state}, ptr %frame").unwrap();
+        self.task_return(false, value);
+    }
+
     fn value_kind(&self, file: usize, types: &BTreeMap<&str, &str>, ty: &Type) -> ValueKind {
         match ty {
             Type::Plain(name) => self
@@ -720,6 +1132,7 @@ impl<'a, 'm> FunctionIr<'a, 'm> {
                 .functions
                 .find_enum(file, name)
                 .map_or(ValueKind::Plain, ValueKind::Enum),
+            Type::TaskStep { kind, .. } => ValueKind::TaskStep(kind.variants()),
             Type::Ref { target, .. } => {
                 let name = resolve_type(types, &target.name);
                 if target.args.is_empty()
@@ -746,7 +1159,14 @@ impl<'a, 'm> FunctionIr<'a, 'm> {
     }
 
     fn bind_local(&mut self, name: &'a str, value: Value, mutable: bool) {
-        let storage = if mutable || self.borrowed_names.contains(name) {
+        let borrowed = self.borrowed_names.contains(name);
+        let storage = if self.task.is_some()
+            && (mutable || borrowed || self.suspended_locals.contains(name))
+        {
+            let address = self.frame_slot(value.ty.to_string());
+            self.store(&address, &value);
+            Storage::Stack(address)
+        } else if mutable || borrowed {
             let address = self.fresh_value();
             // Reserve stack slots in the entry block, including locals used in loops.
             writeln!(self.allocas, "  {address} = alloca {}", value.ty).unwrap();
@@ -868,17 +1288,42 @@ impl<'a, 'm> FunctionIr<'a, 'm> {
         .unwrap();
     }
 
+    fn drop_task_slot(&mut self, slot: &str, id: usize) {
+        let task = self.load("ptr", slot);
+        writeln!(self.body, "  call void @ak.{id}.drop(ptr {})", task.operand).unwrap();
+        self.store(slot, &Value::new("ptr", "null".into()));
+    }
+
+    fn cleanup_from(&mut self, depth: usize) {
+        for scope in (depth..self.cleanups.len()).rev() {
+            for index in (0..self.cleanups[scope].len()).rev() {
+                let (slot, id) = self.cleanups[scope][index].clone();
+                self.drop_task_slot(&slot, id);
+            }
+        }
+    }
+
     /// Return whether control falls through to the next statement.
     fn block(&mut self, block: &'a Block) -> bool {
         self.scopes.push(BTreeMap::new());
-        for statement in &block.statements {
-            if !self.statement(statement) {
-                self.scopes.pop();
-                return false;
-            }
+        self.cleanups.push(Vec::new());
+        let falls_through = block.statements.iter().all(|stmt| self.statement(stmt));
+        if falls_through {
+            self.cleanup_from(self.cleanups.len() - 1);
         }
+        self.cleanups.pop();
         self.scopes.pop();
-        true
+        falls_through
+    }
+
+    fn emit_return(&mut self, value: Value) {
+        self.cleanup_from(0);
+        if self.task.is_some() {
+            writeln!(self.body, "  store i32 {TASK_FINISHED}, ptr %frame").unwrap();
+            self.task_return(true, value);
+        } else {
+            writeln!(self.body, "  ret {} {}", value.ty, value.operand).unwrap();
+        }
     }
 
     fn statement(&mut self, stmt: &'a Stmt) -> bool {
@@ -890,7 +1335,12 @@ impl<'a, 'm> FunctionIr<'a, 'm> {
                 ..
             } => {
                 let value = self.expr(value);
-                self.bind_local(name, value, *mutable);
+                if *name == "_" && matches!(value.kind, ValueKind::Task(_)) {
+                    let (slot, id) = self.cleanups.last_mut().unwrap().pop().unwrap();
+                    self.drop_task_slot(&slot, id);
+                } else {
+                    self.bind_local(name, value, *mutable);
+                }
             }
             Stmt::Assign { place, value } => {
                 let value = self.expr(value);
@@ -903,8 +1353,21 @@ impl<'a, 'm> FunctionIr<'a, 'm> {
             }
             Stmt::Return(expr, _) => {
                 let value = self.expr(expr);
-                writeln!(self.body, "  ret {} {}", value.ty, value.operand).unwrap();
+                self.emit_return(value);
                 return false;
+            }
+            Stmt::Yield(expr, _) => {
+                let value = self.expr(expr);
+                let resume = self.fresh_label();
+                if self.function.kind == FunctionKind::Async {
+                    writeln!(
+                        self.body,
+                        "  call zeroext i1 @ak_task_runtime_wait_until(ptr null, ptr %wake, i64 0)"
+                    )
+                    .unwrap();
+                }
+                self.suspend(resume, value);
+                self.label(resume);
             }
             Stmt::Expr(expr) => {
                 self.expr(expr);
@@ -941,7 +1404,25 @@ impl<'a, 'm> FunctionIr<'a, 'm> {
                     }
                 }
                 let value = self.expr(value);
-                return self.match_arms(value, arms);
+                if let ValueKind::TaskStep(variants) = value.kind {
+                    return self.match_arms(value, arms, |name| {
+                        (
+                            variants
+                                .iter()
+                                .position(|variant| *variant == name)
+                                .unwrap(),
+                            &[] as &[String],
+                        )
+                    });
+                }
+                let ValueKind::Enum(id) = value.kind else {
+                    unreachable!()
+                };
+                let decl = self.module.functions.enums[id];
+                return self.match_arms(value, arms, |name| {
+                    let index = variant_index(decl, name);
+                    (index, &decl.variants[index].payload)
+                });
             }
             Stmt::Unroll {
                 name, range, body, ..
@@ -958,6 +1439,7 @@ impl<'a, 'm> FunctionIr<'a, 'm> {
                         exit,
                         has_break: false,
                         has_continue: false,
+                        cleanup_depth: self.cleanups.len(),
                     });
                     self.scopes.push(BTreeMap::new());
                     self.bind_local(name, Value::constant("i32", u64::from(attempt)), false);
@@ -992,6 +1474,7 @@ impl<'a, 'm> FunctionIr<'a, 'm> {
                     exit,
                     has_break: false,
                     has_continue: false,
+                    cleanup_depth: self.cleanups.len(),
                 });
                 self.jump(header);
                 self.label(header);
@@ -1008,14 +1491,16 @@ impl<'a, 'm> FunctionIr<'a, 'm> {
             Stmt::Break(_) => {
                 let targets = self.loops.last_mut().unwrap();
                 targets.has_break = true;
-                let exit = targets.exit;
+                let (exit, cleanup_depth) = (targets.exit, targets.cleanup_depth);
+                self.cleanup_from(cleanup_depth);
                 self.jump(exit);
                 return false;
             }
             Stmt::Continue(_) => {
                 let targets = self.loops.last_mut().unwrap();
                 targets.has_continue = true;
-                let header = targets.header;
+                let (header, cleanup_depth) = (targets.header, targets.cleanup_depth);
+                self.cleanup_from(cleanup_depth);
                 self.jump(header);
                 return false;
             }
@@ -1023,11 +1508,12 @@ impl<'a, 'm> FunctionIr<'a, 'm> {
         true
     }
 
-    fn match_arms(&mut self, value: Value, arms: &'a [MatchArm]) -> bool {
-        let ValueKind::Enum(id) = value.kind else {
-            unreachable!("checked match requires an enum")
-        };
-        let decl = self.module.functions.enums[id];
+    fn match_arms<'p, T: AsRef<str> + 'p>(
+        &mut self,
+        value: Value,
+        arms: &'a [MatchArm],
+        variant: impl Fn(&str) -> (usize, &'p [T]),
+    ) -> bool {
         let tag = self.enum_tag(&value);
         let invalid = self.fresh_label();
         let join = self.fresh_label();
@@ -1035,27 +1521,31 @@ impl<'a, 'm> FunctionIr<'a, 'm> {
         let mut branches = Vec::new();
         for arm in arms {
             let label = self.fresh_label();
-            let index = variant_index(decl, &arm.variant);
+            let (index, payload) = variant(&arm.variant);
             writeln!(self.body, "    i32 {index}, label %bb{label}").unwrap();
-            branches.push((arm, label));
+            branches.push((arm, label, index, payload));
         }
         writeln!(self.body, "  ]").unwrap();
         self.label(invalid);
         writeln!(self.body, "  unreachable").unwrap();
         let mut falls_through = false;
-        for (arm, label) in branches {
+        for (arm, label, variant, payload) in branches {
             self.label(label);
             self.scopes.push(BTreeMap::new());
             if let Some(bindings) = &arm.bindings {
-                let variant = &decl.variants[variant_index(decl, &arm.variant)];
-                for (index, (binding, ty)) in bindings.iter().zip(&variant.payload).enumerate() {
-                    let field = enum_field_index(value.ty, index);
-                    let payload = self.instruction(
-                        "i64",
-                        format_args!("extractvalue {} {}, {field}", value.ty, value.operand),
-                    );
-                    let payload = self.unpack_scalar(payload, scalar_type(ty));
-                    self.bind_local(binding, payload, false);
+                if matches!(value.ty, ValueType::TaskStep { .. }) {
+                    let field = self.task_payload(&value, variant);
+                    self.bind_local(&bindings[0], field, false);
+                } else {
+                    for (index, (binding, ty)) in bindings.iter().zip(payload).enumerate() {
+                        let field = enum_field_index(value.ty, index);
+                        let payload = self.instruction(
+                            "i64",
+                            format_args!("extractvalue {} {}, {field}", value.ty, value.operand),
+                        );
+                        let payload = self.unpack_scalar(payload, scalar_type(ty.as_ref()));
+                        self.bind_local(binding, payload, false);
+                    }
                 }
             }
             if self.block(&arm.body) {
@@ -1084,7 +1574,9 @@ impl<'a, 'm> FunctionIr<'a, 'm> {
 
     fn split_match(&mut self, args: &'a [Expr], arms: &'a [MatchArm]) -> bool {
         let source = self.expr(&args[0]);
+        let saved = self.spill_before_suspend(&source, &args[1..]);
         let at = self.expr(&args[1]);
+        let source = self.reload_spill(source, saved);
         let (data, length) = self.view_parts(&source);
         let valid = self.instruction(
             "i1",
@@ -1183,19 +1675,321 @@ impl<'a, 'm> FunctionIr<'a, 'm> {
         .operand
     }
 
+    fn step(&mut self, task: &Value, wake: &str, input: &Value) -> Value {
+        let id = task_id(task);
+        let instance = &self.module.instances[id];
+        let function = self.module.functions.definitions[instance.function];
+        let types = type_arguments(function)
+            .zip(instance.types.iter().copied())
+            .collect();
+        let ty = task_step_type(self.module.functions, function, &types);
+        self.instruction(
+            ty,
+            format_args!(
+                "call {ty} @ak.{id}(ptr {}, ptr {wake}, {} {})",
+                task.operand, input.ty, input.operand
+            ),
+        )
+    }
+
+    fn task_payload(&mut self, step: &Value, tag: usize) -> Value {
+        let ValueType::TaskStep { item, output } = step.ty else {
+            unreachable!()
+        };
+        let (ty, kind) = match (tag, output) {
+            (0, _) => (item.into(), ValueKind::Plain),
+            (_, TaskOutput::Enum(id, _)) => (output.value_type(), ValueKind::Enum(id)),
+            (_, TaskOutput::Scalar(ty)) => (ty.into(), ValueKind::Plain),
+        };
+        let field = tag + 1;
+        self.instruction(
+            ty,
+            format_args!("extractvalue {} {}, {field}", step.ty, step.operand),
+        )
+        .with_kind(kind)
+    }
+
+    fn spill_before_suspend(&mut self, value: &Value, later: &[Expr]) -> Option<String> {
+        if !later.iter().any(Expr::can_suspend) || !value.operand.starts_with('%') {
+            return None;
+        }
+        let slot = self.frame_slot(value.ty.to_string());
+        self.store(&slot, value);
+        Some(slot)
+    }
+
+    fn reload_spill(&mut self, value: Value, slot: Option<String>) -> Value {
+        match slot {
+            Some(slot) => self.load(value.ty, &slot).with_kind(value.kind),
+            None => value,
+        }
+    }
+
+    fn timer_slot(&mut self, clock: Value, duration: &'a Expr) -> (String, String) {
+        let saved = self.spill_before_suspend(&clock, std::slice::from_ref(duration));
+        let duration = self.expr(duration);
+        let clock = self.reload_spill(clock, saved);
+        let deadline = self.instruction(
+            "i64",
+            format_args!(
+                "call i64 @ak_task_runtime_deadline(ptr {}, i64 {})",
+                clock.operand, duration.operand
+            ),
+        );
+        let slot = self.frame_slot("i64".into());
+        self.store(&slot, &deadline);
+        let clock_slot = self.frame_slot("ptr".into());
+        self.store(&clock_slot, &clock);
+        (clock_slot, slot)
+    }
+
+    fn timer_elapsed(&mut self, timer: &(String, String)) -> Value {
+        let clock = self.load("ptr", &timer.0);
+        let deadline = self.load("i64", &timer.1);
+        self.instruction(
+            "i1",
+            format_args!(
+                "call zeroext i1 @ak_task_runtime_wait_until(ptr {}, ptr %wake, i64 {})",
+                clock.operand, deadline.operand
+            ),
+        )
+    }
+
+    fn await_timer(&mut self, args: &'a [Expr]) -> Value {
+        let clock = self.expr(&args[0]);
+        let slot = self.timer_slot(clock, &args[1]);
+        let poll = self.fresh_label();
+        let pending = self.fresh_label();
+        let ready = self.fresh_label();
+        self.jump(poll);
+        self.label(poll);
+        let elapsed = self.timer_elapsed(&slot);
+        self.branch(&elapsed, ready, pending);
+        self.label(pending);
+        self.suspend(poll, Value::constant("i8", 0));
+        self.label(ready);
+        Value::constant("i8", 0)
+    }
+
+    fn cancel_task(&mut self, task: &Value) {
+        let id = task_id(task);
+        writeln!(
+            self.body,
+            "  call void @ak.{id}.cancel(ptr {})",
+            task.operand
+        )
+        .unwrap();
+    }
+
+    fn task_complete(&mut self, task: &Value) -> Value {
+        let state = self.load("i32", &task.operand);
+        self.instruction(
+            "i1",
+            format_args!("icmp eq i32 {}, {TASK_FINISHED}", state.operand),
+        )
+    }
+
+    fn await_pair(&mut self, args: &'a [Expr], race: bool) -> Value {
+        let left = self.expr(&args[0]);
+        let saved = self.spill_before_suspend(&left, &args[1..]);
+        let right = self.expr(&args[1]);
+        let left = self.reload_spill(left, saved);
+        let left_slot = self.frame_slot("ptr".into());
+        let right_slot = self.frame_slot("ptr".into());
+        self.store(&left_slot, &left);
+        self.store(&right_slot, &right);
+        // Join tracks readiness separately from the task state so a completed
+        // handle passed to join still traps on its first poll.
+        let done = if race {
+            None
+        } else {
+            let left = self.frame_slot("i1".into());
+            let right = self.frame_slot("i1".into());
+            self.store(&left, &Value::constant("i1", 0));
+            self.store(&right, &Value::constant("i1", 0));
+            Some((left, right))
+        };
+
+        let poll = self.fresh_label();
+        let pending = self.fresh_label();
+        let ready = self.fresh_label();
+        self.jump(poll);
+        self.label(poll);
+        let left = self.load("ptr", &left_slot).with_kind(left.kind);
+        let right = self.load("ptr", &right_slot).with_kind(right.kind);
+        let input = Value::constant("i8", 0);
+        if let Some((left_done, right_done)) = done {
+            for (task, slot) in [(&left, &left_done), (&right, &right_done)] {
+                let advance = self.fresh_label();
+                let next = self.fresh_label();
+                let already_ready = self.load("i1", slot);
+                self.branch(&already_ready, next, advance);
+                self.label(advance);
+                self.step(task, "%wake", &input);
+                let complete = self.task_complete(task);
+                self.store(slot, &complete);
+                self.jump(next);
+                self.label(next);
+            }
+            let left = self.load("i1", &left_done);
+            let right = self.load("i1", &right_done);
+            let both = self.instruction(
+                "i1",
+                format_args!("and i1 {}, {}", left.operand, right.operand),
+            );
+            self.branch(&both, ready, pending);
+            self.label(pending);
+            self.suspend(poll, Value::constant("i8", 0));
+            self.label(ready);
+            return Value::constant("i8", 0);
+        }
+
+        let left_ready = self.fresh_label();
+        let poll_right = self.fresh_label();
+        let right_ready = self.fresh_label();
+        let left_step = self.step(&left, "%wake", &input);
+        let complete = self.task_complete(&left);
+        self.branch(&complete, left_ready, poll_right);
+        self.label(left_ready);
+        self.cancel_task(&right);
+        let left_result = self.task_payload(&left_step, 1);
+        self.jump(ready);
+
+        self.label(poll_right);
+        let right_step = self.step(&right, "%wake", &input);
+        let complete = self.task_complete(&right);
+        self.branch(&complete, right_ready, pending);
+        self.label(right_ready);
+        self.cancel_task(&left);
+        let right_result = self.task_payload(&right_step, 1);
+        self.jump(ready);
+        self.label(pending);
+        self.suspend(poll, Value::constant("i8", 0));
+
+        self.label(ready);
+        self.instruction(
+            left_result.ty,
+            format_args!(
+                "phi {} [ {}, %bb{left_ready} ], [ {}, %bb{right_ready} ]",
+                left_result.ty, left_result.operand, right_result.operand
+            ),
+        )
+        .with_kind(left_result.kind)
+    }
+
+    fn await_timeout(&mut self, args: &'a [Expr]) -> Value {
+        let clock = self.expr(&args[0]);
+        let saved_clock = self.spill_before_suspend(&clock, &args[1..2]);
+        let task = self.expr(&args[1]);
+        let saved = self.spill_before_suspend(&task, &args[2..]);
+        let clock = self.reload_spill(clock, saved_clock);
+        let deadline = self.timer_slot(clock, &args[2]);
+        let task = self.reload_spill(task, saved);
+        let slot = self.frame_slot("ptr".into());
+        self.store(&slot, &task);
+
+        let poll = self.fresh_label();
+        let check_timer = self.fresh_label();
+        let expired = self.fresh_label();
+        let pending = self.fresh_label();
+        let ready = self.fresh_label();
+        let end = self.fresh_label();
+        self.jump(poll);
+        self.label(poll);
+        let task = self.load("ptr", &slot).with_kind(task.kind);
+        let step = self.step(&task, "%wake", &Value::constant("i8", 0));
+        let complete = self.task_complete(&task);
+        self.branch(&complete, ready, check_timer);
+
+        self.label(check_timer);
+        let elapsed = self.timer_elapsed(&deadline);
+        self.branch(&elapsed, expired, pending);
+        self.label(pending);
+        self.suspend(poll, Value::constant("i8", 0));
+
+        self.label(expired);
+        self.cancel_task(&task);
+        self.jump(end);
+        self.label(ready);
+        self.jump(end);
+        self.label(end);
+        self.instruction(
+            step.ty,
+            format_args!(
+                "phi {} [ {}, %bb{ready} ], [ zeroinitializer, %bb{expired} ]",
+                step.ty, step.operand
+            ),
+        )
+        .with_kind(ValueKind::TaskStep(TaskStepKind::Timeout.variants()))
+    }
+
+    fn await_task(&mut self, expr: &'a Expr) -> Value {
+        let mut constructed_here = false;
+        if let ExprKind::Call {
+            name,
+            args,
+            token_offset,
+            ..
+        } = &expr.kind
+        {
+            if self.inferred_types.task_operations.contains(token_offset) {
+                match name.as_str() {
+                    "sleep_ms" => return self.await_timer(args),
+                    "join" | "race" => return self.await_pair(args, name == "race"),
+                    "timeout" => return self.await_timeout(args),
+                    "start_task" => constructed_here = true,
+                    _ => {}
+                }
+            }
+        }
+        let task = self.expr(expr);
+        let slot = if constructed_here {
+            self.cleanups.last().unwrap().last().unwrap().0.clone()
+        } else {
+            let slot = self.frame_slot("ptr".into());
+            self.store(&slot, &task);
+            slot
+        };
+        let poll = self.fresh_label();
+        let pending = self.fresh_label();
+        let ready = self.fresh_label();
+        self.jump(poll);
+        self.label(poll);
+        let task = self.load("ptr", &slot).with_kind(task.kind);
+        let step = self.step(&task, "%wake", &Value::constant("i8", 0));
+        let tag = self.enum_tag(&step);
+        let completed = self.instruction("i1", format_args!("icmp eq i32 {tag}, 1"));
+        self.branch(&completed, ready, pending);
+        self.label(pending);
+        self.suspend(poll, Value::constant("i8", 0));
+        self.label(ready);
+        self.task_payload(&step, 1)
+    }
+
     fn expr(&mut self, expr: &'a Expr) -> Value {
         match &expr.kind {
-            ExprKind::Unsafe(value) => self.expr(value),
+            ExprKind::Yield(value) => {
+                let value = self.expr(value);
+                let resume = self.fresh_label();
+                self.suspend(resume, value);
+                self.label(resume);
+                Value::new(task_input_type(&self.function.kind), "%input".into())
+            }
+            ExprKind::Await(task) => self.await_task(task),
+            ExprKind::Unsafe(value) | ExprKind::TaskFailure(value) => self.expr(value),
             ExprKind::Not(value) => {
                 let value = self.expr(value);
                 self.instruction("i1", format_args!("xor i1 {}, true", value.operand))
             }
             ExprKind::IsVariant { value, variant, .. } => {
                 let value = self.expr(value);
-                let ValueKind::Enum(id) = value.kind else {
-                    unreachable!("checked variant test requires an enum")
+                let index = match value.kind {
+                    ValueKind::Enum(id) => variant_index(self.module.functions.enums[id], variant),
+                    ValueKind::TaskStep(variants) => {
+                        variants.iter().position(|name| name == variant).unwrap()
+                    }
+                    _ => unreachable!("checked variant test requires an enum"),
                 };
-                let index = variant_index(self.module.functions.enums[id], variant);
                 let tag = self.enum_tag(&value);
                 self.instruction("i1", format_args!("icmp eq i32 {tag}, {index}"))
             }
@@ -1259,7 +2053,7 @@ impl<'a, 'm> FunctionIr<'a, 'm> {
                 actuals,
                 args,
                 token_offset,
-            } => self.call(name, actuals, args, *token_offset),
+            } => self.call(name, actuals, args, *token_offset, None),
             ExprKind::Variant {
                 ty,
                 variant,
@@ -1277,12 +2071,14 @@ impl<'a, 'm> FunctionIr<'a, 'm> {
                     ValueType::EnumPayload(count) => {
                         format!("{{ i32 {index}, [{count} x i64] zeroinitializer }}")
                     }
-                    ValueType::Simple(_) => unreachable!("checked enum layout"),
+                    _ => unreachable!("checked enum layout"),
                 };
                 let mut value = Value::new(ty, operand);
                 for (index, expr) in payload.iter().enumerate() {
                     let field = enum_field_index(ty, index);
+                    let saved = self.spill_before_suspend(&value, std::slice::from_ref(expr));
                     let payload = self.expr(expr);
+                    value = self.reload_spill(value, saved);
                     let payload = self.pack_scalar(payload);
                     value = self.instruction(
                         ty,
@@ -1314,42 +2110,9 @@ impl<'a, 'm> FunctionIr<'a, 'm> {
     }
 
     fn compile_time_value(&self, expr: &Expr) -> Option<u64> {
-        match &expr.kind {
-            ExprKind::Unsafe(value) => self.compile_time_value(value),
-            ExprKind::Integer { digits, .. } => integer_value(digits).ok(),
-            ExprKind::Float { number, ty } => finite_float_bits(number, ty),
-            ExprKind::Bool(value) => Some(u64::from(*value)),
-            ExprKind::Copy(place) if !place.deref => {
-                self.constants.get(place.name.as_str()).copied()
-            }
-            ExprKind::Not(value) => Some(u64::from(self.compile_time_value(value)? == 0)),
-            ExprKind::Conditional {
-                condition, yes, no, ..
-            } => {
-                if self.compile_time_value(condition)? != 0 {
-                    self.compile_time_value(yes)
-                } else {
-                    self.compile_time_value(no)
-                }
-            }
-            ExprKind::Call { name, args, .. } => {
-                let operation = self
-                    .module
-                    .functions
-                    .intrinsic(self.function.span.file, name)?;
-                if !operation.comptime_u32() {
-                    return None;
-                }
-                let left = self.compile_time_value(&args[0])? as u32;
-                let right = self.compile_time_value(&args[1])? as u32;
-                Some(match operation.operator {
-                    ScalarOperator::Less => u64::from(left < right),
-                    ScalarOperator::Add => u64::from(left.wrapping_add(right)),
-                    _ => unreachable!(),
-                })
-            }
-            _ => None,
-        }
+        self.module
+            .functions
+            .compile_time_value(self.function.span.file, &self.constants, expr)
     }
 
     fn call(
@@ -1358,7 +2121,61 @@ impl<'a, 'm> FunctionIr<'a, 'm> {
         actuals: &'a [Actual],
         args: &'a [Expr],
         token_offset: usize,
+        construction: Option<(&'a Expr, &'a Expr)>,
     ) -> Value {
+        if name == "start_task" && self.inferred_types.task_operations.contains(&token_offset) {
+            let ExprKind::Call {
+                name,
+                actuals,
+                args: task_args,
+                token_offset,
+            } = &args[1].kind
+            else {
+                unreachable!("checked task construction")
+            };
+            return self.call(
+                name,
+                actuals,
+                task_args,
+                *token_offset,
+                Some((&args[0], &args[2])),
+            );
+        }
+        if matches!(name, "poll" | "resume")
+            && self.inferred_types.task_operations.contains(&token_offset)
+        {
+            let task = self.expr(&args[0]);
+            let saved = self.spill_before_suspend(&task, &args[1..]);
+            let input = args
+                .get(1)
+                .map_or_else(|| Value::constant("i8", 0), |input| self.expr(input));
+            let task = self.reload_spill(task, saved);
+            let wake = if self.task.is_some() { "%wake" } else { "null" };
+            let kind = if name == "poll" {
+                TaskStepKind::Poll
+            } else {
+                let id = task_id(&task);
+                let instance = &self.module.instances[id];
+                let FunctionKind::Coroutine(item, _) =
+                    &self.module.functions.definitions[instance.function].kind
+                else {
+                    unreachable!("checked resume requires a coroutine")
+                };
+                TaskStepKind::Coroutine(item.clone())
+            };
+            return self
+                .step(&task, wake, &input)
+                .with_kind(ValueKind::TaskStep(kind.variants()));
+        }
+        if name == "cancel" && self.inferred_types.task_operations.contains(&token_offset) {
+            let task = self.expr(&args[0]);
+            self.cancel_task(&task);
+            return Value::constant("i8", 0);
+        }
+        if name == "is_complete" && self.inferred_types.task_operations.contains(&token_offset) {
+            let task = self.expr(&args[0]);
+            return self.task_complete(&task);
+        }
         if let Some(operation) = ByteViewOp::named(name) {
             return self.byte_view_call(operation, args);
         }
@@ -1384,7 +2201,9 @@ impl<'a, 'm> FunctionIr<'a, 'm> {
             .intrinsic(self.function.span.file, name)
         {
             let left = self.expr(&args[0]);
+            let saved = self.spill_before_suspend(&left, &args[1..]);
             let right = self.expr(&args[1]);
+            let left = self.reload_spill(left, saved);
             let opcode = match operation.operator {
                 ScalarOperator::Less if float_integer_type(left.ty).is_some() => "fcmp olt",
                 ScalarOperator::Equal if float_integer_type(left.ty).is_some() => "fcmp oeq",
@@ -1433,10 +2252,15 @@ impl<'a, 'm> FunctionIr<'a, 'm> {
             &callee.result,
         );
         let kind = self.value_kind(callee.span.file, &type_map, &callee.result);
+        let allocator = construction.map(|(allocator, _)| {
+            let allocator = self.expr(allocator);
+            let saved = self.spill_before_suspend(&allocator, args);
+            (allocator, saved)
+        });
         let mut constants = Vec::new();
-        let mut runtime = Vec::new();
-        // Lower each runtime argument before proceeding to the next.
-        for (param, arg) in callee.params.iter().zip(args) {
+        let mut evaluated = Vec::new();
+        // Evaluate left to right and save live operands before a later await.
+        for (index, (param, arg)) in callee.params.iter().zip(args).enumerate() {
             if param.comptime {
                 constants.push(
                     self.compile_time_value(arg)
@@ -1444,13 +2268,19 @@ impl<'a, 'm> FunctionIr<'a, 'm> {
                 );
             } else {
                 let value = self.expr(arg);
-                if callee.body.is_none() && matches!(param.ty, Type::ByteView { .. }) {
-                    let (data, length) = self.view_parts(&value);
-                    runtime.push(format!("ptr {}", data.operand));
-                    runtime.push(format!("i32 {}", length.operand));
-                } else {
-                    runtime.push(format!("{} {}", value.ty, value.operand));
-                }
+                let saved = self.spill_before_suspend(&value, &args[index + 1..]);
+                evaluated.push((param, value, saved));
+            }
+        }
+        let mut runtime = Vec::new();
+        for (param, value, saved) in evaluated {
+            let value = self.reload_spill(value, saved);
+            if callee.body.is_none() && matches!(param.ty, Type::ByteView { .. }) {
+                let (data, length) = self.view_parts(&value);
+                runtime.push(format!("ptr {}", data.operand));
+                runtime.push(format!("i32 {}", length.operand));
+            } else {
+                runtime.push(format!("{} {}", value.ty, value.operand));
             }
         }
         if callee.body.is_none() {
@@ -1473,6 +2303,44 @@ impl<'a, 'm> FunctionIr<'a, 'm> {
             types,
             constants,
         });
+        if callee.kind.is_task() {
+            let (allocator, saved) = allocator.expect("checked task construction");
+            let allocator = self.reload_spill(allocator, saved);
+            runtime.insert(0, format!("ptr {}", allocator.operand));
+            let slot = if let Some(frame) = &mut self.task {
+                frame.children.push((frame.fields.len(), id));
+                self.frame_slot("ptr".into())
+            } else {
+                let slot = self.fresh_value();
+                writeln!(
+                    self.allocas,
+                    "  {slot} = alloca ptr
+  store ptr null, ptr {slot}"
+                )
+                .unwrap();
+                slot
+            };
+            self.cleanups.last_mut().unwrap().push((slot.clone(), id));
+            self.drop_task_slot(&slot, id);
+            let task = self
+                .instruction(
+                    "ptr",
+                    format_args!("call ptr @ak.{id}.new({})", runtime.join(", ")),
+                )
+                .with_kind(ValueKind::Task(id));
+            let failed = self.instruction("i1", format_args!("icmp eq ptr {}, null", task.operand));
+            let on_failure = self.fresh_label();
+            let on_success = self.fresh_label();
+            self.branch(&failed, on_failure, on_success);
+            self.label(on_failure);
+            let scope = self.cleanups.last().unwrap().len();
+            let failure = self.expr(construction.unwrap().1);
+            self.emit_return(failure);
+            self.cleanups.last_mut().unwrap().truncate(scope);
+            self.label(on_success);
+            self.store(&slot, &task);
+            return task;
+        }
         self.instruction(
             result,
             format_args!("call {result} @ak.{id}({})", runtime.join(", ")),
@@ -1496,12 +2364,16 @@ impl<'a, 'm> FunctionIr<'a, 'm> {
             unreachable!()
         };
         let view = self.read_local(name);
-        let (data, length) = self.view_parts(&view);
         if matches!(operation, ByteViewOp::Len) {
-            return length;
+            return self.view_parts(&view).1;
         }
+        let saved_view = self.spill_before_suspend(&view, &args[1..]);
         let index = self.expr(&args[1]);
+        let saved_index = self.spill_before_suspend(&index, &args[2..]);
         let byte = args.get(2).map(|arg| self.expr(arg));
+        let index = self.reload_spill(index, saved_index);
+        let view = self.reload_spill(view, saved_view);
+        let (data, length) = self.view_parts(&view);
         let valid = self.instruction(
             "i1",
             format_args!("icmp ult i32 {}, {}", index.operand, length.operand),

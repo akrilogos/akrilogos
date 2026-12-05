@@ -8,12 +8,14 @@ use std::{
 use serde_json::Value;
 
 use crate::{
-    ast::{ByteViewOp, EnumDecl, Function, Import, Program, Type},
-    checker::{check_functions, intrinsic, InferredTypes, Intrinsic, ScalarBits},
+    ast::{
+        finite_float_bits, ByteViewOp, EnumDecl, Expr, ExprKind, Function, Import, Program, Type,
+    },
+    checker::{check_functions, intrinsic, InferredTypes, Intrinsic, ScalarBits, ScalarOperator},
     codegen::{compile_functions, compile_functions_incremental},
     diagnostics::{Diagnostic, Diagnostics, Span},
     incremental::{digest, key, Interfaces, Key, Lookup},
-    lexer::lex_file,
+    lexer::{integer_value, lex_file},
     parse_source, CheckOptions, CompileMode, IncrementalCache, Parser, UsizeWidth,
 };
 
@@ -881,7 +883,57 @@ impl<'a> Functions<'a> {
                 };
             }
         }
+        if let Type::TaskStep { kind, output } = ty {
+            return Type::TaskStep {
+                kind: kind.clone(),
+                output: Box::new(self.resolve_type(file, output)),
+            };
+        }
         ty.clone()
+    }
+
+    pub(crate) fn compile_time_value<K: std::borrow::Borrow<str> + Ord>(
+        &self,
+        file: usize,
+        constants: &BTreeMap<K, u64>,
+        expr: &Expr,
+    ) -> Option<u64> {
+        match &expr.kind {
+            ExprKind::Unsafe(value) => self.compile_time_value(file, constants, value),
+            ExprKind::Integer { digits, .. } => integer_value(digits).ok(),
+            ExprKind::Float { number, ty } => finite_float_bits(number, ty),
+            ExprKind::Bool(value) => Some(u64::from(*value)),
+            ExprKind::Copy(place) if !place.deref => constants.get(place.name.as_str()).copied(),
+            ExprKind::Not(value) => Some(u64::from(
+                self.compile_time_value(file, constants, value)? == 0,
+            )),
+            ExprKind::Conditional {
+                condition, yes, no, ..
+            } => {
+                if self.compile_time_value(file, constants, condition)? != 0 {
+                    self.compile_time_value(file, constants, yes)
+                } else {
+                    self.compile_time_value(file, constants, no)
+                }
+            }
+            ExprKind::Call { name, args, .. } => {
+                let operation = self.intrinsic(file, name)?;
+                if !operation.comptime_u32() {
+                    return None;
+                }
+                let [left, right] = args.as_slice() else {
+                    return None;
+                };
+                let left = self.compile_time_value(file, constants, left)? as u32;
+                let right = self.compile_time_value(file, constants, right)? as u32;
+                Some(match operation.operator {
+                    ScalarOperator::Less => u64::from(left < right),
+                    ScalarOperator::Add => u64::from(left.wrapping_add(right)),
+                    _ => unreachable!(),
+                })
+            }
+            _ => None,
+        }
     }
 
     pub fn intrinsic(&self, file: usize, name: &str) -> Option<Intrinsic> {

@@ -652,3 +652,539 @@ fn main() -> u32 {
     succeeded(ak(&dir.0, &["build", "main.ak", "-o", "test"]));
     succeeded(Command::new(dir.0.join("test")).output().unwrap());
 }
+
+#[test]
+fn task_frames_preserve_state_across_polls_and_resumes() {
+    if Command::new("clang").arg("--version").output().is_err() {
+        return;
+    }
+    let dir = TestDir::new("task-frames");
+    fs::write(
+        dir.0.join("worker.ak"),
+        r#"
+pub async fn child(start: u32) -> u32 {
+    var value = start;
+    while less_u32(value, 40) {
+        value = add_wrapping_u32(value, 1);
+        yield;
+    }
+    return value;
+}
+
+pub coroutine fn values(start: u32) -> u32 yields u32 {
+    var value = start;
+    while less_u32(value, 3) {
+        yield value;
+        value = add_wrapping_u32(value, 1);
+    }
+    return value;
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.0.join("main.ak"),
+        r#"
+mod worker;
+use worker::child;
+use worker::values;
+
+fn eq_u32(left: u32, right: u32) -> bool {
+    return !(less_u32(left, right) or less_u32(right, left));
+}
+
+async fn parent(allocator: TaskAllocator, start: u32) -> u32 effects(allocate, release) {
+    let child_task = start_task(allocator, child(start), return 99);
+    var result = 0;
+    yield;
+    result = child_task.await;
+    return add_wrapping_u32(result, 2);
+}
+
+fn main(allocator: TaskAllocator) -> u32 effects(allocate, release) {
+    var start = 38;
+    let task = start_task(allocator, parent(allocator, start), return 99);
+    start = 40;
+    var pending = 0;
+    var result = 0;
+    loop {
+        match poll(task) {
+            .Pending { pending = add_wrapping_u32(pending, 1); }
+            .Ready(value) { result = value; break; }
+            .Terminated { return 99; }
+        }
+    }
+    if !eq_u32(pending, 3) or !eq_u32(result, 42) { return 1; }
+
+    let first = start_task(allocator, values(1), return 99);
+    let second = start_task(allocator, values(2), return 99);
+    match resume(first) {
+        .Yielded(value) { if !eq_u32(value, 1) { cancel(second); return 2; } }
+        .Complete(_) { cancel(second); return 3; }
+        .Terminated { cancel(second); return 10; }
+    }
+    match resume(second) {
+        .Yielded(value) { if !eq_u32(value, 2) { return 4; } }
+        .Complete(_) { return 5; }
+        .Terminated { return 99; }
+    }
+    match resume(first) {
+        .Yielded(value) { if !eq_u32(value, 2) { return 6; } }
+        .Complete(_) { return 7; }
+        .Terminated { return 99; }
+    }
+    match resume(first) {
+        .Yielded(_) { return 8; }
+        .Complete(value) { if !eq_u32(value, 3) { return 9; } }
+        .Terminated { return 99; }
+    }
+    return 0;
+}
+"#,
+    )
+    .unwrap();
+    let output = ak(&dir.0, &["run", "main.ak"]);
+    assert_eq!(
+        output.status.code(),
+        Some(0),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+
+    fs::write(
+        dir.0.join("main.ak"),
+        r#"
+mod worker;
+use worker::child;
+async fn main(allocator: TaskAllocator) -> u32 effects(allocate, release) { return start_task(allocator, child(39), return 99).await; }
+"#,
+    )
+    .unwrap();
+    let output = ak(&dir.0, &["run", "--release", "main.ak"]);
+    assert_eq!(
+        output.status.code(),
+        Some(40),
+        "{}",
+        String::from_utf8_lossy(&output.stderr)
+    );
+}
+
+#[test]
+fn task_operations_allow_ordinary_names_and_preserve_enum_payloads() {
+    if Command::new("clang").arg("--version").output().is_err() {
+        return;
+    }
+    let dir = TestDir::new("task-enum-payloads");
+    fs::write(
+        dir.0.join("driver.ak"),
+        r#"
+use crate::Result;
+use crate::child;
+use std::math::eq_f64;
+
+coroutine fn values() -> Result yields f64 {
+    yield 1.5f64;
+    return Result::Ok(20, 22);
+}
+
+pub fn verify(allocator: TaskAllocator) -> u32 effects(allocate, release) {
+    let future = start_task(allocator, child(Result::Error(7)), return 99);
+    if is_complete(future) { cancel(future); return 4; }
+    match poll(future) { .Pending {} .Ready(result) { return 5; } .Terminated { return 99; } }
+    if is_complete(future) { return 6; }
+    match poll(future) {
+        .Pending { return 7; }
+        .Ready(result) {
+            match result { .Error(code) {} .Ok(a, b) { return 8; } }
+        }
+        .Terminated { return 99; }
+    }
+    if !is_complete(future) { return 9; }
+
+    let sequence = start_task(allocator, values(), return 99);
+    if is_complete(sequence) { cancel(sequence); return 10; }
+    match resume(sequence) {
+        .Yielded(value) { if !eq_f64(value, 1.5f64) { return 11; } }
+        .Complete(result) { return 12; }
+        .Terminated { return 99; }
+    }
+    match resume(sequence) {
+        .Yielded(value) { return 13; }
+        .Complete(result) {
+            match result { .Ok(a, b) {} .Error(code) { return 14; } }
+        }
+        .Terminated { return 99; }
+    }
+    if !is_complete(sequence) { return 15; }
+    return 0;
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.0.join("main.ak"),
+        r#"
+mod driver;
+use driver::verify;
+
+pub enum Result { Ok(u32, u32), Error(u8) }
+
+fn poll() -> Result { return Result::Ok(20, 22); }
+fn resume(value: u32) -> Result { return Result::Ok(value, 22); }
+
+pub async fn child(result: Result) -> Result {
+    yield;
+    return result;
+}
+
+async fn main(allocator: TaskAllocator) -> u32 effects(allocate, release) {
+    let status = verify(allocator);
+    if less_u32(0, status) { return status; }
+    match poll() {
+        .Error(code) { return 1; }
+        .Ok(left, right) {
+            match resume(left) {
+                .Error(code) { return 2; }
+                .Ok(a, b) {}
+            }
+        }
+    }
+    let result = start_task(allocator, child(poll()), return 99).await;
+    match result {
+        .Error(code) { return 3; }
+        .Ok(left, right) { return add_wrapping_u32(left, right); }
+    }
+}
+"#,
+    )
+    .unwrap();
+    for args in [
+        &["run", "main.ak"][..],
+        &["run", "--release", "main.ak"][..],
+    ] {
+        let output = ak(&dir.0, args);
+        assert_eq!(
+            output.status.code(),
+            Some(42),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+#[test]
+fn recursive_generic_tasks_suspend_inside_expressions_and_return_named_steps() {
+    if Command::new("clang").arg("--version").output().is_err() {
+        return;
+    }
+    let dir = TestDir::new("nested-await");
+    fs::write(
+        dir.0.join("main.ak"),
+        r#"
+use std::num::eq_u32;
+use std::num::wrapping_sub_u32;
+
+enum Pair { Values(u32, u32) }
+
+async fn pause[T: Copy](value: T) -> T {
+    yield;
+    return value;
+}
+
+async fn recurse(allocator: TaskAllocator, depth: u32) -> u32 effects(allocate, release) {
+    if eq_u32(depth, 0) { return start_task(allocator, pause(3), return 99).await; }
+    return add_wrapping_u32(start_task(allocator, pause(depth), return 99).await, start_task(allocator, recurse(allocator, wrapping_sub_u32(depth, 1)), return 99).await);
+}
+
+fn sum(a: u32, b: u32, c: u32) -> u32 {
+    return add_wrapping_u32(a, add_wrapping_u32(b, c));
+}
+
+async fn pair(allocator: TaskAllocator) -> Pair effects(allocate, release) {
+    return Pair::Values(start_task(allocator, pause(2), return Pair::Values(0, 0)).await,
+                        start_task(allocator, pause(3), return Pair::Values(0, 0)).await);
+}
+
+fn inspect(step: Poll[u32]) -> u32 {
+    match step {
+        .Pending { return 0; }
+        .Ready(value) { return value; }
+        .Terminated { return 99; }
+    }
+}
+
+async fn main(allocator: TaskAllocator) -> u32 effects(allocate, release) {
+    let task = start_task(allocator, pause(7u32), return 99);
+    let pending: Poll[u32] = poll(task);
+    let ready = poll(task);
+    if !eq_u32(inspect(pending), 0) { return 1; }
+    if !eq_u32(inspect(ready), 7) { return 2; }
+    let never = start_task(allocator, pause(false), return 99);
+    if start_task(allocator, pause(true), return 99).await or never.await {
+        if is_complete(never) { cancel(never); return 3; }
+    }
+    cancel(never);
+    if !is_complete(never) { return 4; }
+    let parent = start_task(allocator, recurse(allocator, 2), return 99);
+    match poll(parent) {
+        .Pending { cancel(parent); }
+        .Ready(_) { return 5; }
+        .Terminated { return 99; }
+    }
+    cancel(parent);
+    let result = sum(start_task(allocator, pause(1), return 99).await,
+                     start_task(allocator, recurse(allocator, 2), return 99).await,
+                     start_task(allocator, pause(2), return 99).await);
+    if !eq_u32(result, 9) { return 6; }
+    match start_task(allocator, pair(allocator), return 99).await {
+        .Values(a, b) {
+            if !eq_u32(a, 2) or !eq_u32(b, 3) { return 7; }
+        }
+    }
+    return 0;
+}
+"#,
+    )
+    .unwrap();
+    succeeded(ak(&dir.0, &["run", "main.ak"]));
+}
+
+#[test]
+fn async_main_waits_for_a_nested_timer() {
+    if Command::new("clang").arg("--version").output().is_err() {
+        return;
+    }
+    let dir = TestDir::new("async-timer");
+    fs::write(
+        dir.0.join("main.ak"),
+        r#"
+async fn timer(clock: TaskClock) -> unit effects(nondeterministic) {
+    yield;
+    sleep_ms(clock, 30).await;
+    return unit;
+}
+
+async fn fast() -> u32 {
+    yield;
+    return 0;
+}
+
+async fn slow(clock: TaskClock) -> u32 effects(nondeterministic) {
+    sleep_ms(clock, 1000).await;
+    return 1;
+}
+
+async fn main(allocator: TaskAllocator, clock: TaskClock) -> u32 effects(allocate, nondeterministic, release) {
+    let loser = start_task(allocator, slow(clock), return 99);
+    let result = race(start_task(allocator, fast(), return 99), loser).await;
+    if !is_complete(loser) { return 2; }
+    join(start_task(allocator, timer(clock), return 99), start_task(allocator, timer(clock), return 99)).await;
+    match timeout(clock, start_task(allocator, fast(), return 99), 1000).await {
+        .TimedOut { return 3; }
+        .Ready(_) {}
+    }
+    let timed = start_task(allocator, slow(clock), return 99);
+    let expired: Timeout[u32] = timeout(clock, timed, 0).await;
+    if !(expired is .TimedOut) or !is_complete(timed) { return 4; }
+    return result;
+}
+"#,
+    )
+    .unwrap();
+    succeeded(ak(&dir.0, &["build", "main.ak", "-o", "test"]));
+    let start = std::time::Instant::now();
+    succeeded(Command::new(dir.0.join("test")).output().unwrap());
+    assert!(start.elapsed() >= std::time::Duration::from_millis(29));
+}
+
+#[test]
+fn coroutine_yield_receives_the_next_resume_value() {
+    if Command::new("clang").arg("--version").output().is_err() {
+        return;
+    }
+    let dir = TestDir::new("resume-input");
+    fs::write(
+        dir.0.join("main.ak"),
+        r#"
+use std::num::eq_u32;
+
+coroutine fn dialogue() -> u32 yields u32 resumes u32 {
+    var local = 42;
+    region 'r {
+        let reference = borrow['r](local);
+        return add_wrapping_u32(*reference, add_wrapping_u32(yield -> { 10 }, yield -> { *reference }));
+    }
+}
+
+fn main(allocator: TaskAllocator) -> u32 effects(allocate, release) {
+    let task = start_task(allocator, dialogue(), return 99);
+    let first: CoroutineState[u32, u32] = resume(task, 100);
+    match first {
+        .Yielded(value) { if !eq_u32(value, 10) { return 1; } }
+        .Complete(_) { return 2; }
+        .Terminated { return 99; }
+    }
+    match resume(task, 2) {
+        .Yielded(value) { if !eq_u32(value, 42) { return 3; } }
+        .Complete(_) { return 4; }
+        .Terminated { return 99; }
+    }
+    match resume(task, 3) {
+        .Yielded(_) { return 5; }
+        .Complete(value) { if !eq_u32(value, 47) { return 6; } }
+        .Terminated { return 99; }
+    }
+    return 0;
+}
+"#,
+    )
+    .unwrap();
+    succeeded(ak(&dir.0, &["run", "main.ak"]));
+}
+
+#[test]
+fn advancing_cancelled_or_completed_tasks_returns_terminated() {
+    if Command::new("clang").arg("--version").output().is_err() {
+        return;
+    }
+    let dir = TestDir::new("terminal-task");
+    for (declaration, operation) in [
+        ("async fn work() -> unit { return unit; }", "poll"),
+        (
+            "coroutine fn work() -> unit yields unit { return unit; }",
+            "resume",
+        ),
+    ] {
+        for advance in [
+            "cancel(task);".to_owned(),
+            format!("let first = {operation}(task);"),
+        ] {
+            fs::write(
+                dir.0.join("main.ak"),
+                format!(
+                    "{declaration}
+                 fn main(allocator: TaskAllocator) -> u32 effects(allocate, release) {{
+                     let task = start_task(allocator, work(), return 99);
+                     {advance}
+                     if {operation}(task) is .Terminated {{ return 0; }}
+                     return 1;
+                 }}"
+                ),
+            )
+            .unwrap();
+            succeeded(ak(&dir.0, &["run", "main.ak"]));
+        }
+    }
+}
+
+#[test]
+fn task_driver_replays_allocation_failure_and_timer_wakes() {
+    if Command::new("clang").arg("--version").output().is_err() {
+        return;
+    }
+    let dir = TestDir::new("task-providers");
+    fs::write(
+        dir.0.join("main.ak"),
+        r#"
+extern "c" fn test_counts() -> u32 effects(foreign);
+
+async fn pending(clock: TaskClock) -> unit effects(nondeterministic) {
+    sleep_ms(clock, 30).await;
+    return unit;
+}
+
+async fn main(allocator: TaskAllocator, clock: TaskClock) -> u32
+    effects(allocate, foreign, nondeterministic, release) {
+    let _ = start_task(allocator, pending(clock), return 1);
+    let running = start_task(allocator, pending(clock), return 2);
+    match poll(running) { .Pending {} .Ready { return 3; } .Terminated { return 99; } }
+    sleep_ms(clock, 5).await;
+    let _ = start_task(allocator, pending(clock), return unsafe { test_counts() });
+    return 4;
+}
+"#,
+    )
+    .unwrap();
+    fs::write(
+        dir.0.join("providers.c"),
+        concat!(
+            "#define AK_TASK_CUSTOM_PROVIDERS\n",
+            include_str!("../stdlib/task.c"),
+            r#"
+#include <assert.h>
+
+static unsigned allocations, releases, waits;
+static uint64_t ticks = 1;
+
+static void *allocate(const struct ak_task_allocator *allocator, size_t size) {
+    (void)allocator;
+    return ++allocations == 3 ? NULL : malloc(size);
+}
+static void release(const struct ak_task_allocator *allocator, void *memory) {
+    (void)allocator;
+    ++releases;
+    free(memory);
+}
+const struct ak_task_allocator *ak_task_runtime_entry_allocator(void) {
+    static const struct ak_task_allocator allocator = {allocate, release};
+    return &allocator;
+}
+static uint64_t now(const struct ak_task_clock *clock) {
+    (void)clock;
+    return ticks;
+}
+static void wait(const struct ak_task_clock *clock, uint64_t deadline) {
+    (void)clock;
+    assert(deadline == 5000001);
+    ++waits;
+    ticks = deadline;
+}
+const struct ak_task_clock *ak_task_runtime_entry_clock(void) {
+    static const struct ak_task_clock clock = {now, wait};
+    return &clock;
+}
+uint32_t test_counts(void) {
+    assert(allocations == 3 && releases == 1 && waits == 1);
+    return 0;
+}
+static void verify_cleanup(void) {
+    assert(releases == 2);
+}
+__attribute__((constructor)) static void install_cleanup_check(void) {
+    assert(atexit(verify_cleanup) == 0);
+}
+"#
+        ),
+    )
+    .unwrap();
+    succeeded(ak(
+        &dir.0,
+        &["build", "--emit-llvm", "main.ak", "-o", "main.ll"],
+    ));
+    for profile in ["-O0", "-O2"] {
+        succeeded(
+            Command::new("clang")
+                .current_dir(&dir.0)
+                .args([
+                    profile,
+                    "-Wno-override-module",
+                    "main.ll",
+                    "providers.c",
+                    "-o",
+                    "test",
+                ])
+                .output()
+                .unwrap(),
+        );
+        succeeded(Command::new(dir.0.join("test")).output().unwrap());
+    }
+
+    fs::write(
+        dir.0.join("main.ak"),
+        r#"extern "c" fn ak_runtime_alloc(size: usize) -> usize effects(foreign);
+           async fn main() -> u32 { return 0; }"#,
+    )
+    .unwrap();
+    succeeded(ak(&dir.0, &["check", "main.ak"]));
+    succeeded(ak(&dir.0, &["run", "main.ak"]));
+}
