@@ -1003,10 +1003,8 @@ impl<'a, 'm> FunctionIr<'a, 'm> {
         let mut branches = Vec::new();
         for arm in arms {
             let label = self.fresh_label();
-            for pattern in &arm.patterns {
-                let index = variant_index(decl, &pattern.variant);
-                writeln!(self.body, "    i32 {index}, label %bb{label}").unwrap();
-            }
+            let index = variant_index(decl, &arm.variant);
+            writeln!(self.body, "    i32 {index}, label %bb{label}").unwrap();
             branches.push((arm, label));
         }
         writeln!(self.body, "  ]").unwrap();
@@ -1016,9 +1014,8 @@ impl<'a, 'm> FunctionIr<'a, 'm> {
         for (arm, label) in branches {
             self.label(label);
             self.scopes.push(BTreeMap::new());
-            let pattern = &arm.patterns[0];
-            if let Some([binding]) = pattern.bindings.as_deref() {
-                let variant = &decl.variants[variant_index(decl, &pattern.variant)];
+            if let Some([binding]) = arm.bindings.as_deref() {
+                let variant = &decl.variants[variant_index(decl, &arm.variant)];
                 let payload = variant.payload.as_deref().unwrap();
                 let ty = scalar_type(payload);
                 let payload = self.instruction(
@@ -1075,11 +1072,8 @@ impl<'a, 'm> FunctionIr<'a, 'm> {
         );
         let left = self.make_view(data, at);
         let right = self.make_view(right_data, right_length);
-        let success_arm = arms
-            .iter()
-            .find(|arm| arm.patterns[0].variant == "Split")
-            .unwrap();
-        let [left_name, right_name] = success_arm.patterns[0].bindings.as_deref().unwrap() else {
+        let success_arm = arms.iter().find(|arm| arm.variant == "Split").unwrap();
+        let [left_name, right_name] = success_arm.bindings.as_deref().unwrap() else {
             unreachable!()
         };
         self.scopes.push(BTreeMap::new());
@@ -1094,7 +1088,7 @@ impl<'a, 'm> FunctionIr<'a, 'm> {
         self.label(failure);
         let failure_arm = arms
             .iter()
-            .find(|arm| arm.patterns[0].variant == "OutOfBounds")
+            .find(|arm| arm.variant == "OutOfBounds")
             .unwrap();
         let no = self.block(&failure_arm.body);
         if no {

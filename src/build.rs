@@ -767,7 +767,7 @@ fn read['r, T: Copy](view: &'r T) -> T {
     }
 
     #[test]
-    fn runs_short_circuit_and_grouped_match_in_native_builds() {
+    fn runs_short_circuit_and_match_in_native_builds() {
         if let Err(error) = Command::new("clang").arg("--version").output() {
             assert_eq!(error.kind(), ErrorKind::NotFound);
             return;
@@ -785,7 +785,8 @@ fn mark['r](count: &'r mut u32) -> bool {
 
 fn score(tag: Tag) -> u32 {
     match tag {
-        .First, .Second { return 20u32; }
+        .First { return 20u32; }
+        .Second { return 20u32; }
         .Other(value) { return value; }
     }
 }

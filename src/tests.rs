@@ -268,24 +268,12 @@ fn checks_value_branches_and_short_circuit_paths() {
 }
 
 #[test]
-fn checks_each_pattern_in_a_grouped_match_arm() {
-    let declaration = "enum Status { Value(u8), Eof, Error }";
-    let program = |arms| format!("{declaration} fn f(s: Status) -> u8 {{ match s {{ {arms} }} }}");
-    accept(&program(
-        ".Value(n) { return n; } .Eof, .Error { return 0u8; }",
-    ));
+fn rejects_comma_separated_match_patterns() {
     reject(
-        &program(".Value(n) { return n; } .Eof, .Eof { return 0u8; }"),
-        "T004",
-        ".Eof",
+        "enum Status { Eof, Error } fn f(s: Status) -> u8 { match s { .Eof, .Error { return 0u8; } } }",
+        "S001",
+        ",",
     );
-    reject(
-        &program(".Value(n), .Eof { return 1u8; } .Error { return 0u8; }"),
-        "T004",
-        ".Value(n)",
-    );
-    let arms = ".Eof, .Error { return 0u8; }";
-    reject(&program(arms), "T004", &format!("match s {{ {arms} }}"));
 }
 
 #[test]

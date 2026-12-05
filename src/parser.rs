@@ -572,19 +572,6 @@ impl<'a> Parser<'a> {
 
     fn match_arm(&mut self) -> Option<MatchArm> {
         let start = self.span();
-        let mut patterns = vec![self.match_pattern()?];
-        while self.eat(TokenKind::Symbol(',')) {
-            patterns.push(self.match_pattern()?);
-        }
-        Some(MatchArm {
-            patterns,
-            body: self.block()?,
-            span: self.since(start),
-        })
-    }
-
-    fn match_pattern(&mut self) -> Option<MatchPattern> {
-        let start = self.span();
         self.symbol('.')?;
         let variant = self.ident()?;
         let bindings = if self.eat(TokenKind::Symbol('(')) {
@@ -592,9 +579,10 @@ impl<'a> Parser<'a> {
         } else {
             None
         };
-        Some(MatchPattern {
+        Some(MatchArm {
             variant,
             bindings,
+            body: self.block()?,
             span: self.since(start),
         })
     }

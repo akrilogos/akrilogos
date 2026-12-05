@@ -879,38 +879,20 @@ impl FunctionCheck<'_> {
         let mut seen = BTreeSet::new();
         let mut flow = Flow::default();
         for arm in arms {
-            let grouped = arm.patterns.len() > 1;
             let mut branch = env.clone();
-            for pattern in &arm.patterns {
-                let pattern_span = if grouped { pattern.span } else { arm.span };
-                let Some(variant) = decl
-                    .variants
-                    .iter()
-                    .find(|variant| variant.name == pattern.variant)
-                else {
-                    self.error(
-                        pattern_span,
-                        "T004",
-                        format!("unknown variant `{ty}::{}`", pattern.variant),
-                    );
-                    continue;
-                };
+            if let Some(variant) = decl
+                .variants
+                .iter()
+                .find(|variant| variant.name == arm.variant)
+            {
                 if !seen.insert(&variant.name) {
                     self.error(
-                        pattern_span,
+                        arm.span,
                         "T004",
-                        format!("duplicate match arm `{ty}::{}`", pattern.variant),
+                        format!("duplicate match arm `{ty}::{}`", arm.variant),
                     );
                 }
-                if grouped && (variant.payload.is_some() || pattern.bindings.is_some()) {
-                    self.error(
-                        pattern_span,
-                        "T004",
-                        "grouped match patterns require variants without payloads",
-                    );
-                    continue;
-                }
-                match (&variant.payload, pattern.bindings.as_deref()) {
+                match (&variant.payload, arm.bindings.as_deref()) {
                     (Some(ty), Some([binding])) if !env.bindings.contains_key(binding) => {
                         branch.depth += 1;
                         Self::bind(
@@ -925,21 +907,19 @@ impl FunctionCheck<'_> {
                         branch.depth -= 1;
                     }
                     (Some(_), Some([binding])) => {
-                        self.error(
-                            pattern_span,
-                            "N001",
-                            format!("duplicate binding `{binding}`"),
-                        );
+                        self.error(arm.span, "N001", format!("duplicate binding `{binding}`"));
                     }
                     (Some(_), _) | (None, Some(_)) => {
-                        self.error(
-                            pattern_span,
-                            "T004",
-                            "pattern must match the variant payload",
-                        );
+                        self.error(arm.span, "T004", "pattern must match the variant payload");
                     }
                     (None, None) => {}
                 }
+            } else {
+                self.error(
+                    arm.span,
+                    "T004",
+                    format!("unknown variant `{ty}::{}`", arm.variant),
+                );
             }
             self.merge_arm(&mut flow, arm, branch, loop_depth, reachable);
         }
@@ -986,11 +966,7 @@ impl FunctionCheck<'_> {
         let mut flow = Flow::default();
         for arm in arms {
             let mut branch = env.clone();
-            let [pattern] = arm.patterns.as_slice() else {
-                self.error(arm.span, "T004", "split arms require a single pattern");
-                continue;
-            };
-            match (pattern.variant.as_str(), pattern.bindings.as_deref()) {
+            match (arm.variant.as_str(), arm.bindings.as_deref()) {
                 ("Split", Some([left, right])) if left != right => {
                     if let Some(source) = &source {
                         // The split consumes one permission and partitions it. Both
@@ -1028,11 +1004,11 @@ impl FunctionCheck<'_> {
                     continue;
                 }
             }
-            if !seen.insert(pattern.variant.as_str()) {
+            if !seen.insert(arm.variant.as_str()) {
                 self.error(
                     arm.span,
                     "T004",
-                    format!("duplicate split arm `{}`", pattern.variant),
+                    format!("duplicate split arm `{}`", arm.variant),
                 );
             }
             if source.is_some() {

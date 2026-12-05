@@ -185,15 +185,9 @@ pub enum Stmt {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct MatchArm {
-    pub patterns: Vec<MatchPattern>,
-    pub body: Block,
-    pub span: Span,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub struct MatchPattern {
     pub variant: String,
     pub bindings: Option<Vec<String>>,
+    pub body: Block,
     pub span: Span,
 }
 

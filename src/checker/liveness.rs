@@ -88,12 +88,7 @@ impl<'a> Liveness<'a> {
                     let after_match = std::mem::take(&mut live);
                     for arm in arms {
                         let mut before_arm = self.block(&arm.body, after_match.clone(), targets);
-                        for binding in arm
-                            .patterns
-                            .iter()
-                            .filter_map(|pattern| pattern.bindings.as_ref())
-                            .flatten()
-                        {
+                        for binding in arm.bindings.iter().flatten() {
                             before_arm.remove(binding.as_str());
                         }
                         merge_uses(&mut live, before_arm);

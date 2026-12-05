@@ -46,7 +46,7 @@ statement   = ( "let" | "var" ) ident [ ":" type ] "=" expr ";"
             | "loop" block | "while" expr block | "region" lifetime block
             | "comptime" "for" ident "in" integer_literal ".." integer_literal block ;
 if_stmt     = "if" expr block [ "else" ( block | if_stmt ) ] ;
-match_arm   = match_pattern { "," match_pattern } block ;
+match_arm   = match_pattern block ;
 match_pattern = "." ident [ "(" ident { "," ident } [ "," ] ")" ] ;
 expr        = conjunction { "or" conjunction } ;
 conjunction = unary { "and" unary } ;
@@ -193,11 +193,11 @@ The standard library's generic containers retain type arguments in owned and bor
 
 An enum has at least one variant, and variant names are unique within the enum. A variant can carry one `bool` or unsigned integer. Use `Type::Variant` to construct a value without a payload or `Type::Variant(expression)` to construct a value with a payload. Enum identity comes from its declaration, even when enums in different modules have identical names and variants. To name a public enum outside its defining module, import it explicitly. Write `.Variant` or `.Variant(binding)` in a match arm. The type of the matched expression determines the enum.
 
-`match` evaluates the expression once and executes one block based on the variant. Each variant must appear exactly once. A branch may list multiple variants without payloads, as in `.Eof, .IoError { return 0u32; }`. The listed variants share one body, and each variant counts separately for duplicate and exhaustiveness checks. An arm with a payload introduces a binding inside the block that cannot be reassigned. Every arm is subject to the usual control flow, borrowing, and resource checks. The prototype supports passing and copying enums by value. Enum payloads are limited to scalars. Generic arguments, references, and C imports each retain their currently supported set of types.
+`match` evaluates the expression once and executes one block based on the variant. Each variant must appear in its own branch exactly once. An arm with a payload introduces a binding inside the block that cannot be reassigned. Every arm is subject to the usual control flow, borrowing, and resource checks. The prototype supports passing and copying enums by value. Enum payloads are limited to scalars. Generic arguments, references, and C imports each retain their currently supported set of types.
 
 A `match split_bytes_mut(move(view), at)` has one `.Split(left, right)` arm and one `.OutOfBounds` arm in either order. `view_len`, `load_byte`, and `store_byte` take a binding name as their first argument. `view_bytes_mut['r]` uses ordinary call syntax. [Mutable byte views](mutable-byte-views.md)
 
-In older source files, replace `Type::Variant` with `.Variant` in match arms. Prefix the split patterns `Split(left, right)` and `OutOfBounds` with a dot.
+In older source files, replace `Type::Variant` with `.Variant` in match arms. Prefix the split patterns `Split(left, right)` and `OutOfBounds` with a dot. Split comma-separated patterns into separate arms with the same body.
 
 ```ak
 enum ReadStatus {
