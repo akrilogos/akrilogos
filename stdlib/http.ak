@@ -6,34 +6,34 @@ pub enum HttpResult {
 pub enum HttpVersion { Unset, Http10, Http11 }
 
 fn http_result(status: u32) -> HttpResult {
-    if primitive_eq_u32(status, 0u32) {
+    if primitive_eq_u32(status, 0) {
         return HttpResult::Complete;
     }
-    if primitive_eq_u32(status, 1u32) {
+    if primitive_eq_u32(status, 1) {
         return HttpResult::InvalidMessage;
     }
-    if primitive_eq_u32(status, 2u32) {
+    if primitive_eq_u32(status, 2) {
         return HttpResult::Truncated;
     }
-    if primitive_eq_u32(status, 3u32) {
+    if primitive_eq_u32(status, 3) {
         return HttpResult::HeadTooLarge;
     }
-    if primitive_eq_u32(status, 4u32) {
+    if primitive_eq_u32(status, 4) {
         return HttpResult::BodyTooLarge;
     }
-    if primitive_eq_u32(status, 5u32) {
+    if primitive_eq_u32(status, 5) {
         return HttpResult::Unsupported;
     }
-    if primitive_eq_u32(status, 6u32) {
+    if primitive_eq_u32(status, 6) {
         return HttpResult::AllocationFailed;
     }
-    if primitive_eq_u32(status, 7u32) {
+    if primitive_eq_u32(status, 7) {
         return HttpResult::NotFound;
     }
-    if primitive_eq_u32(status, 8u32) {
+    if primitive_eq_u32(status, 8) {
         return HttpResult::InvalidState;
     }
-    if primitive_eq_u32(status, 9u32) {
+    if primitive_eq_u32(status, 9) {
         return HttpResult::IoError;
     }
     return HttpResult::ResolutionFailed;
@@ -82,10 +82,10 @@ extern "c" fn ak_std_http_version['h](head: &'h HttpHead) -> u32 effects(foreign
 
 pub fn version['h](head: &'h HttpHead) -> HttpVersion effects(foreign) {
     let code = unsafe { ak_std_http_version(head) };
-    if primitive_eq_u32(code, 11u32) {
+    if primitive_eq_u32(code, 11) {
         return HttpVersion::Http11;
     }
-    if primitive_eq_u32(code, 10u32) {
+    if primitive_eq_u32(code, 10) {
         return HttpVersion::Http10;
     } else {
         return HttpVersion::Unset;
@@ -101,19 +101,19 @@ pub fn status['h](head: &'h HttpHead) -> u32 effects(foreign) {
 extern "c" fn ak_std_http_append_start_field['h, 'o, 'a](head: &'h HttpHead, field: u32, output: &'o mut ByteBuffer, allocator: &'a Allocator) -> u32 effects(allocate, foreign);
 
 pub fn append_method['h, 'o, 'a](head: &'h HttpHead, output: &'o mut ByteBuffer, allocator: &'a Allocator) -> HttpResult effects(allocate, foreign) {
-    return http_result(unsafe { ak_std_http_append_start_field(head, 0u32, move(output), allocator) });
+    return http_result(unsafe { ak_std_http_append_start_field(head, 0, move(output), allocator) });
 }
 
 pub fn append_target['h, 'o, 'a](head: &'h HttpHead, output: &'o mut ByteBuffer, allocator: &'a Allocator) -> HttpResult effects(allocate, foreign) {
-    return http_result(unsafe { ak_std_http_append_start_field(head, 1u32, move(output), allocator) });
+    return http_result(unsafe { ak_std_http_append_start_field(head, 1, move(output), allocator) });
 }
 
 pub fn append_reason['h, 'o, 'a](head: &'h HttpHead, output: &'o mut ByteBuffer, allocator: &'a Allocator) -> HttpResult effects(allocate, foreign) {
-    return http_result(unsafe { ak_std_http_append_start_field(head, 2u32, move(output), allocator) });
+    return http_result(unsafe { ak_std_http_append_start_field(head, 2, move(output), allocator) });
 }
 
 pub fn append_head_bytes['h, 'o, 'a](head: &'h HttpHead, output: &'o mut ByteBuffer, allocator: &'a Allocator) -> HttpResult effects(allocate, foreign) {
-    return http_result(unsafe { ak_std_http_append_start_field(head, 3u32, move(output), allocator) });
+    return http_result(unsafe { ak_std_http_append_start_field(head, 3, move(output), allocator) });
 }
 
 extern "c" fn ak_std_http_append_header['h, 'o, 'a](head: &'h HttpHead, name: Str, occurrence: u32, output: &'o mut ByteBuffer, allocator: &'a Allocator) -> u32 effects(allocate, foreign);
@@ -123,21 +123,17 @@ pub fn append_header['h, 'o, 'a](head: &'h HttpHead, name: Str, occurrence: u32,
 }
 
 fn flag(value: bool) -> u32 {
-    if value {
-        return 1u32;
-    } else {
-        return 0u32;
-    }
+    return if value { 1 } else { 0 };
 }
 
 extern "c" fn ak_std_http_parse['i, 'h, 'b, 'a](input: &'i ByteBuffer, response: u32, head_only: u32, head: &'h mut HttpHead, body: &'b mut ByteBuffer, allocator: &'a Allocator, limit: u32) -> u32 effects(allocate, foreign);
 
 pub fn parse_request['i, 'h, 'b, 'a](input: &'i ByteBuffer, head: &'h mut HttpHead, body: &'b mut ByteBuffer, allocator: &'a Allocator, limit: u32) -> HttpResult effects(allocate, foreign) {
-    return http_result(unsafe { ak_std_http_parse(input, 0u32, 0u32, move(head), move(body), allocator, limit) });
+    return http_result(unsafe { ak_std_http_parse(input, 0, 0, move(head), move(body), allocator, limit) });
 }
 
 pub fn parse_response['i, 'h, 'b, 'a](input: &'i ByteBuffer, head_only: bool, head: &'h mut HttpHead, body: &'b mut ByteBuffer, allocator: &'a Allocator, limit: u32) -> HttpResult effects(allocate, foreign) {
-    return http_result(unsafe { ak_std_http_parse(input, 1u32, flag(head_only), move(head), move(body), allocator, limit) });
+    return http_result(unsafe { ak_std_http_parse(input, 1, flag(head_only), move(head), move(body), allocator, limit) });
 }
 
 extern "c" fn ak_std_http_format_request['o, 'a, 'b](output: &'o mut ByteBuffer, allocator: &'a Allocator, method: Str, target: Str, host: Str, headers: Str, body: &'b ByteBuffer) -> u32 effects(allocate, foreign);

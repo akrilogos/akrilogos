@@ -10,16 +10,16 @@ fn add_halves['r](view: &'r mut [u8], at: u32) -> bool {
         }
         .Split(left, right) {
             let length = view_len(left);
-            if eq_u32(length, view_len(right)) {} else {
+            if !eq_u32(length, view_len(right)) {
                 return false;
             }
-            var index = 0u32;
+            var index = 0;
             while lt_u32(index, length) {
                 match load_byte(left, index) {
                     .Byte(a) {
                         match load_byte(right, index) {
                             .Byte(b) {
-                                if store_byte(left, index, wrapping_add_u8(a, b)) {} else {
+                                if !store_byte(left, index, wrapping_add_u8(a, b)) {
                                     return false;
                                 }
                             }
@@ -32,7 +32,7 @@ fn add_halves['r](view: &'r mut [u8], at: u32) -> bool {
                         return false;
                     }
                 }
-                index = wrapping_add_u32(index, 1u32);
+                index = wrapping_add_u32(index, 1);
             }
             return true;
         }

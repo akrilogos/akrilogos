@@ -7,9 +7,5 @@ fn main(output: own Stdout) -> u32 effects(block, foreign, io, nondeterministic)
         printed = println_to(borrow['out](output), "Hello, World!");
     }
     release_stdout(move(output));
-    if printed {
-        return 0u32;
-    } else {
-        return 1u32;
-    }
+    return if printed { 0 } else { 1 };
 }

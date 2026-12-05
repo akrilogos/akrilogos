@@ -14,15 +14,15 @@ pub fn empty_thread() -> own Thread effects(foreign) {
 }
 
 pub fn spawn['t, 'a](thread: &'t mut Thread, allocator: &'a Allocator, entry: ThreadEntry, input: u32) -> SpawnThread effects(allocate, foreign, nondeterministic, spawn) {
-    return spawn_with_stack(move(thread), allocator, entry, input, 0usize);
+    return spawn_with_stack(move(thread), allocator, entry, input, 0);
 }
 
 pub fn spawn_with_stack['t, 'a](thread: &'t mut Thread, allocator: &'a Allocator, entry: ThreadEntry, input: u32, stack_size: usize) -> SpawnThread effects(allocate, foreign, nondeterministic, spawn) {
     let status = unsafe { ak_std_spawn_thread(move(thread), allocator, entry, input, stack_size) };
-    if primitive_eq_u32(status, 0u32) {
+    if primitive_eq_u32(status, 0) {
         return SpawnThread::Started;
     }
-    if primitive_eq_u32(status, 4294967295u32) {
+    if primitive_eq_u32(status, 4294967295) {
         return SpawnThread::AlreadyRunning;
     }
     return SpawnThread::Failed(status);
@@ -30,25 +30,25 @@ pub fn spawn_with_stack['t, 'a](thread: &'t mut Thread, allocator: &'a Allocator
 
 pub fn detach['t](thread: &'t mut Thread) -> DetachThread effects(foreign, nondeterministic, release) {
     let status = unsafe { ak_std_detach_thread(move(thread)) };
-    if primitive_eq_u32(status, 0u32) {
+    if primitive_eq_u32(status, 0) {
         return DetachThread::Detached;
     }
-    if primitive_eq_u32(status, 4294967295u32) {
+    if primitive_eq_u32(status, 4294967295) {
         return DetachThread::Empty;
     }
     return DetachThread::Failed(status);
 }
 
 pub fn join(thread: own Thread) -> ThreadExit effects(block, foreign, nondeterministic, release, sync) {
-    var status = 0u32;
-    var output = 0u32;
+    var status = 0;
+    var output = 0;
     region 'out {
         status = unsafe { ak_std_join_thread(move(thread), borrow_mut['out](output)) };
     }
-    if primitive_eq_u32(status, 0u32) {
+    if primitive_eq_u32(status, 0) {
         return ThreadExit::Empty;
     }
-    if primitive_eq_u32(status, 1u32) {
+    if primitive_eq_u32(status, 1) {
         return ThreadExit::Returned(output);
     }
     return ThreadExit::Failed(output);

@@ -5,17 +5,17 @@ extern "c" fn ak_std_compress['d, 'a, 's](destination: &'d mut ByteBuffer, alloc
 extern "c" fn ak_std_decompress['d, 'a, 's](destination: &'d mut ByteBuffer, allocator: &'a Allocator, source: &'s ByteBuffer, offset: u32, count: u32, format: u32, limit: u32) -> u32 effects(allocate, foreign);
 
 fn result(status: u32) -> Result {
-    if primitive_eq_u32(status, 0u32) { return Result::Complete; }
-    if primitive_eq_u32(status, 1u32) { return Result::InvalidRange; }
-    if primitive_eq_u32(status, 2u32) { return Result::InvalidData; }
-    if primitive_eq_u32(status, 3u32) { return Result::LimitExceeded; } else { return Result::AllocationFailed; }
+    if primitive_eq_u32(status, 0) { return Result::Complete; }
+    if primitive_eq_u32(status, 1) { return Result::InvalidRange; }
+    if primitive_eq_u32(status, 2) { return Result::InvalidData; }
+    if primitive_eq_u32(status, 3) { return Result::LimitExceeded; } else { return Result::AllocationFailed; }
 }
 
 fn format_code(format: Format) -> u32 {
     match format {
-        .Zlib { return 0u32; }
-        .Deflate { return 1u32; }
-        .Gzip { return 2u32; }
+        .Zlib { return 0; }
+        .Deflate { return 1; }
+        .Gzip { return 2; }
     }
 }
 

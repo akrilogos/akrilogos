@@ -23,22 +23,22 @@ pub fn empty_file() -> own File effects(foreign) {
 }
 
 fn open_result(status: u32) -> OpenFile {
-    if primitive_eq_u32(status, 0u32) {
+    if primitive_eq_u32(status, 0) {
         return OpenFile::Opened;
     }
-    if primitive_eq_u32(status, 1u32) {
+    if primitive_eq_u32(status, 1) {
         return OpenFile::AlreadyOpen;
     }
-    if primitive_eq_u32(status, 2u32) {
+    if primitive_eq_u32(status, 2) {
         return OpenFile::InvalidPath;
     }
-    if primitive_eq_u32(status, 3u32) {
+    if primitive_eq_u32(status, 3) {
         return OpenFile::NotFound;
     }
-    if primitive_eq_u32(status, 4u32) {
+    if primitive_eq_u32(status, 4) {
         return OpenFile::PermissionDenied;
     }
-    if primitive_eq_u32(status, 5u32) {
+    if primitive_eq_u32(status, 5) {
         return OpenFile::AllocationFailed;
     } else {
         return OpenFile::IoError;
@@ -54,42 +54,42 @@ pub fn open_write['f, 'p](file: &'f mut File, path: &'p ByteBuffer) -> OpenFile 
 }
 
 pub fn close_file(file: own File) -> bool effects(block, foreign, io, nondeterministic, release) {
-    return primitive_eq_u32(unsafe { ak_std_close_file(move(file)) }, 0u32);
+    return primitive_eq_u32(unsafe { ak_std_close_file(move(file)) }, 0);
 }
 
 pub fn write_file_bytes['f, 'b](file: &'f mut File, buffer: &'b ByteBuffer, offset: u32, count: u32) -> WriteFileBytes effects(block, foreign, io, nondeterministic) {
-    var written = 0u32;
-    var status = 0u32;
+    var written = 0;
+    var status = 0;
     region 'out {
         status = unsafe { ak_std_write_file_bytes(move(file), buffer, offset, count, borrow_mut['out](written)) };
     }
-    if primitive_eq_u32(status, 0u32) {
+    if primitive_eq_u32(status, 0) {
         return WriteFileBytes::Complete;
     }
-    if primitive_eq_u32(status, 1u32) {
+    if primitive_eq_u32(status, 1) {
         return WriteFileBytes::ShortWrite(written);
     }
-    if primitive_eq_u32(status, 2u32) {
+    if primitive_eq_u32(status, 2) {
         return WriteFileBytes::OutOfBounds;
     }
     return WriteFileBytes::NotWritable;
 }
 
 pub fn flush_file['f](file: &'f mut File) -> bool effects(block, foreign, io, nondeterministic) {
-    return primitive_eq_u32(unsafe { ak_std_flush_file(move(file)) }, 0u32);
+    return primitive_eq_u32(unsafe { ak_std_flush_file(move(file)) }, 0);
 }
 
 fn seek_result(status: u32) -> SeekFile {
-    if primitive_eq_u32(status, 0u32) {
+    if primitive_eq_u32(status, 0) {
         return SeekFile::Complete;
     }
-    if primitive_eq_u32(status, 1u32) {
+    if primitive_eq_u32(status, 1) {
         return SeekFile::NotOpen;
     }
-    if primitive_eq_u32(status, 2u32) {
+    if primitive_eq_u32(status, 2) {
         return SeekFile::NotSeekable;
     }
-    if primitive_eq_u32(status, 3u32) {
+    if primitive_eq_u32(status, 3) {
         return SeekFile::OutOfRange;
     } else {
         return SeekFile::IoError;
@@ -97,16 +97,16 @@ fn seek_result(status: u32) -> SeekFile {
 }
 
 pub fn seek_file_to['f](file: &'f mut File, offset: u64) -> SeekFile effects(block, foreign, io, nondeterministic) {
-    return seek_result(unsafe { ak_std_seek_file(move(file), offset, 0u32) });
+    return seek_result(unsafe { ak_std_seek_file(move(file), offset, 0) });
 }
 
 pub fn seek_file_from_end['f](file: &'f mut File, distance: u64) -> SeekFile effects(block, foreign, io, nondeterministic) {
-    return seek_result(unsafe { ak_std_seek_file(move(file), distance, 1u32) });
+    return seek_result(unsafe { ak_std_seek_file(move(file), distance, 1) });
 }
 
 pub fn file_position['f](file: &'f mut File) -> FilePosition effects(block, foreign, io, nondeterministic) {
     var offset = 0u64;
-    var status = 0u32;
+    var status = 0;
     region 'out {
         status = unsafe { ak_std_file_position(move(file), borrow_mut['out](offset)) };
     }
@@ -121,16 +121,16 @@ pub fn file_position['f](file: &'f mut File) -> FilePosition effects(block, fore
 
 pub fn read_file_bytes['s, 'b, 'a](file: &'s mut File, buffer: &'b mut ByteBuffer, allocator: &'a Allocator, count: u32) -> ReadBytes effects(allocate, block, foreign, io, nondeterministic) {
     let status = unsafe { ak_std_read_file_bytes(move(file), move(buffer), allocator, count) };
-    if primitive_eq_u32(status, 0u32) {
+    if primitive_eq_u32(status, 0) {
         return ReadBytes::Complete;
     }
-    if primitive_eq_u32(status, 1u32) {
+    if primitive_eq_u32(status, 1) {
         return ReadBytes::IoError;
     }
-    if primitive_eq_u32(status, 2u32) {
+    if primitive_eq_u32(status, 2) {
         return ReadBytes::LimitExceeded;
     }
-    if primitive_eq_u32(status, 3u32) {
+    if primitive_eq_u32(status, 3) {
         return ReadBytes::AllocationFailed;
     }
     return ReadBytes::Eof;
@@ -138,13 +138,13 @@ pub fn read_file_bytes['s, 'b, 'a](file: &'s mut File, buffer: &'b mut ByteBuffe
 
 pub fn read_file_to_end['s, 'b, 'a](file: &'s mut File, buffer: &'b mut ByteBuffer, allocator: &'a Allocator, limit: u32) -> ReadToEnd effects(allocate, block, foreign, io, nondeterministic) {
     let status = unsafe { ak_std_read_file_to_end(move(file), move(buffer), allocator, limit) };
-    if primitive_eq_u32(status, 0u32) {
+    if primitive_eq_u32(status, 0) {
         return ReadToEnd::Complete;
     }
-    if primitive_eq_u32(status, 1u32) {
+    if primitive_eq_u32(status, 1) {
         return ReadToEnd::IoError;
     }
-    if primitive_eq_u32(status, 2u32) {
+    if primitive_eq_u32(status, 2) {
         return ReadToEnd::LimitExceeded;
     }
     return ReadToEnd::AllocationFailed;

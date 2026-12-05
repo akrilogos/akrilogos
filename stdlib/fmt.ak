@@ -6,20 +6,20 @@ extern "c" fn ak_std_append_u64['b, 'a](buffer: &'b mut ByteBuffer, allocator: &
 
 pub fn parse_u64['b](buffer: &'b ByteBuffer, offset: u32, count: u32, base: u32) -> ParseU64 effects(foreign) {
     var value = 0u64;
-    var status = 0u32;
+    var status = 0;
     region 'out {
         status = unsafe { ak_std_parse_u64(buffer, offset, count, base, borrow_mut['out](value)) };
     }
-    if primitive_eq_u32(status, 0u32) {
+    if primitive_eq_u32(status, 0) {
         return ParseU64::Value(value);
     }
-    if primitive_eq_u32(status, 1u32) {
+    if primitive_eq_u32(status, 1) {
         return ParseU64::OutOfBounds;
     }
-    if primitive_eq_u32(status, 2u32) {
+    if primitive_eq_u32(status, 2) {
         return ParseU64::InvalidBase;
     }
-    if primitive_eq_u32(status, 3u32) {
+    if primitive_eq_u32(status, 3) {
         return ParseU64::InvalidDigit;
     } else {
         return ParseU64::Overflow;
@@ -28,13 +28,13 @@ pub fn parse_u64['b](buffer: &'b ByteBuffer, offset: u32, count: u32, base: u32)
 
 pub fn append_u64['b, 'a](buffer: &'b mut ByteBuffer, allocator: &'a Allocator, value: u64, base: u32) -> AppendU64 effects(allocate, foreign) {
     let status = unsafe { ak_std_append_u64(move(buffer), allocator, value, base) };
-    if primitive_eq_u32(status, 0u32) {
+    if primitive_eq_u32(status, 0) {
         return AppendU64::Complete;
     }
-    if primitive_eq_u32(status, 1u32) {
+    if primitive_eq_u32(status, 1) {
         return AppendU64::InvalidBase;
     }
-    if primitive_eq_u32(status, 2u32) {
+    if primitive_eq_u32(status, 2) {
         return AppendU64::LimitExceeded;
     } else {
         return AppendU64::AllocationFailed;

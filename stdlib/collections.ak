@@ -45,24 +45,24 @@ pub fn array_list_lower_bound['l, T: Copy](list: &'l ArrayList[T], value: T) -> 
 }
 
 pub fn array_list_reserve['l, 'a, T: Copy](list: &'l mut ArrayList[T], allocator: &'a Allocator, capacity: u32) -> bool effects(allocate, foreign) {
-    return primitive_eq_u32(unsafe { ak_std_array_list_reserve(move(list), allocator, capacity) }, 0u32);
+    return primitive_eq_u32(unsafe { ak_std_array_list_reserve(move(list), allocator, capacity) }, 0);
 }
 
 pub fn array_list_append['l, 'a, T: Copy](list: &'l mut ArrayList[T], allocator: &'a Allocator, value: T) -> bool effects(allocate, foreign) {
-    return primitive_eq_u32(unsafe { ak_std_array_list_append(move(list), allocator, primitive_pack_scalar[T](value)) }, 0u32);
+    return primitive_eq_u32(unsafe { ak_std_array_list_append(move(list), allocator, primitive_pack_scalar[T](value)) }, 0);
 }
 
 pub fn array_list_insert['l, 'a, T: Copy](list: &'l mut ArrayList[T], allocator: &'a Allocator, index: u32, value: T) -> bool effects(allocate, foreign) {
-    return primitive_eq_u32(unsafe { ak_std_array_list_insert(move(list), allocator, index, primitive_pack_scalar[T](value)) }, 0u32);
+    return primitive_eq_u32(unsafe { ak_std_array_list_insert(move(list), allocator, index, primitive_pack_scalar[T](value)) }, 0);
 }
 
 pub fn array_list_get['l, 'o, T: Copy](list: &'l ArrayList[T], index: u32, output: &'o mut T) -> bool effects(foreign) {
     var raw_output = 0u64;
-    var status = 0u32;
+    var status = 0;
     region 'out {
         status = unsafe { ak_std_array_list_get(list, index, borrow_mut['out](raw_output)) };
     }
-    if primitive_eq_u32(status, 0u32) {
+    if primitive_eq_u32(status, 0) {
         *output = primitive_unpack_scalar[T](raw_output);
         return true;
     } else {
@@ -72,11 +72,11 @@ pub fn array_list_get['l, 'o, T: Copy](list: &'l ArrayList[T], index: u32, outpu
 
 pub fn array_list_pop['l, 'o, T: Copy](list: &'l mut ArrayList[T], output: &'o mut T) -> bool effects(foreign) {
     var raw_output = 0u64;
-    var status = 0u32;
+    var status = 0;
     region 'out {
         status = unsafe { ak_std_array_list_pop(move(list), borrow_mut['out](raw_output)) };
     }
-    if primitive_eq_u32(status, 0u32) {
+    if primitive_eq_u32(status, 0) {
         *output = primitive_unpack_scalar[T](raw_output);
         return true;
     } else {
@@ -86,11 +86,11 @@ pub fn array_list_pop['l, 'o, T: Copy](list: &'l mut ArrayList[T], output: &'o m
 
 pub fn array_list_ordered_remove['l, 'o, T: Copy](list: &'l mut ArrayList[T], index: u32, output: &'o mut T) -> bool effects(foreign) {
     var raw_output = 0u64;
-    var status = 0u32;
+    var status = 0;
     region 'out {
         status = unsafe { ak_std_array_list_ordered_remove(move(list), index, borrow_mut['out](raw_output)) };
     }
-    if primitive_eq_u32(status, 0u32) {
+    if primitive_eq_u32(status, 0) {
         *output = primitive_unpack_scalar[T](raw_output);
         return true;
     } else {
@@ -121,20 +121,20 @@ pub fn hash_map_len['m, K: Copy, V: Copy](map: &'m HashMap[K, V]) -> u32 effects
 }
 
 pub fn hash_map_reserve['m, 'a, K: Copy, V: Copy](map: &'m mut HashMap[K, V], allocator: &'a Allocator, capacity: u32) -> bool effects(allocate, foreign) {
-    return primitive_eq_u32(unsafe { ak_std_hash_map_reserve(move(map), allocator, capacity) }, 0u32);
+    return primitive_eq_u32(unsafe { ak_std_hash_map_reserve(move(map), allocator, capacity) }, 0);
 }
 
 pub fn hash_map_put['m, 'a, K: Copy, V: Copy](map: &'m mut HashMap[K, V], allocator: &'a Allocator, key: K, value: V) -> bool effects(allocate, foreign) {
-    return primitive_eq_u32(unsafe { ak_std_hash_map_put(move(map), allocator, primitive_pack_scalar[K](key), primitive_pack_scalar[V](value)) }, 0u32);
+    return primitive_eq_u32(unsafe { ak_std_hash_map_put(move(map), allocator, primitive_pack_scalar[K](key), primitive_pack_scalar[V](value)) }, 0);
 }
 
 pub fn hash_map_get['m, 'o, K: Copy, V: Copy](map: &'m HashMap[K, V], key: K, output: &'o mut V) -> bool effects(foreign) {
     var raw_output = 0u64;
-    var status = 0u32;
+    var status = 0;
     region 'out {
         status = unsafe { ak_std_hash_map_get(map, primitive_pack_scalar[K](key), borrow_mut['out](raw_output)) };
     }
-    if primitive_eq_u32(status, 0u32) {
+    if primitive_eq_u32(status, 0) {
         *output = primitive_unpack_scalar[V](raw_output);
         return true;
     } else {
@@ -143,17 +143,17 @@ pub fn hash_map_get['m, 'o, K: Copy, V: Copy](map: &'m HashMap[K, V], key: K, ou
 }
 
 pub fn hash_map_remove['m, K: Copy, V: Copy](map: &'m mut HashMap[K, V], key: K) -> bool effects(foreign) {
-    return primitive_eq_u32(unsafe { ak_std_hash_map_remove(move(map), primitive_pack_scalar[K](key)) }, 0u32);
+    return primitive_eq_u32(unsafe { ak_std_hash_map_remove(move(map), primitive_pack_scalar[K](key)) }, 0);
 }
 
 pub fn hash_map_next['m, 'c, 'k, 'v, K: Copy, V: Copy](map: &'m HashMap[K, V], cursor: &'c mut u32, key: &'k mut K, value: &'v mut V) -> bool effects(foreign) {
     var raw_key = 0u64;
     var raw_value = 0u64;
-    var status = 0u32;
+    var status = 0;
     region 'out {
         status = unsafe { ak_std_hash_map_next(map, move(cursor), borrow_mut['out](raw_key), borrow_mut['out](raw_value)) };
     }
-    if primitive_eq_u32(status, 0u32) {
+    if primitive_eq_u32(status, 0) {
         *key = primitive_unpack_scalar[K](raw_key);
         *value = primitive_unpack_scalar[V](raw_value);
         return true;
@@ -185,20 +185,20 @@ pub fn string_hash_map_len['m, V: Copy](map: &'m StringHashMap[V]) -> u32 effect
 }
 
 pub fn string_hash_map_reserve['m, 'a, V: Copy](map: &'m mut StringHashMap[V], allocator: &'a Allocator, capacity: u32) -> bool effects(allocate, foreign) {
-    return primitive_eq_u32(unsafe { ak_std_string_hash_map_reserve(move(map), allocator, capacity) }, 0u32);
+    return primitive_eq_u32(unsafe { ak_std_string_hash_map_reserve(move(map), allocator, capacity) }, 0);
 }
 
 pub fn string_hash_map_put['m, 'a, 'k, V: Copy](map: &'m mut StringHashMap[V], allocator: &'a Allocator, key: &'k ByteBuffer, value: V) -> bool effects(allocate, foreign) {
-    return primitive_eq_u32(unsafe { ak_std_string_hash_map_put(move(map), allocator, key, primitive_pack_scalar[V](value)) }, 0u32);
+    return primitive_eq_u32(unsafe { ak_std_string_hash_map_put(move(map), allocator, key, primitive_pack_scalar[V](value)) }, 0);
 }
 
 pub fn string_hash_map_get['m, 'k, 'o, V: Copy](map: &'m StringHashMap[V], key: &'k ByteBuffer, output: &'o mut V) -> bool effects(foreign) {
     var raw_output = 0u64;
-    var status = 0u32;
+    var status = 0;
     region 'out {
         status = unsafe { ak_std_string_hash_map_get(map, key, borrow_mut['out](raw_output)) };
     }
-    if primitive_eq_u32(status, 0u32) {
+    if primitive_eq_u32(status, 0) {
         *output = primitive_unpack_scalar[V](raw_output);
         return true;
     } else {
@@ -207,20 +207,20 @@ pub fn string_hash_map_get['m, 'k, 'o, V: Copy](map: &'m StringHashMap[V], key: 
 }
 
 pub fn string_hash_map_remove['m, 'k, V: Copy](map: &'m mut StringHashMap[V], key: &'k ByteBuffer) -> bool effects(foreign, release) {
-    return primitive_eq_u32(unsafe { ak_std_string_hash_map_remove(move(map), key) }, 0u32);
+    return primitive_eq_u32(unsafe { ak_std_string_hash_map_remove(move(map), key) }, 0);
 }
 
 pub fn string_hash_map_next['m, 'c, 'k, 'a, 'v, V: Copy](map: &'m StringHashMap[V], cursor: &'c mut u32, key: &'k mut ByteBuffer, allocator: &'a Allocator, value: &'v mut V) -> StringHashMapNext effects(allocate, foreign) {
     var raw_value = 0u64;
-    var status = 0u32;
+    var status = 0;
     region 'out {
         status = unsafe { ak_std_string_hash_map_next(map, move(cursor), move(key), allocator, borrow_mut['out](raw_value)) };
     }
-    if primitive_eq_u32(status, 0u32) {
+    if primitive_eq_u32(status, 0) {
         *value = primitive_unpack_scalar[V](raw_value);
         return StringHashMapNext::Entry;
     }
-    if primitive_eq_u32(status, 1u32) {
+    if primitive_eq_u32(status, 1) {
         return StringHashMapNext::End;
     } else {
         return StringHashMapNext::AllocationFailed;

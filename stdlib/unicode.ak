@@ -8,15 +8,15 @@ extern "c" fn ak_std_next_utf8['b, 'c, 'o](buffer: &'b ByteBuffer, cursor: &'c m
 extern "c" fn ak_std_append_utf8['b, 'a](buffer: &'b mut ByteBuffer, allocator: &'a Allocator, codepoint: u32) -> u32 effects(allocate, foreign);
 
 pub fn utf8_count['b](buffer: &'b ByteBuffer, offset: u32, count: u32) -> CountUtf8 effects(foreign) {
-    var output = 0u32;
-    var status = 0u32;
+    var output = 0;
+    var status = 0;
     region 'out {
         status = unsafe { ak_std_count_utf8(buffer, offset, count, borrow_mut['out](output)) };
     }
-    if primitive_eq_u32(status, 0u32) {
+    if primitive_eq_u32(status, 0) {
         return CountUtf8::Count(output);
     }
-    if primitive_eq_u32(status, 1u32) {
+    if primitive_eq_u32(status, 1) {
         return CountUtf8::OutOfBounds;
     } else {
         return CountUtf8::InvalidUtf8(output);
@@ -32,18 +32,18 @@ pub fn utf8_validate['b](buffer: &'b ByteBuffer, offset: u32, count: u32) -> Val
 }
 
 pub fn utf8_next['b, 'c](buffer: &'b ByteBuffer, cursor: &'c mut u32, end: u32) -> NextUtf8 effects(foreign) {
-    var output = 0u32;
-    var status = 0u32;
+    var output = 0;
+    var status = 0;
     region 'out {
         status = unsafe { ak_std_next_utf8(buffer, move(cursor), end, borrow_mut['out](output)) };
     }
-    if primitive_eq_u32(status, 0u32) {
+    if primitive_eq_u32(status, 0) {
         return NextUtf8::Codepoint(output);
     }
-    if primitive_eq_u32(status, 1u32) {
+    if primitive_eq_u32(status, 1) {
         return NextUtf8::End;
     }
-    if primitive_eq_u32(status, 2u32) {
+    if primitive_eq_u32(status, 2) {
         return NextUtf8::InvalidUtf8(output);
     } else {
         return NextUtf8::OutOfBounds;
@@ -52,13 +52,13 @@ pub fn utf8_next['b, 'c](buffer: &'b ByteBuffer, cursor: &'c mut u32, end: u32) 
 
 pub fn append_utf8['b, 'a](buffer: &'b mut ByteBuffer, allocator: &'a Allocator, codepoint: u32) -> AppendUtf8 effects(allocate, foreign) {
     let status = unsafe { ak_std_append_utf8(move(buffer), allocator, codepoint) };
-    if primitive_eq_u32(status, 0u32) {
+    if primitive_eq_u32(status, 0) {
         return AppendUtf8::Complete;
     }
-    if primitive_eq_u32(status, 1u32) {
+    if primitive_eq_u32(status, 1) {
         return AppendUtf8::InvalidCodepoint;
     }
-    if primitive_eq_u32(status, 2u32) {
+    if primitive_eq_u32(status, 2) {
         return AppendUtf8::LimitExceeded;
     } else {
         return AppendUtf8::AllocationFailed;

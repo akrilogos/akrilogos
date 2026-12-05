@@ -9,16 +9,16 @@ extern "c" fn ak_std_crypto_hmac_sha256['d, 'a, 's, 'k](destination: &'d mut Byt
 extern "c" fn ak_std_crypto_append_random['d, 'a](destination: &'d mut ByteBuffer, allocator: &'a Allocator, count: u32) -> u32 effects(allocate, block, foreign, io, nondeterministic);
 extern "c" fn ak_std_crypto_timing_safe_equal['l, 'r](left: &'l ByteBuffer, left_offset: u32, right: &'r ByteBuffer, right_offset: u32, count: u32) -> u32 effects(foreign);
 fn crypto_result(status: u32) -> CryptoResult {
-    if primitive_eq_u32(status, 0u32) {
+    if primitive_eq_u32(status, 0) {
         return CryptoResult::Complete;
     }
-    if primitive_eq_u32(status, 1u32) {
+    if primitive_eq_u32(status, 1) {
         return CryptoResult::OutOfBounds;
     }
-    if primitive_eq_u32(status, 2u32) {
+    if primitive_eq_u32(status, 2) {
         return CryptoResult::LimitExceeded;
     }
-    if primitive_eq_u32(status, 3u32) {
+    if primitive_eq_u32(status, 3) {
         return CryptoResult::AllocationFailed;
     } else {
         return CryptoResult::BackendError;
@@ -43,10 +43,10 @@ pub fn append_random['d, 'a](destination: &'d mut ByteBuffer, allocator: &'a All
 
 pub fn timing_safe_equal['l, 'r](left: &'l ByteBuffer, left_offset: u32, right: &'r ByteBuffer, right_offset: u32, count: u32) -> ByteRangeComparison effects(foreign) {
     let status = unsafe { ak_std_crypto_timing_safe_equal(left, left_offset, right, right_offset, count) };
-    if primitive_eq_u32(status, 0u32) {
+    if primitive_eq_u32(status, 0) {
         return ByteRangeComparison::Equal;
     }
-    if primitive_eq_u32(status, 1u32) {
+    if primitive_eq_u32(status, 1) {
         return ByteRangeComparison::NotEqual;
     } else {
         return ByteRangeComparison::OutOfBounds;
