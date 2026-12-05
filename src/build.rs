@@ -94,15 +94,17 @@ pub(super) fn build(options: BuildOptions, emit_llvm: bool) -> Result<Option<Pat
     timings.phase("build setup");
 
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    let build_cache = if target.is_none()
+    let build_key = (target.is_none()
         && cache.is_some()
         && !emit_llvm
         && c_sources.is_empty()
-        && libraries.is_empty()
-    {
-        let build_cache =
-            crate::build_cache::BuildCache::probe(clang_command(release, false, None), release);
-        timings.phase("Clang driver probe");
+        && libraries.is_empty())
+    .then(|| crate::build_cache::BuildCache::key(release))
+    .flatten();
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    let mut build_cache = None;
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    if let Some(key) = &build_key {
         let manifest_output = package.as_ref().is_some_and(|package| {
             output
                 .canonicalize()
@@ -110,12 +112,20 @@ pub(super) fn build(options: BuildOptions, emit_llvm: bool) -> Result<Option<Pat
                 .zip(package.manifest.canonicalize().ok())
                 .is_some_and(|(output, manifest)| output == manifest)
         });
-        let artifact = build_cache
+        let artifact = cache
             .as_ref()
-            .zip(cache.as_ref())
             .filter(|_| !manifest_output)
-            .and_then(|(build_cache, cache)| build_cache.read(cache, &output));
+            .and_then(|cache| cache.read_build::<crate::build_cache::Artifact>(key));
         timings.phase("executable cache lookup");
+        let artifact = artifact.filter(|artifact| {
+            let probe = crate::build_cache::BuildCache::probe(clang_command(release, false, None));
+            timings.phase("Clang driver probe");
+            let matched = probe
+                .as_ref()
+                .is_some_and(|probe| probe.matches(artifact, &output));
+            build_cache = Some(probe);
+            matched
+        });
         if let Some(artifact) = artifact {
             use std::os::unix::fs::PermissionsExt;
 
@@ -143,10 +153,7 @@ pub(super) fn build(options: BuildOptions, emit_llvm: bool) -> Result<Option<Pat
             timings.phase("restore executable");
             return result;
         }
-        build_cache
-    } else {
-        None
-    };
+    }
 
     let project = load_build_sources(&source, cache.as_mut())?;
     timings.phase("source loading and parsing");
@@ -232,21 +239,44 @@ pub(super) fn build(options: BuildOptions, emit_llvm: bool) -> Result<Option<Pat
     }
     let pthread = project.needs_pthreads() || curl;
     let zlib = project.needs_zlib();
-    let precompiled = if cross_target {
-        None
-    } else {
-        precompiled_adapters(&scratch.0, &adapters, release, pthread)
-    };
+    let libm = project.needs_libm();
+    let libcrypto = project.needs_libcrypto();
+    #[cfg(all(target_os = "linux", target_env = "gnu"))]
+    let trace = build_key
+        .as_ref()
+        .filter(|_| adapters.is_empty() && !libm && !pthread && !zlib && !libcrypto)
+        .and_then(|key| {
+            let probe = build_cache.get_or_insert_with(|| {
+                let probe =
+                    crate::build_cache::BuildCache::probe(clang_command(release, false, None));
+                timings.phase("Clang driver probe");
+                probe
+            });
+            probe
+                .as_ref()
+                .filter(|probe| probe.supports_linker_trace())
+                .map(|probe| (key, probe))
+        });
     let executable = scratch
         .0
         .join(format!("program{}", env::consts::EXE_SUFFIX));
     timings.phase("native input preparation");
-    let object = cache
-        .as_mut()
-        .filter(|_| target.is_none())
-        .map(|cache| native_object(cache, &ir_path, &ir, release, pthread, &mut timings))
-        .transpose()?
-        .flatten();
+    let (object, precompiled) = thread::scope(|scope| {
+        let precompiled = (!cross_target && !NATIVE_ADAPTERS.is_empty() && !adapters.is_empty())
+            .then(|| scope.spawn(|| precompiled_adapters(&scratch.0, &adapters, release, pthread)));
+        let object = cache
+            .as_mut()
+            .filter(|_| target.is_none())
+            .map(|cache| native_object(cache, &ir_path, &ir, release, pthread, &mut timings))
+            .transpose()
+            .map(Option::flatten);
+        let precompiled = precompiled.map(|job| job.join().unwrap());
+        (object, precompiled)
+    });
+    let object = object?;
+    if precompiled.is_some() {
+        timings.phase("native adapter probes");
+    }
 
     let mut clang = clang_command(release, pthread, target.map(|target| target.triple));
     if let Some(object) = object {
@@ -257,21 +287,30 @@ pub(super) fn build(options: BuildOptions, emit_llvm: bool) -> Result<Option<Pat
     if !c_sources.is_empty() {
         clang.args(["-x", "c"]).args(&c_sources);
     }
-    if let Some(objects) = precompiled {
-        clang.args(["-x", "none"]).args(objects);
-    } else if !adapters.is_empty() {
-        clang
-            .args(["-x", "c"])
-            .args(adapters.iter().map(|(name, _)| scratch.0.join(name)));
+    let mut language = "";
+    for (index, (name, _)) in adapters.iter().enumerate() {
+        let (input_language, path) = if let Some(object) = precompiled
+            .as_ref()
+            .and_then(|objects| objects[index].as_ref())
+        {
+            ("none", object.clone())
+        } else {
+            ("c", scratch.0.join(name))
+        };
+        if language != input_language {
+            clang.args(["-x", input_language]);
+            language = input_language;
+        }
+        clang.arg(path);
     }
     clang.args(libraries.iter().map(|library| format!("-l{library}")));
-    if project.needs_libm() && !libraries.iter().any(|library| library == "m") {
+    if libm && !libraries.iter().any(|library| library == "m") {
         clang.arg("-lm");
     }
     if zlib && !libraries.iter().any(|library| library == "z") {
         clang.arg("-lz");
     }
-    if project.needs_libcrypto() && !libraries.iter().any(|library| library == "crypto") {
+    if libcrypto && !libraries.iter().any(|library| library == "crypto") {
         clang.arg("-lcrypto");
     }
     if curl && !libraries.iter().any(|library| library == "curl") {
@@ -279,14 +318,7 @@ pub(super) fn build(options: BuildOptions, emit_llvm: bool) -> Result<Option<Pat
     }
     clang.arg("-o").arg(&executable);
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    let trace = build_cache.as_ref().filter(|build_cache| {
-        adapters.is_empty()
-            && !project.needs_libm()
-            && !pthread
-            && build_cache.supports_linker_trace()
-    });
-    #[cfg(all(target_os = "linux", target_env = "gnu"))]
-    if let Some(build_cache) = trace {
+    if let Some((key, build_cache)) = trace {
         let result = clang
             .arg("-Wl,--verbose")
             .env("LC_ALL", "C")
@@ -300,7 +332,7 @@ pub(super) fn build(options: BuildOptions, emit_llvm: bool) -> Result<Option<Pat
         }
         timings.phase("link");
         if let Some(cache) = cache.as_mut().filter(|_| result.stderr.is_empty()) {
-            build_cache.save(cache, &project, &executable, &result.stdout);
+            build_cache.save(cache, key, &project, &executable, &result.stdout);
         }
     } else {
         run_clang(&mut clang)?;
@@ -554,45 +586,32 @@ fn precompiled_adapters(
     adapters: &[(&str, &str)],
     release: bool,
     pthread: bool,
-) -> Option<Vec<PathBuf>> {
-    if adapters.is_empty() {
-        return None;
-    }
-    let objects = adapters
-        .iter()
-        .map(|(name, _)| {
-            NATIVE_ADAPTERS
-                .iter()
-                .find(|(source, optimized, threaded, _, _)| {
-                    source == name && *optimized == release && *threaded == pthread
-                })
-        })
-        .collect::<Option<Vec<_>>>()?;
-
+) -> Vec<Option<PathBuf>> {
     thread::scope(|scope| {
-        let probes = objects
+        let probes = adapters
             .iter()
-            .map(|&&(name, _, _, key, _)| {
-                scope.spawn(move || {
-                    fingerprint(directory, name, release, pthread, |_| {}) == Some(key)
-                })
+            .map(|&(name, _)| {
+                let &(_, _, _, key, object) =
+                    NATIVE_ADAPTERS
+                        .iter()
+                        .find(|(source, optimized, threaded, _, _)| {
+                            *source == name && *optimized == release && *threaded == pthread
+                        })?;
+                Some(scope.spawn(move || {
+                    if fingerprint(directory, name, release, pthread, |_| {}) != Some(key) {
+                        return None;
+                    }
+                    let path = directory.join(name).with_extension("o");
+                    fs::write(&path, object).ok()?;
+                    Some(path)
+                }))
             })
             .collect::<Vec<_>>();
-        // Join every probe before selecting the compilation path.
-        probes.into_iter().fold(true, |matched, probe| {
-            probe.join().unwrap_or(false) && matched
-        })
+        probes
+            .into_iter()
+            .map(|probe| probe.and_then(|job| job.join().unwrap_or(None)))
+            .collect()
     })
-    .then_some(())?;
-
-    objects
-        .into_iter()
-        .map(|(name, _, _, _, object)| {
-            let path = directory.join(name).with_extension("o");
-            fs::write(&path, object).ok()?;
-            Some(path)
-        })
-        .collect()
 }
 
 fn output_suffix(mode: CompileMode) -> &'static str {
@@ -715,7 +734,11 @@ fn read['r, T: Copy](view: &'r T) -> T {
         fs::write(&ir, project.compile(CompileMode::Executable).unwrap()).unwrap();
         let adapter = dir.0.join(adapters[0].0);
         for release in [false, true] {
-            let Some(objects) = precompiled_adapters(&dir.0, &adapters, release, false) else {
+            let mut mixed = adapters.clone();
+            mixed.push(("missing-adapter.c", ""));
+            let objects = precompiled_adapters(&dir.0, &mixed, release, false);
+            assert!(objects[1].is_none());
+            let Some(object) = &objects[0] else {
                 continue; // The current Clang installation cannot use the bundle.
             };
             let link = |name: &str, input: &str, adapter: &Path| {
@@ -738,13 +761,13 @@ fn read['r, T: Copy](view: &'r T) -> T {
                 fs::read(output).unwrap()
             };
             assert_eq!(
-                link("bundled", "none", &objects[0]),
+                link("bundled", "none", object),
                 link("compiled", "c", &adapter)
             );
         }
         fs::write(adapter, "int changed;").unwrap();
         for release in [false, true] {
-            assert!(precompiled_adapters(&dir.0, &adapters, release, false).is_none());
+            assert!(precompiled_adapters(&dir.0, &adapters, release, false)[0].is_none());
         }
     }
 

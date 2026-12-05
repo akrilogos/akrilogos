@@ -32,11 +32,6 @@ fn main() {
         println!("cargo:rerun-if-env-changed={name}");
     }
 
-    let adapters = ["io", "http", "net", "math", "thread", "task"];
-    for adapter in adapters {
-        println!("cargo:rerun-if-changed=stdlib/{adapter}.c");
-    }
-
     let out = PathBuf::from(env::var_os("OUT_DIR").unwrap());
     let target = env::var("TARGET").unwrap();
     let mut generated = String::from("&[\n");
@@ -46,9 +41,20 @@ fn main() {
         fs::copy("stdlib/net.h", directory.join("net.h")).unwrap();
         fs::copy("stdlib/http.h", directory.join("http.h")).unwrap();
         let entries = thread::scope(|scope| {
-            let jobs = adapters.map(|adapter| {
+            let jobs = [
+                ("io", "std-io.c"),
+                ("http", "std-http.c"),
+                ("http_client", "std-http-client.c"),
+                ("net", "std-net.c"),
+                ("crypto", "std-crypto.c"),
+                ("compress", "std-compress.c"),
+                ("math", "std-math.c"),
+                ("thread", "std-thread.c"),
+                ("task", "std-task.c"),
+            ]
+            .map(|(adapter, source)| {
                 let directory = &directory;
-                scope.spawn(move || build_adapter(directory, adapter))
+                scope.spawn(move || build_adapter(directory, adapter, source))
             });
             jobs.map(|job| job.join().unwrap())
         });
@@ -67,14 +73,17 @@ fn main() {
     fs::write(out.join("native_adapters.rs"), generated).unwrap();
 }
 
-fn build_adapter(directory: &Path, adapter: &str) -> (Vec<String>, BTreeSet<PathBuf>) {
-    let source = format!("std-{adapter}.c");
-    fs::copy(format!("stdlib/{adapter}.c"), directory.join(&source)).unwrap();
+fn build_adapter(
+    directory: &Path,
+    adapter: &str,
+    source: &str,
+) -> (Vec<String>, BTreeSet<PathBuf>) {
+    fs::copy(format!("stdlib/{adapter}.c"), directory.join(source)).unwrap();
     let mut dependencies = BTreeSet::new();
     let mut objects = Vec::new();
 
-    // A project importing std::thread passes -pthread to every C input.
-    let variants: &[bool] = if adapter == "thread" {
+    // Thread and HTTP client support pass -pthread to every C input.
+    let variants: &[bool] = if matches!(adapter, "thread" | "http_client") {
         &[true]
     } else {
         &[false, true]
@@ -83,14 +92,14 @@ fn build_adapter(directory: &Path, adapter: &str) -> (Vec<String>, BTreeSet<Path
         .into_iter()
         .flat_map(|release| variants.iter().map(move |&pthread| (release, pthread)))
     {
-        let Some(Fingerprint(key)) = fingerprint(directory, &source, release, pthread, |path| {
+        let Some(Fingerprint(key)) = fingerprint(directory, source, release, pthread, |path| {
             dependencies.insert(path.to_owned());
         }) else {
             continue;
         };
-        let object = format!("std-{adapter}-{release}-{pthread}.o");
+        let object = format!("{}-{release}-{pthread}.o", source.trim_end_matches(".c"));
         let result = adapter_clang(directory, release, pthread)
-            .args(["-c", &source, "-o", &object])
+            .args(["-c", source, "-o", &object])
             .output();
         if result.is_ok_and(|output| output.status.success() && output.stderr.is_empty()) {
             let mut entry = String::new();

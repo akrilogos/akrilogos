@@ -6,6 +6,7 @@ use std::bytes::empty_byte_buffer;
 use std::bytes::release_allocator;
 use std::bytes::release_byte_buffer;
 use std::bytes::replace_byte_range;
+use std::bytes::resize_bytes;
 use std::bytes::system_allocator;
 use std::hash::adler32;
 use std::hash::crc32;
@@ -149,6 +150,33 @@ fn exercise['a](allocator: &'a Allocator, source: own ByteBuffer, destination: o
         let bytes = borrow['b](output);
         if !(eq_u32(byte_len(bytes), 3) and eq_u32(byte_at(bytes, 0), 65) and eq_u32(byte_at(bytes, 1), 0) and eq_u32(byte_at(bytes, 2), 102)) {
             failure = 18;
+        }
+    }
+    clear_bytes(borrow_mut(input));
+    if !(resize_bytes(borrow_mut(input), allocator, 11106, 255) is .Complete) {
+        failure = 19;
+    }
+    region 'hash {
+        let bytes = borrow['hash](input);
+        match adler32(bytes, 1, 11105) {
+            .Value(value) {
+                if !eq_u32(value, 933443621) {
+                    failure = 20;
+                }
+            }
+            .OutOfBounds {
+                failure = 21;
+            }
+        }
+        match crc32(bytes, 1, 11105) {
+            .Value(value) {
+                if !eq_u32(value, 3157514257) {
+                    failure = 22;
+                }
+            }
+            .OutOfBounds {
+                failure = 23;
+            }
         }
     }
     release_byte_buffer(move(input));

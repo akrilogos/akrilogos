@@ -17,7 +17,6 @@ use crate::native_adapter::has_clang_version_banner;
 type Digest32 = [u8; 32];
 
 pub(super) struct BuildCache {
-    key: Digest32,
     driver: Digest32,
     linker: PathBuf,
     started: SystemTime,
@@ -50,7 +49,17 @@ struct FileState {
 }
 
 impl BuildCache {
-    pub fn probe(mut clang: Command, release: bool) -> Option<Self> {
+    pub fn key(release: bool) -> Option<Digest32> {
+        let cwd = env::current_dir().ok()?;
+        let status = fs::read_to_string("/proc/self/status").ok()?;
+        let umask = status
+            .lines()
+            .find_map(|line| line.strip_prefix("Umask:"))?;
+        let key = bincode::serialize(&(release, cwd, umask.trim())).ok()?;
+        Some(Sha256::digest(key).into())
+    }
+
+    pub fn probe(mut clang: Command) -> Option<Self> {
         let started = SystemTime::now();
         let path = env::var_os("PATH")?;
         if env::split_paths(&path).any(|dir| !dir.is_absolute())
@@ -98,24 +107,16 @@ impl BuildCache {
             return None;
         };
         let driver = bincode::serialize(&(recipe, compiler_state, linker_state)).ok()?;
-        let cwd = env::current_dir().ok()?;
-        let status = fs::read_to_string("/proc/self/status").ok()?;
-        let umask = status
-            .lines()
-            .find_map(|line| line.strip_prefix("Umask:"))?;
-        let key = bincode::serialize(&(release, cwd, umask.trim())).ok()?;
         Some(Self {
-            key: Sha256::digest(key).into(),
             driver: Sha256::digest(driver).into(),
             linker,
             started,
         })
     }
 
-    pub fn read(&self, cache: &IncrementalCache, output: &Path) -> Option<Artifact> {
-        let artifact: Artifact = cache.read_build(&self.key)?;
+    pub fn matches(&self, artifact: &Artifact, output: &Path) -> bool {
         let output = output.canonicalize().ok();
-        (artifact.driver == self.driver
+        artifact.driver == self.driver
             && artifact.sources.iter().all(|source| {
                 output.as_ref() != Some(&source.canonical)
                     && source.path.canonicalize().ok().as_ref() == Some(&source.canonical)
@@ -125,8 +126,7 @@ impl BuildCache {
             && artifact
                 .linker_inputs
                 .iter()
-                .all(|(path, state)| file_state(path).as_ref() == Some(state)))
-        .then_some(artifact)
+                .all(|(path, state)| file_state(path).as_ref() == Some(state))
     }
 
     pub fn supports_linker_trace(&self) -> bool {
@@ -140,6 +140,7 @@ impl BuildCache {
     pub fn save(
         &self,
         cache: &mut IncrementalCache,
+        key: &Digest32,
         project: &Project,
         executable: &Path,
         trace: &[u8],
@@ -193,7 +194,7 @@ impl BuildCache {
             bytes: fs::read(executable).ok()?,
             mode: fs::metadata(executable).ok()?.permissions().mode() & 0o777,
         };
-        cache.save_build(&self.key, &artifact);
+        cache.save_build(key, &artifact);
         Some(())
     }
 }
