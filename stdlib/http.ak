@@ -3,7 +3,7 @@ pub enum HttpResult {
     Unsupported, AllocationFailed, NotFound, InvalidState, IoError, ResolutionFailed
 }
 
-pub enum HttpVersion { Unset, Http10, Http11 }
+pub enum HttpVersion { Unset, Http10, Http11, Http2, Http3 }
 
 fn http_result(status: u32) -> HttpResult {
     if primitive_eq_u32(status, 0) {
@@ -82,6 +82,12 @@ extern "c" fn ak_std_http_version['h](head: &'h HttpHead) -> u32 effects(foreign
 
 pub fn version['h](head: &'h HttpHead) -> HttpVersion effects(foreign) {
     let code = unsafe { ak_std_http_version(head) };
+    if primitive_eq_u32(code, 30) {
+        return HttpVersion::Http3;
+    }
+    if primitive_eq_u32(code, 20) {
+        return HttpVersion::Http2;
+    }
     if primitive_eq_u32(code, 11) {
         return HttpVersion::Http11;
     }
@@ -152,6 +158,53 @@ extern "c" fn ak_std_http_fetch['r, 'h, 'b, 'a](host: Str, port: u32, request: &
 
 pub fn fetch['r, 'h, 'b, 'a](host: Str, port: u32, request: &'r ByteBuffer, head: &'h mut HttpHead, body: &'b mut ByteBuffer, allocator: &'a Allocator, limit: u32) -> HttpResult effects(allocate, block, foreign, io, nondeterministic) {
     return http_result(unsafe { ak_std_http_fetch(host, port, request, move(head), move(body), allocator, limit) });
+}
+
+extern "c" fn ak_std_http_client_empty() -> own HttpClient effects(foreign);
+
+pub fn empty_client() -> own HttpClient effects(foreign) {
+    return unsafe { ak_std_http_client_empty() };
+}
+
+extern "c" fn ak_std_http_client_close(client: own HttpClient) -> unit effects(block, foreign, io, nondeterministic, release);
+
+pub fn close_client(client: own HttpClient) -> unit effects(block, foreign, io, nondeterministic, release) {
+    unsafe { ak_std_http_client_close(move(client)) };
+    return unit;
+}
+
+extern "c" fn ak_std_http_client_open['c](client: &'c mut HttpClient, version: u32, ca_file: Str, timeout_ms: u32) -> u32 effects(allocate, block, foreign, io, nondeterministic);
+
+fn client_protocol(protocol: HttpVersion) -> u32 {
+    match protocol {
+        .Http2 { return 20u32; }
+        .Http3 { return 30u32; }
+        .Unset { return 0u32; }
+        .Http10 { return 10u32; }
+        .Http11 { return 11u32; }
+    }
+}
+
+pub fn open_client['c](client: &'c mut HttpClient, protocol: HttpVersion, ca_file: Str, timeout_ms: u32) -> HttpResult effects(allocate, block, foreign, io, nondeterministic) {
+    return http_result(unsafe { ak_std_http_client_open(move(client), client_protocol(protocol), ca_file, timeout_ms) });
+}
+
+extern "c" fn ak_std_http_client_queue['c, 'b, 'i](client: &'c mut HttpClient, url: Str, method: Str, headers: Str, body: &'b ByteBuffer, limit: u32, id: &'i mut u32) -> u32 effects(allocate, foreign);
+
+pub fn queue_request['c, 'b, 'i](client: &'c mut HttpClient, url: Str, method: Str, headers: Str, body: &'b ByteBuffer, limit: u32, id: &'i mut u32) -> HttpResult effects(allocate, foreign) {
+    return http_result(unsafe { ak_std_http_client_queue(move(client), url, method, headers, body, limit, move(id)) });
+}
+
+extern "c" fn ak_std_http_client_perform['c](client: &'c mut HttpClient) -> u32 effects(allocate, block, foreign, io, nondeterministic);
+
+pub fn perform_requests['c](client: &'c mut HttpClient) -> HttpResult effects(allocate, block, foreign, io, nondeterministic) {
+    return http_result(unsafe { ak_std_http_client_perform(move(client)) });
+}
+
+extern "c" fn ak_std_http_client_take['c, 'h, 'b, 'a](client: &'c mut HttpClient, id: u32, head: &'h mut HttpHead, body: &'b mut ByteBuffer, allocator: &'a Allocator) -> u32 effects(allocate, foreign);
+
+pub fn take_response['c, 'h, 'b, 'a](client: &'c mut HttpClient, id: u32, head: &'h mut HttpHead, body: &'b mut ByteBuffer, allocator: &'a Allocator) -> HttpResult effects(allocate, foreign) {
+    return http_result(unsafe { ak_std_http_client_take(move(client), id, move(head), move(body), allocator) });
 }
 
 extern "c" fn ak_std_http_listen['l](listener: &'l mut HttpListener, host: Str, port: u32) -> u32 effects(allocate, block, foreign, io, nondeterministic);

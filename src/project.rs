@@ -430,9 +430,9 @@ impl Project {
                     .extend(["File", "Directory"].map(String::from));
             }
             if self.standard_modules.contains_key("http") {
-                options
-                    .resource_types
-                    .extend(["HttpHead", "HttpListener", "HttpConnection"].map(String::from));
+                options.resource_types.extend(
+                    ["HttpHead", "HttpListener", "HttpConnection", "HttpClient"].map(String::from),
+                );
             }
             if self.standard_modules.contains_key("net") {
                 options.resource_types.extend(
@@ -621,6 +621,24 @@ impl Project {
         self.standard_modules.contains_key("crypto")
     }
 
+    pub fn needs_libcurl(&self, ir: &str) -> bool {
+        let Some(&file) = self.standard_modules.get("http") else {
+            return false;
+        };
+        let functions = &self.files[file].program.functions;
+        // Unused C declarations are emitted too. Only calls need the client adapter.
+        ir.lines()
+            .filter_map(|line| line.split_once("call ccc "))
+            .filter_map(|(_, call)| call.split_once(" @"))
+            .filter_map(|(_, target)| target.split_once('('))
+            .any(|(symbol, _)| {
+                symbol.starts_with("ak_std_http_client_")
+                    && functions
+                        .iter()
+                        .any(|function| function.body.is_none() && function.name == symbol)
+            })
+    }
+
     pub fn report<E>(
         &self,
         diagnostics: &Diagnostics,
@@ -668,6 +686,7 @@ fn standard_module(name: &str) -> Option<StandardModule> {
                 IO,
                 NET,
                 NET_HEADER,
+                ("http.h", include_str!("../stdlib/http.h")),
                 ("std-http.c", include_str!("../stdlib/http.c")),
             ][..],
         ),

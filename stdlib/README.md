@@ -347,13 +347,13 @@ Socket setup, address parsing and lookup, and close return `NetResult`. TCP and 
 
 ## `std::http`
 
-The native HTTP library uses the same blocking TCP implementation as `std::net` on Linux x86-64. It parses HTTP/1.0 and HTTP/1.1 and formats HTTP/1.1. Each client or server connection handles one exchange. TLS, redirects, content decompression, connection reuse, protocol upgrades, and `Expect: 100-continue` are outside this interface.
+The HTTP/1.x API uses the blocking TCP implementation from `std::net`. It parses HTTP/1.0 and HTTP/1.1, formats HTTP/1.1, and handles one exchange per client or server connection. The multiplexed HTTPS client supports TLS over TCP for HTTP/2 and QUIC for HTTP/3.
 
 | Interface | Behavior |
 | --- | --- |
 | `empty_head()`, `release_head(head)` | Create and consume an `own HttpHead`. A successful read replaces the previous head. |
-| `version(head)`, `status(head)` | Return `HttpVersion::Unset`, `Http10`, or `Http11`, and the numeric status. An empty head or a request has status zero. |
-| `append_method`, `append_target`, `append_reason`, `append_head_bytes` | Append the requested start-line field or all original head bytes to a destination buffer. Pass `(head, output, allocator)`. |
+| `version(head)`, `status(head)` | Return `HttpVersion::Unset`, `Http10`, `Http11`, `Http2`, or `Http3`, and the numeric status. An empty head or a request has status zero. |
+| `append_method`, `append_target`, `append_reason`, `append_head_bytes` | Append a start-line field or the complete head to a destination buffer. Pass `(head, output, allocator)`. |
 | `append_header(head, name, occurrence, output, allocator)` | Append a header value with surrounding optional whitespace removed. Header names are case-insensitive and duplicate fields are indexed in wire order, starting at zero. |
 | `parse_request(input, head, body, allocator, limit)` | Parse one complete request from a shared `ByteBuffer` borrow. |
 | `parse_response(input, head_only, head, body, allocator, limit)` | Parse one complete response. Set `head_only` when the request method was `HEAD`. |
@@ -365,11 +365,27 @@ The native HTTP library uses the same blocking TCP implementation as `std::net` 
 
 Formatting takes `headers` as a `Str` with one complete CRLF-terminated line per extra field or an empty string. The formatter controls `Host`, `Content-Length`, `Transfer-Encoding`, and `Connection`, and rejects `Expect` and `Upgrade` in extra fields.
 
-Reading appends body bytes to the caller's buffer and applies `limit` to newly appended bytes. The head limit is 16 KiB including the start line and final CRLF. The reader handles content-length, chunked transfer coding, and close-delimited response bodies. It validates and discards trailers and skips informational responses before the final response. Requests without a length or transfer coding have an empty body. On failure, the saved head and byte buffer contents are preserved.
+HTTP/1.x reading appends body bytes to the caller's buffer and applies `limit` to newly appended bytes. The head limit is 16 KiB including the start line and final CRLF. The reader handles content-length, chunked transfer coding, and close-delimited response bodies. It validates and discards trailers and skips informational responses before the final response. Requests without a length or transfer coding have an empty body. On failure, the saved head and byte buffer contents are preserved.
 
 Import `HttpResult` from `std::http` to handle results. `Complete` indicates success. `InvalidMessage`, `Truncated`, `HeadTooLarge`, `BodyTooLarge`, and `Unsupported` describe protocol and size failures. `NotFound` indicates an absent field, including a field from the other message type. `InvalidState` indicates a handle that is empty, occupied, or out of sequence for the operation. `ResolutionFailed`, `IoError`, and `AllocationFailed` report native failures.
 
 Parsing, formatting, and copying fields declare `allocate` and `foreign`. Live TCP operations declare `block`, `foreign`, `io`, and `nondeterministic`, and operations that create sockets or accumulate messages also declare `allocate`. Closing a socket also declares `release`. Creating empty handles declares `foreign`, and `release_head` declares `foreign` and `release`.
+
+### Multiplexed HTTPS client
+
+Native builds using this API link libcurl and require its development headers at version 7.88.0 or later. Both protocols require asynchronous DNS support (`AsynchDNS`). HTTP/2 requires libcurl 8.10.0 or later with HTTP/2 support. HTTP/3 requires an HTTP/3-enabled libcurl with a QUIC backend. Use `curl -V` to inspect the features of the curl installation linked against the same libcurl.
+
+| Interface | Behavior |
+| --- | --- |
+| `empty_client()`, `close_client(client)` | Create an empty `own HttpClient` and consume it when finished. Closing releases connections and discards pending requests and uncollected results. |
+| `open_client(client, protocol, ca_file, timeout_ms)` | Open a session with `HttpVersion::Http2` or `HttpVersion::Http3`. The protocol is mandatory and fixed for the session. An empty `ca_file` uses libcurl's default trust configuration. Pass a PEM CA bundle path for private certificates. Set a positive timeout in milliseconds for each transfer, including time spent waiting for a stream. Returns `Unsupported` if the linked library lacks the selected protocol or asynchronous DNS support. |
+| `queue_request(client, url, method, headers, body, limit, id)` | Queue an HTTPS request and write its nonzero session-local ID into a mutable `u32` borrow. The request copies its inputs and limits the received body to `limit` bytes. Extra headers use CRLF-terminated lines. The URL determines the request authority. |
+| `perform_requests(client)` | Drive all queued transfers to completion. Requests to the same host and port share one connection, with concurrency bounded by HTTP stream limits. Queue and perform more requests on the same session to reuse idle connections. |
+| `take_response(client, id, head, body, allocator)` | Collect a completed result in any order. A successful transfer replaces the head and appends its body. An individual transfer failure returns its error and preserves the outputs. A pending request returns `InvalidState` and an unknown or collected ID returns `NotFound`. If appending a successful body fails, the completed result is available for another attempt. |
+
+The client verifies the peer certificate and hostname. It returns the final response, including HTTP error statuses, and omits informational headers and trailers. The 16 KiB head limit applies to the textual header representation emitted by libcurl. `append_head_bytes` returns that representation, and `append_reason` returns `NotFound` for HTTP/2 and HTTP/3. Response bodies retain their content encoding.
+
+To test both protocols against local fixtures, use a libcurl with both features, the OpenSSL CLI, and Python with `h2` and `aioquic` installed. Run `cargo test --locked --test stdlib_http_client -- --ignored`. Set `AK_HTTP_TEST_PYTHON` to the Python executable if the packages are installed in a virtual environment.
 
 ## `std::fs`
 

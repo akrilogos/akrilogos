@@ -216,6 +216,10 @@ pub(super) fn build(options: BuildOptions, emit_llvm: bool) -> Result<Option<Pat
     fs::write(&ir_path, &ir).map_err(|error| format!("writing LLVM IR: {error}"))?;
 
     let mut adapters = project.native_sources().collect::<Vec<_>>();
+    let curl = project.needs_libcurl(&ir);
+    if curl {
+        adapters.push(("std-http-client.c", include_str!("../stdlib/http_client.c")));
+    }
     if ir
         .lines()
         .any(|line| line.starts_with("declare ") && line.contains("@ak_task_runtime_"))
@@ -226,7 +230,7 @@ pub(super) fn build(options: BuildOptions, emit_llvm: bool) -> Result<Option<Pat
         fs::write(scratch.0.join(name), source)
             .map_err(|error| format!("writing {name}: {error}"))?;
     }
-    let pthread = project.needs_pthreads();
+    let pthread = project.needs_pthreads() || curl;
     let zlib = project.needs_zlib();
     let precompiled = if cross_target {
         None
@@ -269,6 +273,9 @@ pub(super) fn build(options: BuildOptions, emit_llvm: bool) -> Result<Option<Pat
     }
     if project.needs_libcrypto() && !libraries.iter().any(|library| library == "crypto") {
         clang.arg("-lcrypto");
+    }
+    if curl && !libraries.iter().any(|library| library == "curl") {
+        clang.arg("-lcurl");
     }
     clang.arg("-o").arg(&executable);
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
@@ -847,11 +854,11 @@ fn main() -> u32 {
             &root,
             r#"mod bindings;
 use bindings::test_bridge_check;
-use bindings::test_bridge_finish;
+use bindings::ak_std_http_client_custom;
 fn main() -> u32 effects(foreign) {
     let byte: u8 = 42u8;
     region 'read {
-        unsafe { test_bridge_finish() };
+        unsafe { ak_std_http_client_custom() };
         return unsafe { test_bridge_check['read](4294967297u64, 4294967298usize, borrow['read](byte)) };
     }
 }
@@ -861,7 +868,7 @@ fn main() -> u32 effects(foreign) {
         fs::write(
             dir.0.join("bindings.ak"),
             r#"pub extern "c" fn test_bridge_check['r](wide: u64, length: usize, byte: &'r u8) -> u32 effects(foreign);
-pub extern "c" fn test_bridge_finish() -> unit effects(foreign);
+pub extern "c" fn ak_std_http_client_custom() -> unit effects(foreign);
 "#,
         )
         .unwrap();
@@ -870,7 +877,7 @@ pub extern "c" fn test_bridge_finish() -> unit effects(foreign);
             r#"#include <stddef.h>
 #include <stdint.h>
 static int finished;
-void test_bridge_finish(void) { finished = 1; }
+void ak_std_http_client_custom(void) { finished = 1; }
 uint32_t test_bridge_check(uint64_t wide, size_t length, const uint8_t *byte) {
     return finished && wide == 4294967297ULL && length == 4294967298ULL ? *byte : 1;
 }

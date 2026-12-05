@@ -44,6 +44,7 @@ fn main() {
         let directory = out.join("native-adapters");
         fs::create_dir_all(&directory).unwrap();
         fs::copy("stdlib/net.h", directory.join("net.h")).unwrap();
+        fs::copy("stdlib/http.h", directory.join("http.h")).unwrap();
         let entries = thread::scope(|scope| {
             let jobs = adapters.map(|adapter| {
                 let directory = &directory;

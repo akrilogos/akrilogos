@@ -2,26 +2,16 @@
 #define _GNU_SOURCE
 #endif
 
-#include "net.h"
+#include "http.h"
 
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
-uint32_t ak_std_byte_len(ByteBuffer *const *slot);
-const uint8_t *ak_std_byte_data(ByteBuffer *const *slot);
 void ak_std_truncate_bytes(ByteBuffer **slot, uint32_t length);
-uint32_t ak_std_append_raw(ByteBuffer **slot, const Allocator *const *allocator,
-                           const uint8_t *bytes, size_t count);
 
-enum Result {
-    COMPLETE, INVALID_MESSAGE, TRUNCATED, HEAD_TOO_LARGE, BODY_TOO_LARGE,
-    UNSUPPORTED, ALLOCATION_FAILED, NOT_FOUND, INVALID_STATE, IO_ERROR,
-    RESOLUTION_FAILED
-};
-
-enum { HEAD_LIMIT = 16384, READ_SIZE = 4096 };
+enum { READ_SIZE = 4096 };
 
 typedef struct {
     const uint8_t *bytes;
@@ -44,10 +34,10 @@ typedef struct {
     int expect;
 } Head;
 
-typedef struct {
+struct HttpHead {
     Head head;
     uint8_t bytes[];
-} HttpHead;
+};
 
 typedef struct {
     int fd;
@@ -516,6 +506,28 @@ static enum Result save_head(HttpHead **output, const Head *head, const uint8_t 
     return COMPLETE;
 }
 
+enum Result ak_http_save_client_head(HttpHead **output, const uint8_t *bytes, size_t length,
+                                    uint32_t version, uint32_t status) {
+    size_t newline = find((Slice){bytes, length}, '\n');
+    if (newline < 1 || length - newline < 3 || bytes[newline - 1] != '\r' ||
+        memcmp(bytes + length - 2, "\r\n", 2) != 0 || status < 200 || status > 599) {
+        return INVALID_MESSAGE;
+    }
+    Slice lines = {bytes + newline + 1, length - newline - 3};
+    while (lines.length != 0) {
+        size_t end = find(lines, '\n');
+        Slice name, value;
+        if (end < 2 || end == lines.length || lines.bytes[end - 1] != '\r' ||
+            !split_field(leading(lines, end - 1), &name, &value)) {
+            return INVALID_MESSAGE;
+        }
+        consume(&lines, end + 1);
+    }
+    Head head = {.first_header = newline + 1, .length = length,
+                 .version = version, .status = status};
+    return save_head(output, &head, bytes);
+}
+
 static enum Result receive(Reader *reader, int response, int head_only, HttpHead **output_head,
                            ByteBuffer **body, const Allocator *const *allocator, uint32_t limit) {
     uint8_t bytes[HEAD_LIMIT];
@@ -638,7 +650,7 @@ static enum Result append_message(ByteBuffer **output, const Allocator *const *a
 }
 
 // Extra fields must be complete CRLF-terminated lines.
-static int valid_extra(Slice lines) {
+static int valid_extra(Slice lines, int multiplexed) {
     while (lines.length) {
         size_t newline = find(lines, '\n');
         Slice name, value;
@@ -647,7 +659,12 @@ static int valid_extra(Slice lines) {
             name_equal(name, LITERAL("Content-Length")) ||
             name_equal(name, LITERAL("Transfer-Encoding")) ||
             name_equal(name, LITERAL("Host")) || name_equal(name, LITERAL("Connection")) ||
-            name_equal(name, LITERAL("Expect")) || name_equal(name, LITERAL("Upgrade"))) {
+            name_equal(name, LITERAL("Expect")) || name_equal(name, LITERAL("Upgrade")) ||
+            (multiplexed && (name_equal(name, LITERAL("Keep-Alive")) ||
+                             name_equal(name, LITERAL("Proxy-Connection")) ||
+                             name_equal(name, LITERAL("HTTP2-Settings")) ||
+                             (name_equal(name, LITERAL("TE")) &&
+                              !name_equal(value, LITERAL("trailers")))))) {
             return 0;
         }
         consume(&lines, newline + 1);
@@ -655,12 +672,24 @@ static int valid_extra(Slice lines) {
     return 1;
 }
 
+enum Result ak_http_validate_client_request(const StaticStr *url, const StaticStr *method,
+                                            const StaticStr *headers) {
+    if (url->length > HEAD_LIMIT || method->length > HEAD_LIMIT ||
+        headers->length > HEAD_LIMIT || url->length + method->length + headers->length > HEAD_LIMIT) {
+        return HEAD_TOO_LARGE;
+    }
+    if (!visible_ascii(str(url)) || !token(str(method)) || !valid_extra(str(headers), 1)) {
+        return INVALID_MESSAGE;
+    }
+    return equal(str(method), LITERAL("CONNECT")) ? UNSUPPORTED : COMPLETE;
+}
+
 uint32_t ak_std_http_format_request(ByteBuffer **output, const Allocator *const *allocator,
                                      const StaticStr *method, const StaticStr *target,
                                      const StaticStr *host, const StaticStr *headers,
                                      ByteBuffer *const *body) {
     if (!token(str(method)) || !visible_ascii(str(target)) || !visible_ascii(str(host)) ||
-        !valid_extra(str(headers))) {
+        !valid_extra(str(headers), 0)) {
         return INVALID_MESSAGE;
     }
     if (equal(str(method), LITERAL("CONNECT"))) {
@@ -680,7 +709,7 @@ uint32_t ak_std_http_format_response(ByteBuffer **output, const Allocator *const
                                       const StaticStr *headers, ByteBuffer *const *body,
                                       uint32_t head_only) {
     Slice payload = buffer(body);
-    if (status < 200 || status > 599 || !field_text(str(reason)) || !valid_extra(str(headers)) ||
+    if (status < 200 || status > 599 || !field_text(str(reason)) || !valid_extra(str(headers), 0) ||
         (body_forbidden(status) && payload.length != 0)) {
         return INVALID_MESSAGE;
     }
