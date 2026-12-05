@@ -109,6 +109,10 @@ jobs:
     permissions:
       contents: write
     steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+
       - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
         with:
           name: linux-x86-64
@@ -120,6 +124,6 @@ jobs:
         run: |
           cd dist
           sha256sum -c -- *.tar.gz.sha256
-          gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
+          gh release create "$GITHUB_REF_NAME" \
             --verify-tag --prerelease --latest=false --notes-from-tag \
             -- *.tar.gz *.tar.gz.sha256
