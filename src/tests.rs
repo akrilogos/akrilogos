@@ -431,6 +431,64 @@ fn infers_call_arguments_and_checks_conflicts() {
 }
 
 #[test]
+fn infers_generic_types_from_context_before_defaulting_integers() {
+    let declarations = "
+        fn id[T: Copy](value: T) -> T { return value; }
+        fn first[T: Copy](a: T, b: T) -> T { return a; }
+        fn byte(value: u8) -> u8 { return value; }
+        fn with_ref['r, T: Copy](value: T, reference: &'r T) -> T { return value; }
+    ";
+    accept(&format!(
+        "{declarations}
+         fn from_return() -> u64 {{ return id(4_294_967_296); }}
+         fn from_parameter() -> u8 {{ return byte(id(255)); }}
+         fn from_other_argument() -> u8 {{
+             let left = first(1u8, id(2));
+             let right = first(id(3), 4u8);
+             let borrowed = with_ref(5, borrow(right));
+             return first(left, borrowed);
+         }}
+         fn from_branches(flag: bool) -> u8 {{
+             let left = if flag {{ 1u8 }} else {{ 2 }};
+             let right = if flag {{ id(3) }} else {{ left }};
+             return first(left, right);
+         }}
+         fn default() -> u32 {{
+             let value = first(1, 2);
+             return value;
+         }}"
+    ));
+    for (body, primary) in [
+        ("return id(256);", "256"),
+        ("return id[u16](1);", "id[u16](1)"),
+        (
+            "let value = if flag { 1u8 } else { 2u16 }; return value;",
+            "2u16",
+        ),
+    ] {
+        reject(
+            &format!("{declarations} fn invalid(flag: bool) -> u8 {{ {body} }}"),
+            "T001",
+            primary,
+        );
+    }
+    let conflict = format!("{declarations} fn invalid() -> u8 {{ return first(1u8, 2u16); }}");
+    let diagnostics = check_source_with_options(&conflict, &options());
+    let [diagnostic] = diagnostics.items.as_slice() else {
+        panic!("{:?}", diagnostics.items);
+    };
+    assert_eq!(diagnostic.code, "T001");
+    assert_eq!(
+        &conflict[diagnostic.span.start..diagnostic.span.end],
+        "2u16"
+    );
+    assert_eq!(
+        &conflict[diagnostic.related[0].span.start..diagnostic.related[0].span.end],
+        "1u8"
+    );
+}
+
+#[test]
 fn checks_compile_time_arguments_and_effect_bounds() {
     accept("fn f(comptime a: u8) -> u8 { return a; } fn g(comptime b: u8) -> u8 { return f(b); }");
     reject(

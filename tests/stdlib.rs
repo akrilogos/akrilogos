@@ -1347,7 +1347,7 @@ use std::num::eq_u32;
 use std::num::eq_u64;
 
 fn check_list['a](allocator: &'a Allocator) -> u32 effects(allocate, foreign, release) {
-    var list: own ArrayList[u64] = empty_array_list[u64]();
+    var list: own ArrayList[u64] = empty_array_list();
     var output: u64 = 42u64;
     var status: u32 = 0u32;
     var capacity: u32 = 0u32;
@@ -1402,7 +1402,7 @@ fn check_list['a](allocator: &'a Allocator) -> u32 effects(allocate, foreign, re
     }
     region 'r {
         let view: &'r ArrayList[u64] = borrow['r](list);
-        if eq_u32(array_list_lower_bound['r, u64](view, 7u64), 0u32) {} else { status = 49u32; }
+        if eq_u32(array_list_lower_bound(view, 7), 0u32) {} else { status = 49u32; }
         if eq_u32(array_list_lower_bound['r, u64](view, 8u64), 2u32) {} else { status = 50u32; }
         if eq_u32(array_list_lower_bound['r, u64](view, 18446744073709551615u64), 3u32) {} else { status = 51u32; }
     }
@@ -1435,7 +1435,7 @@ fn check_list['a](allocator: &'a Allocator) -> u32 effects(allocate, foreign, re
 }
 
 fn check_map['a](allocator: &'a Allocator) -> u32 effects(allocate, foreign, release) {
-    var map: own HashMap[u32, bool] = empty_hash_map[u32, bool]();
+    var map: own HashMap[u32, bool] = empty_hash_map();
     var status: u32 = 0u32;
     var index: u32 = 0u32;
     loop {

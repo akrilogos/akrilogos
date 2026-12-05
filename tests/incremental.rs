@@ -126,8 +126,7 @@ fn main() -> u32 { return 0u32; }
 fn identity[T: Copy](value: T) -> T { return value; }
 fn unused() -> u16 {
     $padding
-    let n: u16 = 42;
-    return identity(n);
+    return identity(42);
 }
 "#
     .replace("$padding", &heavy_body());
@@ -137,7 +136,10 @@ fn unused() -> u16 {
 
     project.write(
         "main.ak",
-        &source.replace("let n:", "// shift the literal and call\n    let n:"),
+        &source.replace(
+            "return identity",
+            "// shift the literal and call\n    return identity",
+        ),
     );
     let (ir, cache) = project.compile(CompileMode::Module);
     assert_eq!(cache.stats(), &stats(1, 2, 3));
