@@ -861,6 +861,7 @@ struct FunctionIr<'a, 'm> {
     next_label: usize,
     current_label: usize,
     task: Option<TaskFrame>,
+    poll_wake: Option<&'static str>,
 }
 
 impl<'a, 'm> FunctionIr<'a, 'm> {
@@ -892,6 +893,7 @@ impl<'a, 'm> FunctionIr<'a, 'm> {
             next_label: 0,
             current_label: 0,
             task: None,
+            poll_wake: None,
         }
     }
 
@@ -1061,9 +1063,14 @@ entry:
 
         let input = task_input_type(&self.function.kind);
         let step_type = task_step_type(self.module.functions, self.function, &self.types);
+        let wake_attribute = if self.function.kind == FunctionKind::Async {
+            " nonnull"
+        } else {
+            ""
+        };
         writeln!(
             ir,
-            "define internal {step_type} @ak.{id}(ptr %frame, ptr nonnull %wake, {input} %input) {{
+            "define internal {step_type} @ak.{id}(ptr %frame, ptr{wake_attribute} %wake, {input} %input) {{
 entry:"
         )
         .unwrap();
@@ -1688,6 +1695,37 @@ finished:
         .operand
     }
 
+    fn poll_wake(&mut self) -> &'static str {
+        if self.function.kind == FunctionKind::Async {
+            return "%wake";
+        }
+        if let Some(wake) = self.poll_wake {
+            return wake;
+        }
+
+        // When there is no caller wake slot, the deadline only needs to be
+        // initialized once per invocation because the caller never reads it.
+        writeln!(
+            self.allocas,
+            "  %wake_scratch = alloca i64
+  store i64 -1, ptr %wake_scratch"
+        )
+        .unwrap();
+        let wake = if self.task.is_some() {
+            writeln!(
+                self.allocas,
+                "  %wake_missing = icmp eq ptr %wake, null
+  %poll_wake = select i1 %wake_missing, ptr %wake_scratch, ptr %wake"
+            )
+            .unwrap();
+            "%poll_wake"
+        } else {
+            "%wake_scratch"
+        };
+        self.poll_wake = Some(wake);
+        wake
+    }
+
     fn step(&mut self, task: &Value, wake: &str, input: &Value) -> Value {
         let id = task_id(task);
         let instance = &self.module.instances[id];
@@ -2163,13 +2201,12 @@ finished:
                 .get(1)
                 .map_or_else(|| Value::constant("i8", 0), |input| self.expr(input));
             let task = self.reload_spill(task, saved);
-            let wake = if self.task.is_some() {
-                "%wake".to_owned()
+            let wake = if name == "poll" {
+                self.poll_wake()
+            } else if self.task.is_some() {
+                "%wake"
             } else {
-                let slot = self.fresh_value();
-                writeln!(self.allocas, "  {slot} = alloca i64").unwrap();
-                self.store(&slot, &Value::new("i64", "-1".into()));
-                slot
+                "null"
             };
             let kind = if name == "poll" {
                 TaskStepKind::Poll
@@ -2184,7 +2221,7 @@ finished:
                 TaskStepKind::Coroutine(item.clone())
             };
             return self
-                .step(&task, &wake, &input)
+                .step(&task, wake, &input)
                 .with_kind(ValueKind::TaskStep(kind.variants()));
         }
         if name == "cancel" && self.inferred_types.task_operations.contains(&token_offset) {

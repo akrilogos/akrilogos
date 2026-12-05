@@ -1159,6 +1159,30 @@ fn task_frames_exclude_immutable_locals_dead_at_suspension() {
 }
 
 #[test]
+fn synchronous_task_advances_use_one_wake_slot_for_polls_only() {
+    use crate::{compile_source, CompileMode};
+
+    let ir = compile_source(
+        "async fn work() -> unit { yield; return unit; }
+        coroutine fn sequence() -> unit yields unit { yield; return unit; }
+        fn drive(allocator: TaskAllocator) -> unit effects(allocate, release) {
+            let future = start_task(allocator, work(), return unit);
+            let counter = start_task(allocator, sequence(), return unit);
+            comptime for i in 0..4 {
+                let polled = poll(future);
+                let resumed = resume(counter);
+            }
+            return unit;
+        }",
+        CompileMode::Module,
+    )
+    .unwrap();
+    assert_eq!(ir.matches("alloca i64").count(), 1, "{ir}");
+    assert_eq!(ir.matches("ptr %wake_scratch, i8 0)").count(), 4, "{ir}");
+    assert_eq!(ir.matches("ptr null, i8 0)").count(), 4, "{ir}");
+}
+
+#[test]
 fn task_boundaries_require_capabilities_and_effects() {
     let source = "async fn work() -> unit { return unit; }
         fn drive(allocator: TaskAllocator) -> unit effects(allocate, release) {

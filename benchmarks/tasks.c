@@ -1,4 +1,3 @@
-#include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 
@@ -7,7 +6,6 @@ struct ak_task_clock;
 const struct ak_task_allocator *ak_task_runtime_entry_allocator(void);
 void *ak_task_runtime_alloc(const struct ak_task_allocator *, size_t);
 void ak_task_runtime_free(const struct ak_task_allocator *, void *);
-bool ak_task_runtime_wait_until(const struct ak_task_clock *, uint64_t *, uint64_t);
 void ak_task_runtime_wait(const struct ak_task_clock *, uint64_t);
 
 struct frame {
@@ -42,7 +40,7 @@ static void drop(struct frame *frame) {
 static struct step poll(struct frame *frame, uint64_t *wake) {
     if (frame->depth == 0) {
         if (frame->state == 0) {
-            ak_task_runtime_wait_until(NULL, wake, 0);
+            *wake = 0;
             frame->state = 1;
             return (struct step){0, 0, 0};
         }
@@ -77,7 +75,9 @@ int main(void) {
             if (result.ready) {
                 break;
             }
-            ak_task_runtime_wait(NULL, wake);
+            if (wake != 0) {
+                ak_task_runtime_wait(NULL, wake);
+            }
         }
         drop(task);
         if (result.result != 0) {
