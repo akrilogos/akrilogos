@@ -73,6 +73,7 @@ extern "c" fn ak_std_find_bytes['b, 'n, 'o](buffer: &'b ByteBuffer, offset: u32,
 extern "c" fn ak_std_find_last_byte['b, 'o](buffer: &'b ByteBuffer, offset: u32, count: u32, byte: u32, found_offset: &'o mut u32) -> u32 effects(foreign);
 extern "c" fn ak_std_find_last_bytes['b, 'n, 'o](buffer: &'b ByteBuffer, offset: u32, count: u32, needle: &'n ByteBuffer, needle_offset: u32, needle_count: u32, found_offset: &'o mut u32) -> u32 effects(foreign);
 extern "c" fn ak_std_append_bytes['d, 'a, 's](destination: &'d mut ByteBuffer, allocator: &'a Allocator, source: &'s ByteBuffer, offset: u32, count: u32) -> u32 effects(allocate, foreign);
+extern "c" fn ak_std_replace_byte_range['d, 'a, 's](destination: &'d mut ByteBuffer, allocator: &'a Allocator, offset: u32, count: u32, source: &'s ByteBuffer, source_offset: u32, source_count: u32) -> u32 effects(allocate, foreign);
 extern "c" fn ak_std_append_str['d, 'a](destination: &'d mut ByteBuffer, allocator: &'a Allocator, text: Str) -> u32 effects(allocate, foreign);
 
 fn byte_range_comparison(status: u32) -> ByteRangeComparison {
@@ -175,6 +176,10 @@ fn append_result(status: u32) -> AppendBytes {
 
 pub fn append_bytes['d, 'a, 's](destination: &'d mut ByteBuffer, allocator: &'a Allocator, source: &'s ByteBuffer, offset: u32, count: u32) -> AppendBytes effects(allocate, foreign) {
     return append_result(unsafe { ak_std_append_bytes(move(destination), allocator, source, offset, count) });
+}
+
+pub fn replace_byte_range['d, 'a, 's](destination: &'d mut ByteBuffer, allocator: &'a Allocator, offset: u32, count: u32, source: &'s ByteBuffer, source_offset: u32, source_count: u32) -> AppendBytes effects(allocate, foreign) {
+    return append_result(unsafe { ak_std_replace_byte_range(move(destination), allocator, offset, count, source, source_offset, source_count) });
 }
 
 pub fn append_str['d, 'a](destination: &'d mut ByteBuffer, allocator: &'a Allocator, text: Str) -> AppendBytes effects(allocate, foreign) {

@@ -191,11 +191,14 @@ Range interfaces use `offset` and `count` to specify a byte range. An empty rang
 | `find_bytes(buffer, offset, count, needle, needle_offset, needle_count) -> FindBytes` | `Found(u32)` with the absolute offset of the first complete match, `NotFound`, or `OutOfBounds` if either range is invalid. A valid empty needle matches at `offset`. Embedded NUL bytes participate in the search |
 | `find_last_bytes(buffer, offset, count, needle, needle_offset, needle_count) -> FindBytes` | Like `find_bytes`, but returns the absolute offset of the last complete match, including overlapping matches. A valid empty needle matches at `offset + count` |
 | `append_bytes(destination, allocator, source, offset, count) -> AppendBytes` | `Complete`, `OutOfBounds`, `LimitExceeded`, or `AllocationFailed`. On failure, the destination retains its length and contents |
+| `replace_byte_range(destination, allocator, offset, count, source, source_offset, source_count) -> AppendBytes` | Replaces the destination range with the source range and preserves the order of the remaining bytes. Returns the same variants as `append_bytes` and preserves the destination on failure |
 | `append_str(destination, allocator, text: Str) -> AppendBytes` | Appends all UTF-8 bytes, including embedded NUL. Returns `Complete`, `LimitExceeded`, or `AllocationFailed`. On failure, the destination retains its length and contents |
 
 `append_bytes` borrows the destination exclusively and the source through a shared borrow, and declares `allocate` and `foreign`. Comparison and search use shared borrows, declare `foreign`, and allocate no storage. A valid empty needle matches either edge of any valid buffer range, including an empty one. Prefix and suffix comparison include embedded NUL bytes.
 
 `append_str` borrows the destination exclusively and declares `allocate` and `foreign`. Appending an empty string succeeds without allocating.
+
+`replace_byte_range` uses the same borrow and effect requirements as `append_bytes`. A zero destination count inserts at `offset`. A zero source count deletes the destination range. Both ranges are validated even when empty.
 
 `read_uint(buffer, offset, width, order) -> ReadUint` reads an unsigned integer occupying 1 through 8 bytes, using `ByteOrder::Little` or `ByteOrder::Big`. The result is `Value(u64)`, `InvalidWidth`, or `OutOfBounds`. It declares `foreign`.
 
@@ -204,6 +207,24 @@ Range interfaces use `offset` and `count` to specify a byte range. An empty rang
 ## `std::base64`
 
 `encode(destination, allocator, source, offset, count)` and `decode(destination, allocator, source, offset, count)` append the converted byte range to the destination. Both use the standard padded RFC 4648 alphabet. Decoding requires canonical padding and rejects whitespace and nonzero padding bits. Both return `Base64Result` with variants `Complete`, `OutOfBounds`, `InvalidEncoding` (decode), `LimitExceeded`, and `AllocationFailed`. Failure preserves the destination and a valid empty range appends nothing. Both declare `allocate` and `foreign`.
+
+## `std::hex`
+
+`encode(destination, allocator, source, offset, count, case)` appends two ASCII digits per input byte. Pass `HexCase::Lower` for `a` through `f` or `HexCase::Upper` for `A` through `F`. `decode(destination, allocator, source, offset, count)` accepts mixed-case digit pairs and rejects whitespace, prefixes such as `0x`, and odd-length input.
+
+Both functions use the same borrows and effects as `std::bytes::append_bytes`. They return `HexResult` with variants `Complete`, `OutOfBounds`, `InvalidEncoding` (decode), `LimitExceeded`, and `AllocationFailed`. Failure preserves the destination. A valid empty range succeeds without allocating.
+
+## `std::hash`
+
+Each function takes a shared `ByteBuffer` borrow followed by `offset: u32` and `count: u32`. The result is `Value` carrying the hash or `OutOfBounds` for an invalid range. The functions declare `foreign` and allocate no storage.
+
+| Function | Result type | Empty range value |
+| --- | --- | --- |
+| `crc32` (CRC-32/ISO-HDLC) | `Hash32` (`u32`) | `0` |
+| `adler32` | `Hash32` (`u32`) | `1` |
+| `fnv1a_64` | `Hash64` (`u64`) | `0xcbf29ce484222325` |
+
+These are non-cryptographic algorithms for checksums and hashing. For cryptographic digests, use `std::crypto`.
 
 ## `std::crypto`
 

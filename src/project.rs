@@ -624,6 +624,8 @@ fn standard_module(name: &str) -> Option<StandardModule> {
         ),
         "fmt" => (include_str!("../stdlib/fmt.ak"), RUNTIME),
         "fs" => (include_str!("../stdlib/fs.ak"), RUNTIME),
+        "hash" => (include_str!("../stdlib/hash.ak"), RUNTIME),
+        "hex" => (include_str!("../stdlib/hex.ak"), RUNTIME),
         "http" => (
             include_str!("../stdlib/http.ak"),
             &[IO, ("std-http.c", include_str!("../stdlib/http.c"))][..],

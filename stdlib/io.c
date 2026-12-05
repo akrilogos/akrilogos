@@ -435,6 +435,35 @@ uint32_t ak_std_append_bytes(ByteBuffer **destination, const Allocator *const *a
     return ak_std_append_raw(destination, allocator, bytes, count);
 }
 
+uint32_t ak_std_replace_byte_range(ByteBuffer **destination, const Allocator *const *allocator,
+                                    uint32_t offset, uint32_t count, ByteBuffer *const *source,
+                                    uint32_t source_offset, uint32_t source_count) {
+    if (!valid_range(destination, offset, count) || !valid_range(source, source_offset, source_count)) {
+        return 1;
+    }
+    uint32_t length = ak_std_byte_len(destination);
+    if (source_count > UINT32_MAX - (length - count)) {
+        return 2;
+    }
+    if (count == 0 && source_count == 0) {
+        return 0;
+    }
+    uint32_t new_length = length - count + source_count;
+    if (ak_std_reserve_bytes(destination, allocator, new_length)) {
+        return 3;
+    }
+    ByteBuffer *buffer = *destination;
+    uint32_t tail = offset + count;
+    if (source_count != count && tail < length) {
+        memmove(buffer->bytes + offset + source_count, buffer->bytes + tail, length - tail);
+    }
+    if (source_count != 0) {
+        memcpy(buffer->bytes + offset, (*source)->bytes + source_offset, source_count);
+    }
+    buffer->length = new_length;
+    return 0;
+}
+
 uint32_t ak_std_append_str(ByteBuffer **destination, const Allocator *const *allocator,
                            const StaticStr *text) {
     return ak_std_append_raw(destination, allocator, text->bytes, text->length);
@@ -599,6 +628,132 @@ uint32_t ak_std_base64_decode(ByteBuffer **destination, const Allocator *const *
     return BASE64_COMPLETE;
 }
 
+static uint32_t ascii_digit_value(uint8_t byte) {
+    if (byte >= '0' && byte <= '9') {
+        return byte - '0';
+    }
+    if (byte >= 'A' && byte <= 'Z') {
+        return byte - 'A' + 10;
+    }
+    if (byte >= 'a' && byte <= 'z') {
+        return byte - 'a' + 10;
+    }
+    return UINT32_MAX;
+}
+
+enum HexStatus {
+    HEX_COMPLETE, HEX_OUT_OF_BOUNDS, HEX_INVALID_ENCODING,
+    HEX_LIMIT_EXCEEDED, HEX_ALLOCATION_FAILED
+};
+
+uint32_t ak_std_hex_encode(ByteBuffer **destination, const Allocator *const *allocator,
+                           ByteBuffer *const *source, uint32_t offset, uint32_t count,
+                           uint32_t uppercase) {
+    if (!valid_range(source, offset, count)) {
+        return HEX_OUT_OF_BOUNDS;
+    }
+    if (count == 0) {
+        return HEX_COMPLETE;
+    }
+    uint32_t length = ak_std_byte_len(destination);
+    if (count > (UINT32_MAX - length) / 2) {
+        return HEX_LIMIT_EXCEEDED;
+    }
+    uint32_t new_length = length + count * 2;
+    if (ak_std_reserve_bytes(destination, allocator, new_length)) {
+        return HEX_ALLOCATION_FAILED;
+    }
+
+    const char *digits = uppercase ? "0123456789ABCDEF" : "0123456789abcdef";
+    const uint8_t *input = (*source)->bytes + offset;
+    uint8_t *output = (*destination)->bytes + length;
+    for (uint32_t i = 0; i < count; ++i) {
+        output[2 * i] = digits[input[i] >> 4];
+        output[2 * i + 1] = digits[input[i] & 15];
+    }
+    (*destination)->length = new_length;
+    return HEX_COMPLETE;
+}
+
+uint32_t ak_std_hex_decode(ByteBuffer **destination, const Allocator *const *allocator,
+                           ByteBuffer *const *source, uint32_t offset, uint32_t count) {
+    if (!valid_range(source, offset, count)) {
+        return HEX_OUT_OF_BOUNDS;
+    }
+    if (count == 0) {
+        return HEX_COMPLETE;
+    }
+    if (count % 2 != 0) {
+        return HEX_INVALID_ENCODING;
+    }
+    const uint8_t *input = (*source)->bytes + offset;
+    for (uint32_t i = 0; i < count; ++i) {
+        if (ascii_digit_value(input[i]) >= 16) {
+            return HEX_INVALID_ENCODING;
+        }
+    }
+
+    uint32_t length = ak_std_byte_len(destination);
+    if (count / 2 > UINT32_MAX - length) {
+        return HEX_LIMIT_EXCEEDED;
+    }
+    uint32_t new_length = length + count / 2;
+    if (ak_std_reserve_bytes(destination, allocator, new_length)) {
+        return HEX_ALLOCATION_FAILED;
+    }
+    uint8_t *output = (*destination)->bytes + length;
+    for (uint32_t i = 0; i < count; i += 2) {
+        output[i / 2] = (uint8_t)((ascii_digit_value(input[i]) << 4) |
+                                  ascii_digit_value(input[i + 1]));
+    }
+    (*destination)->length = new_length;
+    return HEX_COMPLETE;
+}
+
+uint32_t ak_std_hash_crc32(ByteBuffer *const *slot, uint32_t offset, uint32_t count,
+                            uint32_t *result) {
+    if (!valid_range(slot, offset, count)) {
+        return 1;
+    }
+    uint32_t crc = UINT32_MAX;
+    for (uint32_t i = 0; i < count; ++i) {
+        crc ^= (*slot)->bytes[offset + i];
+        for (unsigned bit = 0; bit < 8; ++bit) {
+            crc = (crc >> 1) ^ (UINT32_C(0xedb88320) & (0u - (crc & 1)));
+        }
+    }
+    *result = ~crc;
+    return 0;
+}
+
+uint32_t ak_std_hash_adler32(ByteBuffer *const *slot, uint32_t offset, uint32_t count,
+                              uint32_t *result) {
+    if (!valid_range(slot, offset, count)) {
+        return 1;
+    }
+    uint32_t a = 1;
+    uint32_t b = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        a = (a + (*slot)->bytes[offset + i]) % 65521;
+        b = (b + a) % 65521;
+    }
+    *result = (b << 16) | a;
+    return 0;
+}
+
+uint32_t ak_std_hash_fnv1a_64(ByteBuffer *const *slot, uint32_t offset, uint32_t count,
+                               uint64_t *result) {
+    if (!valid_range(slot, offset, count)) {
+        return 1;
+    }
+    uint64_t hash = UINT64_C(0xcbf29ce484222325);
+    for (uint32_t i = 0; i < count; ++i) {
+        hash = (hash ^ (*slot)->bytes[offset + i]) * UINT64_C(0x100000001b3);
+    }
+    *result = hash;
+    return 0;
+}
+
 uint32_t ak_std_parse_u64(ByteBuffer *const *slot, uint32_t offset, uint32_t count,
                           uint32_t base, uint64_t *result) {
     if (!valid_range(slot, offset, count)) {
@@ -614,17 +769,7 @@ uint32_t ak_std_parse_u64(ByteBuffer *const *slot, uint32_t offset, uint32_t cou
     uint64_t value = 0;
     const uint8_t *bytes = (*slot)->bytes + offset;
     for (uint32_t i = 0; i < count; ++i) {
-        uint32_t digit;
-        uint8_t byte = bytes[i];
-        if (byte >= '0' && byte <= '9') {
-            digit = byte - '0';
-        } else if (byte >= 'A' && byte <= 'Z') {
-            digit = byte - 'A' + 10;
-        } else if (byte >= 'a' && byte <= 'z') {
-            digit = byte - 'a' + 10;
-        } else {
-            return 3;
-        }
+        uint32_t digit = ascii_digit_value(bytes[i]);
         if (digit >= base) {
             return 3;
         }

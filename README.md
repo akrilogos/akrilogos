@@ -110,8 +110,10 @@ Use `use std::<module>::<function>;` to import from the standard library bundled
 | `std::math` | Checked unsigned arithmetic, GCD and LCM, roots and powers, clamping, and `f32` and `f64` rounding, trigonometry, exponentials, and logarithms |
 | `std::ascii` | ASCII character classification and case conversion |
 | `std::mem` | Swapping or replacing `Copy` values through exclusive borrows |
-| `std::bytes` | Explicit allocators, reusable byte buffers, forward and reverse search, prefix and suffix matching, bulk appends, and endian-aware integer encoding |
+| `std::bytes` | Explicit allocators, reusable byte buffers, forward and reverse search, prefix and suffix matching, bulk appends, range replacement, and endian-aware integer encoding |
 | `std::base64` | Standard padded Base64 encoding and strict decoding |
+| `std::hex` | Uppercase and lowercase hexadecimal encoding and strict decoding |
+| `std::hash` | CRC-32, Adler-32, and FNV-1a over byte ranges |
 | `std::crypto` | SHA-256, SHA-512, HMAC-SHA-256, secure random bytes, and timing-safe byte comparison |
 | `std::unicode` | UTF-8 validation, code point counting, scalar iteration, and scalar encoding |
 | `std::fmt` | Checked unsigned integer parsing and formatting in bases 2 through 36 |
