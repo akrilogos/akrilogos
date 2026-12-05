@@ -438,6 +438,30 @@ fn snapshot_inputs(value: &Value) -> Result<BTreeMap<PathBuf, String>, String> {
         .collect()
 }
 
+fn report_span_is_valid(span: &Value) -> bool {
+    let (Some(start), Some(end)) = (span["start"].as_u64(), span["end"].as_u64()) else {
+        return false;
+    };
+    span["path"].is_string() && start <= end
+}
+
+fn report_diagnostic_is_valid(diagnostic: &Value) -> bool {
+    diagnostic["rule_id"].is_string()
+        && diagnostic["severity"].as_str() == Some("error")
+        && diagnostic["message"].is_string()
+        && report_span_is_valid(&diagnostic["primary"])
+        && diagnostic["related"].as_array().is_some_and(|spans| {
+            spans
+                .iter()
+                .all(|span| report_span_is_valid(span) && span["message"].is_string())
+        })
+        && diagnostic.get("fix").is_none_or(|fix| {
+            fix["file_digest"].is_string()
+                && report_span_is_valid(&fix["span"])
+                && fix["replacement"].is_string()
+        })
+}
+
 fn replay(snapshot: &str) -> Result<i32, String> {
     let snapshot: Value = serde_json::from_str(snapshot).map_err(|error| error.to_string())?;
     let version = match snapshot["snapshot_version"].as_u64() {
@@ -457,6 +481,14 @@ fn replay(snapshot: &str) -> Result<i32, String> {
     let expected = snapshot
         .get("expected")
         .ok_or("snapshot is missing its expected report")?;
+    if expected["schema_version"].as_u64() != Some(1)
+        || !expected["source_digest"].is_string()
+        || !expected["diagnostics"]
+            .as_array()
+            .is_some_and(|diagnostics| diagnostics.iter().all(report_diagnostic_is_valid))
+    {
+        return Err("snapshot has an invalid expected report".into());
+    }
     let actual = if version == 4 {
         let sources = snapshot_inputs(&snapshot["sources"])?;
         let load_errors = snapshot_inputs(&snapshot["module_load_errors"])?;

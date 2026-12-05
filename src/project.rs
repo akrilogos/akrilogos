@@ -92,15 +92,24 @@ impl Project {
             .remove(root)
             .ok_or("snapshot is missing its root source")?;
         let mut project = Self::new(usize_bits);
+        let mut missing_input = None;
         project.load_root(root, root.to_owned(), source, &mut None, &mut |path, _| {
             if let Some(source) = sources.remove(path) {
                 Ok((path.to_owned(), source))
+            } else if let Some(error) = load_errors.remove(path) {
+                Err(error)
             } else {
-                Err(load_errors
-                    .remove(path)
-                    .unwrap_or_else(|| "module file is absent from the snapshot".into()))
+                let error = format!(
+                    "snapshot is missing an input for module `{}`",
+                    path.display()
+                );
+                missing_input.get_or_insert_with(|| error.clone());
+                Err(error)
             }
         });
+        if let Some(error) = missing_input {
+            return Err(error);
+        }
         if !sources.is_empty() || !load_errors.is_empty() {
             return Err("snapshot contains inputs outside its module graph".into());
         }
@@ -387,6 +396,7 @@ impl Project {
                 "base64",
                 "bytes",
                 "collections",
+                "compress",
                 "fmt",
                 "http",
                 "io",

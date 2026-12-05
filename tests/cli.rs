@@ -66,6 +66,20 @@ fn new_packages_are_discovered_and_report_package_relative_paths() {
 }
 
 #[test]
+fn checks_compress_without_importing_other_standard_modules() {
+    let dir = TestDir::new("compress-import");
+    fs::write(
+        dir.0.join("case.ak"),
+        "use std::compress::compress; fn main() -> unit { return unit; }",
+    )
+    .unwrap();
+    let output = ak(&dir.0, &["check", "--json", "--no-incremental", "case.ak"]);
+    let report: serde_json::Value = serde_json::from_slice(&output.stdout).unwrap();
+    assert_eq!(report["diagnostics"], serde_json::json!([]));
+    succeeded(output);
+}
+
+#[test]
 fn replays_borrow_diagnostics_with_and_without_related_spans() {
     let dir = TestDir::new("borrow-snapshot");
     fs::write(
@@ -164,6 +178,14 @@ fn replays_cross_module_effect_diagnostics_without_the_package() {
     let actual: serde_json::Value = serde_json::from_slice(&changed.stdout).unwrap();
     assert_eq!(actual["diagnostics"], serde_json::json!([]));
 
+    let mut invalid = snapshot.clone();
+    invalid["expected"] = serde_json::Value::Null;
+    fs::write(&case, invalid.to_string()).unwrap();
+    let invalid = ak(&dir.0, &["replay", "case.json"]);
+    assert_eq!(invalid.status.code(), Some(2));
+    assert!(invalid.stdout.is_empty());
+    assert!(String::from_utf8_lossy(&invalid.stderr).contains("invalid expected report"));
+
     snapshot["sources"]["../outside.ak"] = "".into();
     fs::write(&case, snapshot.to_string()).unwrap();
     assert_eq!(ak(&dir.0, &["replay", "case.json"]).status.code(), Some(2));
@@ -185,13 +207,25 @@ fn replays_missing_modules_even_if_they_now_exist() {
     assert_eq!(report["diagnostics"][0]["rule_id"], "N001");
     let snapshot = ak(&package, &["snapshot"]);
     assert!(snapshot.status.success(), "{:?}", snapshot.stderr);
-    let value: serde_json::Value = serde_json::from_slice(&snapshot.stdout).unwrap();
+    let mut value: serde_json::Value = serde_json::from_slice(&snapshot.stdout).unwrap();
     assert_eq!(value["expected"], report);
 
     fs::write(package.join("src/helper.ak"), "").unwrap();
     succeeded(ak(&package, &["check", "--no-incremental"]));
     fs::write(package.join("case.json"), snapshot.stdout).unwrap();
     succeeded(ak(&package, &["replay", "case.json"]));
+
+    value["module_load_errors"] = serde_json::json!({});
+    fs::write(package.join("case.json"), value.to_string()).unwrap();
+    let incomplete = ak(&package, &["replay", "case.json"]);
+    assert_eq!(incomplete.status.code(), Some(2));
+    assert!(incomplete.stdout.is_empty());
+    let error = String::from_utf8(incomplete.stderr).unwrap();
+    assert!(
+        error.contains("snapshot is missing an input for module"),
+        "{error}"
+    );
+    assert!(error.contains("helper.ak"), "{error}");
 }
 
 #[test]
