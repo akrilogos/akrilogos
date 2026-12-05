@@ -1,13 +1,14 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="-8 0 416 92" role="img" aria-labelledby="title">
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="-8 0 424 92" role="img" aria-labelledby="title">
   <title id="title">Akrilogos</title>
   <style>
     @media (prefers-color-scheme: dark) {
-      path { fill: #75D5E5 }
+      path { fill: #DB7954 }
     }
   </style>
-  <g fill="#005C70" fill-rule="evenodd" transform="matrix(1 0 -.18 1 12 0)">
-    <!-- A -->
-    <path d="M0 64 23 12h15l14.6 33H62l-4.8 10H57l4 9H47l-3.7-9H17.1l-3.8 9H0Zm21.6-19H39l-8.7-20.5Z"/>
+  <!-- A -->
+  <path fill="#AE4C2F" fill-rule="evenodd" transform="translate(-7 -1.64) scale(.85246)"
+    d="M8 77C30 63 47 43 69 16H72L79 55 90 52 83 65 81 66 83 77H68L66 69 32 77ZM46 62 64 58 61 43Z"/>
+  <g fill="#AE4C2F" fill-rule="evenodd" transform="matrix(1 0 -.18 1 20 0)">
     <!-- k -->
     <path transform="translate(68)" d="M0 12h12v33l17-20h14L26 44l18 20H29L12 45v19H0Z"/>
     <!-- r -->
