@@ -5,6 +5,7 @@ use akrilogos::{
 use clap::{Args, Parser, Subcommand};
 use serde_json::{json, Value};
 use std::{
+    collections::BTreeMap,
     env,
     ffi::OsString,
     fs,
@@ -76,8 +77,11 @@ enum Command {
     },
     /// Print canonically formatted source
     Fmt { file: PathBuf },
-    /// Save a source file and its diagnostics as JSON
-    Snapshot { file: PathBuf },
+    /// Save a package or source file and its diagnostics as JSON
+    Snapshot {
+        #[command(flatten)]
+        input: Input,
+    },
     /// Verify the diagnostics recorded in a snapshot
     Replay { file: PathBuf },
 }
@@ -196,13 +200,18 @@ fn run(command: Command) -> Result<i32, String> {
                 Ok(1)
             }
         },
-        Command::Snapshot { file } => {
-            let path = report_path(&file)?;
-            let source = read(&file)?;
-            let report = check_source(&source).report(&path, &source);
-            print_json(
-                &json!({"snapshot_version": 3, "path": path, "source": source, "usize_bits": usize::BITS, "expected": report}),
-            )?;
+        Command::Snapshot { input } => {
+            let (file, package) = input.resolve()?;
+            let snapshot = match package {
+                Some(package) => snapshot_package(&file, package.root())?,
+                None => {
+                    let path = report_path(&file)?;
+                    let source = read(&file)?;
+                    let report = check_source(&source).report(&path, &source);
+                    json!({"snapshot_version": 3, "path": path, "source": source, "usize_bits": usize::BITS, "expected": report})
+                }
+            };
+            print_json(&snapshot)?;
             Ok(0)
         }
         Command::Replay { file } => replay(&read(&file)?),
@@ -383,21 +392,62 @@ fn report_path_from(path: &Path, root: &Path) -> Result<String, String> {
     Ok(parts.join("/"))
 }
 
+fn snapshot_package(file: &Path, root: &Path) -> Result<Value, String> {
+    let path = report_path_from(file, root)?;
+    let project = load_project(file)?;
+    let sources = project
+        .source_inputs()
+        .map(|(file, _, bytes)| {
+            let source = std::str::from_utf8(bytes).map_err(|error| error.to_string())?;
+            Ok::<_, String>((report_path_from(file, root)?, source))
+        })
+        .collect::<Result<BTreeMap<_, _>, _>>()?;
+    let load_errors = project
+        .module_load_errors()
+        .map(|(file, error)| Ok((report_path_from(file, root)?, error)))
+        .collect::<Result<BTreeMap<_, _>, String>>()?;
+    let expected = project.report(&project.check(), |file| report_path_from(file, root))?;
+    Ok(json!({
+        "snapshot_version": 4,
+        "path": path,
+        "sources": sources,
+        "module_load_errors": load_errors,
+        "usize_bits": usize::BITS,
+        "expected": expected,
+    }))
+}
+
+fn snapshot_path(path: &str) -> Result<PathBuf, String> {
+    let path_buf = PathBuf::from(path);
+    if path_buf.is_absolute() || report_path_from(&path_buf, Path::new(""))? != path {
+        return Err("snapshot path must be normalized and workspace-relative".into());
+    }
+    Ok(path_buf)
+}
+
+fn snapshot_inputs(value: &Value) -> Result<BTreeMap<PathBuf, String>, String> {
+    let entries = value
+        .as_object()
+        .ok_or("snapshot inputs must be a JSON object")?;
+    entries
+        .iter()
+        .map(|(path, text)| {
+            let text = text.as_str().ok_or("snapshot input must be a string")?;
+            Ok((snapshot_path(path)?, text.to_owned()))
+        })
+        .collect()
+}
+
 fn replay(snapshot: &str) -> Result<i32, String> {
     let snapshot: Value = serde_json::from_str(snapshot).map_err(|error| error.to_string())?;
     let version = match snapshot["snapshot_version"].as_u64() {
-        Some(version @ 1..=3) => version,
+        Some(version @ 1..=4) => version,
         _ => return Err("unsupported snapshot version".into()),
     };
     let path = snapshot["path"]
         .as_str()
         .ok_or("snapshot is missing its path")?;
-    if report_path(path)? != path {
-        return Err("snapshot path must be normalized and workspace-relative".into());
-    }
-    let source = snapshot["source"]
-        .as_str()
-        .ok_or("snapshot is missing source text")?;
+    let root = snapshot_path(path)?;
     let usize_bits = match snapshot["usize_bits"].as_u64() {
         Some(16) => UsizeWidth::Bits16,
         Some(32) => UsizeWidth::Bits32,
@@ -407,20 +457,32 @@ fn replay(snapshot: &str) -> Result<i32, String> {
     let expected = snapshot
         .get("expected")
         .ok_or("snapshot is missing its expected report")?;
-    let options = CheckOptions {
-        usize_bits,
-        ..CheckOptions::default()
+    let actual = if version == 4 {
+        let sources = snapshot_inputs(&snapshot["sources"])?;
+        let load_errors = snapshot_inputs(&snapshot["module_load_errors"])?;
+        let project = Project::load_snapshot(&root, sources, load_errors, usize_bits)?;
+        project.report(&project.check(), |file| {
+            report_path_from(file, Path::new(""))
+        })?
+    } else {
+        let source = snapshot["source"]
+            .as_str()
+            .ok_or("snapshot is missing source text")?;
+        let options = CheckOptions {
+            usize_bits,
+            ..CheckOptions::default()
+        };
+        let mut diagnostics = check_source_with_options(source, &options);
+        for diagnostic in &mut diagnostics.items {
+            if version < 3 {
+                diagnostic.fix = None;
+            }
+            if version == 1 || (version == 2 && diagnostic.code == "O003") {
+                diagnostic.related.clear();
+            }
+        }
+        diagnostics.report(path, source)
     };
-    let mut diagnostics = check_source_with_options(source, &options);
-    for diagnostic in &mut diagnostics.items {
-        if version < 3 {
-            diagnostic.fix = None;
-        }
-        if version == 1 || (version == 2 && diagnostic.code == "O003") {
-            diagnostic.related.clear();
-        }
-    }
-    let actual = diagnostics.report(path, source);
     if &actual == expected {
         println!("replayed {path}");
         Ok(0)

@@ -97,7 +97,7 @@ Returning a reference requires `from(param, …)` after the result type to decla
 
 `use std::num::min_u32;` imports a public function from a standard library module built into the compiler. Each source module can import it explicitly. If the current module declares `mod std;` or `pub mod std;`, the name resolves as an ordinary submodule. Paths beginning with `crate::` resolve from the project root module.
 
-Standard library imports use the project commands `check` and `build`. The single-file commands `snapshot` and `replay` still take one source file as input. [Standard library interfaces](../stdlib/README.md)
+Standard library imports use the project commands `check` and `build`. Use a package snapshot to replay diagnostics involving standard library imports. [Standard library interfaces](../stdlib/README.md)
 
 ## C Imports
 

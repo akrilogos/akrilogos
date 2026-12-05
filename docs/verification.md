@@ -66,6 +66,14 @@ The initial version reserves the following rule IDs. Each one identifies an acce
 
 When a syntax or name error leaves later checks without required information, suppress derivative diagnostics from the same root cause. Errors that independently apply to the same span each use their own rule ID.
 
+## Snapshot and Replay
+
+`ak snapshot` uses the package discovered from the current directory. `ak snapshot --manifest-path path/to/Ak.toml` selects a package explicitly. Both forms write version 4 JSON with the root source path, a map of loaded project sources, a map of module load errors, the checker `usize_bits`, and the expected `ak check --json` report. Paths are relative to the package root. Save the JSON outside the package if you intend to remove the original sources before replay.
+
+`ak replay case.json` resolves project modules from the captured inputs in memory and uses the replaying compiler's bundled standard library. Use the same compiler version to reproduce a report across machines. Replay exits with status 0 when the report matches, including when the recorded check rejected the program. It prints the new JSON report and exits with status 1 on a mismatch. Invalid snapshots exit with status 2.
+
+`ak snapshot path/to/file.ak` writes a version 3 single-file snapshot. Replay also accepts versions 1 and 2.
+
 ## Conformance Cases and Replayable Acceptance
 
 Conformance cases record rule IDs, source code, target configuration, and expected results. Rejection cases specify the primary diagnostic and its span. Acceptance cases require static checks to pass. Cases involving runtime behavior also supply observable inputs and assertions. Syntax cases additionally verify parse trees and canonical formatting. Incremental cases make a minimal change and verify which tasks are actually recomputed and whether incremental and full results agree. ABI cases retain the release baseline and callers built against it for the same target.

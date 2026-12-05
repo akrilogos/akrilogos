@@ -104,6 +104,97 @@ fn replays_borrow_diagnostics_with_and_without_related_spans() {
 }
 
 #[test]
+fn replays_cross_module_effect_diagnostics_without_the_package() {
+    let dir = TestDir::new("package-snapshot");
+    succeeded(ak(&dir.0, &["new", "demo"]));
+    let src = dir.0.join("demo/src");
+    let main = "mod helper; use helper::work; fn main() -> unit { return work(); }";
+    fs::write(
+        src.join("main.ak"),
+        main.replace("-> unit", "-> unit effects(io)"),
+    )
+    .unwrap();
+    fs::write(
+        src.join("helper.ak"),
+        "use std::num::min_u32; pub fn work() -> unit effects(io) { let n = min_u32(1u32, 2u32); return unit; }",
+    )
+    .unwrap();
+
+    let passing = ak(&src, &["snapshot"]);
+    assert!(passing.status.success(), "{:?}", passing.stderr);
+    let passing_report: serde_json::Value = serde_json::from_slice(&passing.stdout).unwrap();
+    assert_eq!(
+        passing_report["expected"]["diagnostics"],
+        serde_json::json!([])
+    );
+    fs::write(dir.0.join("passing.json"), passing.stdout).unwrap();
+
+    fs::write(src.join("main.ak"), main).unwrap();
+    let check = ak(&src, &["check", "--json", "--no-incremental"]);
+    assert_eq!(check.status.code(), Some(1));
+    let report: serde_json::Value = serde_json::from_slice(&check.stdout).unwrap();
+    let span = report["diagnostics"][0]["primary"].clone();
+    let start = span["start"].as_u64().unwrap() as usize;
+    let end = span["end"].as_u64().unwrap() as usize;
+    assert_eq!(report["diagnostics"][0]["rule_id"], "E001");
+    assert_eq!(span["path"], "src/main.ak");
+    assert_eq!(&main[start..end], "work()");
+
+    let discovered = ak(&src, &["snapshot"]);
+    let explicit = ak(&dir.0, &["snapshot", "--manifest-path", "demo/Ak.toml"]);
+    assert!(discovered.status.success(), "{:?}", discovered.stderr);
+    assert!(explicit.status.success(), "{:?}", explicit.stderr);
+    assert_eq!(discovered.stdout, explicit.stdout);
+    let mut snapshot: serde_json::Value = serde_json::from_slice(&explicit.stdout).unwrap();
+    assert_eq!(snapshot["snapshot_version"], 4);
+    assert_eq!(snapshot["path"], "src/main.ak");
+    assert_eq!(snapshot["sources"].as_object().unwrap().len(), 2);
+    assert_eq!(snapshot["expected"], report);
+
+    fs::remove_dir_all(dir.0.join("demo")).unwrap();
+    succeeded(ak(&dir.0, &["replay", "passing.json"]));
+    let case = dir.0.join("case.json");
+    fs::write(&case, explicit.stdout).unwrap();
+    succeeded(ak(&dir.0, &["replay", "case.json"]));
+
+    snapshot["sources"]["src/helper.ak"] = "pub fn work() -> unit { return unit; }".into();
+    fs::write(&case, snapshot.to_string()).unwrap();
+    let changed = ak(&dir.0, &["replay", "case.json"]);
+    assert_eq!(changed.status.code(), Some(1));
+    let actual: serde_json::Value = serde_json::from_slice(&changed.stdout).unwrap();
+    assert_eq!(actual["diagnostics"], serde_json::json!([]));
+
+    snapshot["sources"]["../outside.ak"] = "".into();
+    fs::write(&case, snapshot.to_string()).unwrap();
+    assert_eq!(ak(&dir.0, &["replay", "case.json"]).status.code(), Some(2));
+}
+
+#[test]
+fn replays_missing_modules_even_if_they_now_exist() {
+    let dir = TestDir::new("missing-module-snapshot");
+    succeeded(ak(&dir.0, &["new", "demo"]));
+    let package = dir.0.join("demo");
+    fs::write(
+        package.join("src/main.ak"),
+        "mod helper; fn main() -> unit { return unit; }",
+    )
+    .unwrap();
+    let check = ak(&package, &["check", "--json", "--no-incremental"]);
+    assert_eq!(check.status.code(), Some(1));
+    let report: serde_json::Value = serde_json::from_slice(&check.stdout).unwrap();
+    assert_eq!(report["diagnostics"][0]["rule_id"], "N001");
+    let snapshot = ak(&package, &["snapshot"]);
+    assert!(snapshot.status.success(), "{:?}", snapshot.stderr);
+    let value: serde_json::Value = serde_json::from_slice(&snapshot.stdout).unwrap();
+    assert_eq!(value["expected"], report);
+
+    fs::write(package.join("src/helper.ak"), "").unwrap();
+    succeeded(ak(&package, &["check", "--no-incremental"]));
+    fs::write(package.join("case.json"), snapshot.stdout).unwrap();
+    succeeded(ak(&package, &["replay", "case.json"]));
+}
+
+#[test]
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
 fn run_builds_the_release_artifact_and_propagates_the_program_status() {
     if Command::new("clang").arg("--version").output().is_err() {

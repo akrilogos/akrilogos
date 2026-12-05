@@ -14,7 +14,7 @@ use crate::{
     diagnostics::{Diagnostic, Diagnostics, Span},
     incremental::{digest, key, Interfaces, Key, Lookup},
     lexer::lex_file,
-    parse_source, CheckOptions, CompileMode, IncrementalCache, Parser,
+    parse_source, CheckOptions, CompileMode, IncrementalCache, Parser, UsizeWidth,
 };
 
 const MIN_CACHED_SOURCE_BYTES: usize = 4096;
@@ -27,6 +27,8 @@ pub struct Project {
     files: Vec<SourceFile>,
     diagnostics: Diagnostics,
     standard_modules: BTreeMap<String, usize>,
+    module_load_errors: BTreeMap<PathBuf, String>,
+    usize_bits: UsizeWidth,
 }
 
 struct SourceFile {
@@ -46,6 +48,21 @@ struct ChildModule {
     public: bool,
 }
 
+type ModuleReader<'a> =
+    dyn FnMut(&Path, &dyn Fn(&Path) -> bool) -> Result<(PathBuf, String), String> + 'a;
+
+fn read_disk_module(
+    path: &Path,
+    is_ancestor: &dyn Fn(&Path) -> bool,
+) -> Result<(PathBuf, String), String> {
+    let canonical = path.canonicalize().map_err(|error| error.to_string())?;
+    if is_ancestor(&canonical) {
+        return Err("module file refers to an ancestor source".into());
+    }
+    let source = fs::read_to_string(&canonical).map_err(|error| error.to_string())?;
+    Ok((canonical, source))
+}
+
 impl Project {
     pub fn load(root: &Path) -> io::Result<Self> {
         Self::load_with_cache(root, None)
@@ -58,22 +75,66 @@ impl Project {
     fn load_with_cache(root: &Path, mut cache: Option<&mut IncrementalCache>) -> io::Result<Self> {
         let canonical = root.canonicalize()?;
         let source = fs::read_to_string(&canonical)?;
-        let directory = root.parent().unwrap_or(Path::new(""));
-        let mut project = Self {
+        let mut project = Self::new(CheckOptions::default().usize_bits);
+        project.load_root(root, canonical, source, &mut cache, &mut read_disk_module);
+        Ok(project)
+    }
+
+    /// Load a project from captured module inputs without reading the filesystem.
+    #[doc(hidden)]
+    pub fn load_snapshot(
+        root: &Path,
+        mut sources: BTreeMap<PathBuf, String>,
+        mut load_errors: BTreeMap<PathBuf, String>,
+        usize_bits: UsizeWidth,
+    ) -> Result<Self, String> {
+        let source = sources
+            .remove(root)
+            .ok_or("snapshot is missing its root source")?;
+        let mut project = Self::new(usize_bits);
+        project.load_root(root, root.to_owned(), source, &mut None, &mut |path, _| {
+            if let Some(source) = sources.remove(path) {
+                Ok((path.to_owned(), source))
+            } else {
+                Err(load_errors
+                    .remove(path)
+                    .unwrap_or_else(|| "module file is absent from the snapshot".into()))
+            }
+        });
+        if !sources.is_empty() || !load_errors.is_empty() {
+            return Err("snapshot contains inputs outside its module graph".into());
+        }
+        Ok(project)
+    }
+
+    fn new(usize_bits: UsizeWidth) -> Self {
+        Self {
             files: Vec::new(),
             diagnostics: Diagnostics::default(),
             standard_modules: BTreeMap::new(),
-        };
-        project.load_file(
+            module_load_errors: BTreeMap::new(),
+            usize_bits,
+        }
+    }
+
+    fn load_root(
+        &mut self,
+        root: &Path,
+        identity: PathBuf,
+        source: String,
+        cache: &mut Option<&mut IncrementalCache>,
+        read_module: &mut ModuleReader<'_>,
+    ) {
+        let directory = root.parent().unwrap_or(Path::new(""));
+        self.load_file(
             root.to_owned(),
-            Some(canonical),
+            Some(identity),
             source,
-            directory,
-            None,
-            &mut cache,
+            (directory, None),
+            cache,
+            read_module,
         );
-        project.load_standard_modules(&mut cache);
-        Ok(project)
+        self.load_standard_modules(cache, read_module);
     }
 
     fn load_file(
@@ -81,9 +142,9 @@ impl Project {
         path: PathBuf,
         canonical: Option<PathBuf>,
         source: String,
-        directory: &Path,
-        parent: Option<usize>,
+        (directory, parent): (&Path, Option<usize>),
         cache: &mut Option<&mut IncrementalCache>,
+        read_module: &mut ModuleReader<'_>,
     ) -> usize {
         let file = self.files.len();
         let module_key = if let Some(parent) = parent {
@@ -133,7 +194,7 @@ impl Project {
         });
 
         if parsed {
-            self.load_children(file, directory, cache);
+            self.load_children(file, directory, cache, read_module);
         }
         file
     }
@@ -143,6 +204,7 @@ impl Project {
         file: usize,
         directory: &Path,
         cache: &mut Option<&mut IncrementalCache>,
+        read_module: &mut ModuleReader<'_>,
     ) {
         let mut declared = BTreeSet::new();
         for module in self.files[file].program.modules.clone() {
@@ -157,23 +219,20 @@ impl Project {
 
             let stem = directory.join(&module.name);
             let path = stem.with_extension("ak");
-            let input = path.canonicalize().and_then(|canonical| {
-                if self
-                    .ancestors(file)
-                    .any(|ancestor| self.files[ancestor].canonical.as_ref() == Some(&canonical))
-                {
-                    return Err(io::Error::new(
-                        io::ErrorKind::InvalidData,
-                        "module file refers to an ancestor source",
-                    ));
-                }
-                let source = fs::read_to_string(&canonical)?;
-                Ok((canonical, source))
+            let input = read_module(&path, &|candidate| {
+                self.ancestors(file)
+                    .any(|ancestor| self.files[ancestor].canonical.as_deref() == Some(candidate))
             });
             match input {
                 Ok((canonical, source)) => {
-                    let child =
-                        self.load_file(path, Some(canonical), source, &stem, Some(file), cache);
+                    let child = self.load_file(
+                        path,
+                        Some(canonical),
+                        source,
+                        (&stem, Some(file)),
+                        cache,
+                        read_module,
+                    );
                     self.files[file].children.insert(
                         module.name,
                         ChildModule {
@@ -182,14 +241,17 @@ impl Project {
                         },
                     );
                 }
-                Err(error) => self.diagnostics.push(Diagnostic::error(
-                    module.span,
-                    "N001",
-                    format!(
-                        "cannot load module `{}` from `{}.ak`: {error}",
-                        module.name, module.name
-                    ),
-                )),
+                Err(error) => {
+                    self.diagnostics.push(Diagnostic::error(
+                        module.span,
+                        "N001",
+                        format!(
+                            "cannot load module `{}` from `{}.ak`: {error}",
+                            module.name, module.name
+                        ),
+                    ));
+                    self.module_load_errors.insert(path, error);
+                }
             }
         }
     }
@@ -205,7 +267,11 @@ impl Project {
             && !self.files[file].children.contains_key("std")
     }
 
-    fn load_standard_modules(&mut self, cache: &mut Option<&mut IncrementalCache>) {
+    fn load_standard_modules(
+        &mut self,
+        cache: &mut Option<&mut IncrementalCache>,
+        read_module: &mut ModuleReader<'_>,
+    ) {
         let mut requested = BTreeSet::new();
         for (file, source) in self.files.iter().enumerate() {
             if source.program.needs_std_bytes {
@@ -227,7 +293,14 @@ impl Project {
                 continue;
             };
             let path = Path::new("<stdlib>").join(&name).with_extension("ak");
-            let file = self.load_file(path, None, module.source.into(), Path::new(""), None, cache);
+            let file = self.load_file(
+                path,
+                None,
+                module.source.into(),
+                (Path::new(""), None),
+                cache,
+                read_module,
+            );
             for import in &self.files[file].program.imports {
                 if let [_, dependency, ..] = import.modules.as_slice() {
                     if self.is_standard_import(file, import) {
@@ -306,7 +379,10 @@ impl Project {
             }
         }
         if diagnostics.items.len() == declaration_errors {
-            let mut options = CheckOptions::default();
+            let mut options = CheckOptions {
+                usize_bits: self.usize_bits,
+                ..CheckOptions::default()
+            };
             if [
                 "base64",
                 "bytes",
@@ -466,6 +542,13 @@ impl Project {
                 file.source.as_bytes(),
             ))
         })
+    }
+
+    #[doc(hidden)]
+    pub fn module_load_errors(&self) -> impl Iterator<Item = (&Path, &str)> {
+        self.module_load_errors
+            .iter()
+            .map(|(path, error)| (path.as_path(), error.as_str()))
     }
 
     /// C sources needed to link a native executable using the imported standard modules.

@@ -43,7 +43,9 @@ ak snapshot path/to/file.ak > case.json
 ak replay case.json
 ```
 
-`fmt` writes canonically formatted source to standard output and preserves comments. Paths in JSON diagnostics are relative to the package root for manifest-based checks and to the working directory for standalone files. `snapshot` saves a single source file, the target `usize` width, and the expected diagnostic report. `replay` can check the saved source directly.
+`fmt` writes canonically formatted source to standard output and preserves comments. Paths in JSON diagnostics are relative to the package root for manifest-based checks and to the working directory for standalone files. With an explicit source file, `snapshot` saves a single-file check case.
+
+Run `ak snapshot > case.json` from a package directory, or use `ak snapshot --manifest-path path/to/Ak.toml > case.json`. A package snapshot saves the entry file path, loaded project sources, module load errors, checker `usize` width, and the expected JSON diagnostic report. It can record both passing and failing checks. Run `ak replay case.json` to compare the report against a fresh check using the saved sources and the replaying compiler's bundled standard library. The original checkout is unnecessary. [Snapshot and replay contract](docs/verification.md#snapshot-and-replay)
 
 The command line uses the host's `usize` width. When embedding the frontend, use `check_source_with_options` to specify the target width and resource types supplied by the example environment, such as `Item` in the core syntax examples. Capability grants and foreign primitive interfaces with consumption contracts are still pending.
 
