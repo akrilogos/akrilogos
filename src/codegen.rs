@@ -273,15 +273,17 @@ poll:"
             writeln!(ir, "  %ready = icmp eq i32 %tag, 1").unwrap();
             writeln!(
                 ir,
-                "  br i1 %ready, label %ready_exit, label %wait
-wait:
+                "  br i1 %ready, label %ready_exit, label %check_wake
+check_wake:
   %deadline = load i64, ptr %wake
+  %immediate = icmp eq i64 %deadline, 0
+  br i1 %immediate, label %poll, label %wait
+wait:
   call void @ak_task_runtime_wait(ptr {clock}, i64 %deadline)
   br label %poll
 ready_exit:"
             )
             .unwrap();
-            writeln!(ir, "  call void @ak.{index}.cancel(ptr %frame)").unwrap();
             if entry.result == Type::Plain("unit".into()) {
                 writeln!(ir, "  ret i32 0").unwrap();
             } else {
@@ -1013,10 +1015,16 @@ done:
             args = arguments.concat(),
         )
         .unwrap();
+        // Both normal returns and cancellation clean up children before
+        // marking a frame finished. A terminal frame only needs deallocation.
         writeln!(
             ir,
             "define internal void @ak.{id}.cancel(ptr %frame) {{
-entry:"
+entry:
+  %state = load i32, ptr %frame
+  %finished = icmp eq i32 %state, {TASK_FINISHED}
+  br i1 %finished, label %done, label %cleanup
+cleanup:"
         )
         .unwrap();
         for &(field, child) in frame.children.iter().rev() {
@@ -1024,27 +1032,28 @@ entry:"
                 ir,
                 "  %slot{field} = getelementptr %ak.{id}.frame, ptr %frame, i32 0, i32 {field}
   %child{field} = load ptr, ptr %slot{field}
+  %has_child{field} = icmp ne ptr %child{field}, null
+  br i1 %has_child{field}, label %drop{field}, label %next{field}
+drop{field}:
   call void @ak.{child}.drop(ptr %child{field})
-  store ptr null, ptr %slot{field}"
+  br label %next{field}
+next{field}:"
             )
             .unwrap();
         }
         writeln!(
             ir,
             "  store i32 {TASK_FINISHED}, ptr %frame
+  br label %done
+done:
   ret void
 }}
-define internal void @ak.{id}.drop(ptr %frame) {{
+define internal void @ak.{id}.drop(ptr nonnull %frame) {{
 entry:
-  %empty = icmp eq ptr %frame, null
-  br i1 %empty, label %done, label %cleanup
-cleanup:
   call void @ak.{id}.cancel(ptr %frame)
   %allocator_slot = getelementptr %ak.{id}.frame, ptr %frame, i32 0, i32 1
   %allocator = load ptr, ptr %allocator_slot
   call void @ak_task_runtime_free(ptr %allocator, ptr %frame)
-  br label %done
-done:
   ret void
 }}"
         )
@@ -1054,7 +1063,7 @@ done:
         let step_type = task_step_type(self.module.functions, self.function, &self.types);
         writeln!(
             ir,
-            "define internal {step_type} @ak.{id}(ptr %frame, ptr %wake, {input} %input) {{
+            "define internal {step_type} @ak.{id}(ptr %frame, ptr nonnull %wake, {input} %input) {{
 entry:"
         )
         .unwrap();
@@ -1290,8 +1299,15 @@ finished:
 
     fn drop_task_slot(&mut self, slot: &str, id: usize) {
         let task = self.load("ptr", slot);
+        let live = self.instruction("i1", format_args!("icmp ne ptr {}, null", task.operand));
+        let drop = self.fresh_label();
+        let next = self.fresh_label();
+        self.branch(&live, drop, next);
+        self.label(drop);
         writeln!(self.body, "  call void @ak.{id}.drop(ptr {})", task.operand).unwrap();
         self.store(slot, &Value::new("ptr", "null".into()));
+        self.jump(next);
+        self.label(next);
     }
 
     fn cleanup_from(&mut self, depth: usize) {
@@ -1360,11 +1376,8 @@ finished:
                 let value = self.expr(expr);
                 let resume = self.fresh_label();
                 if self.function.kind == FunctionKind::Async {
-                    writeln!(
-                        self.body,
-                        "  call zeroext i1 @ak_task_runtime_wait_until(ptr null, ptr %wake, i64 0)"
-                    )
-                    .unwrap();
+                    // Async steps always receive a driver or explicit-poll wake slot.
+                    writeln!(self.body, "  store i64 0, ptr %wake").unwrap();
                 }
                 self.suspend(resume, value);
                 self.label(resume);
@@ -2150,7 +2163,14 @@ finished:
                 .get(1)
                 .map_or_else(|| Value::constant("i8", 0), |input| self.expr(input));
             let task = self.reload_spill(task, saved);
-            let wake = if self.task.is_some() { "%wake" } else { "null" };
+            let wake = if self.task.is_some() {
+                "%wake".to_owned()
+            } else {
+                let slot = self.fresh_value();
+                writeln!(self.allocas, "  {slot} = alloca i64").unwrap();
+                self.store(&slot, &Value::new("i64", "-1".into()));
+                slot
+            };
             let kind = if name == "poll" {
                 TaskStepKind::Poll
             } else {
@@ -2164,7 +2184,7 @@ finished:
                 TaskStepKind::Coroutine(item.clone())
             };
             return self
-                .step(&task, wake, &input)
+                .step(&task, &wake, &input)
                 .with_kind(ValueKind::TaskStep(kind.variants()));
         }
         if name == "cancel" && self.inferred_types.task_operations.contains(&token_offset) {
@@ -2320,8 +2340,8 @@ finished:
                 .unwrap();
                 slot
             };
-            self.cleanups.last_mut().unwrap().push((slot.clone(), id));
-            self.drop_task_slot(&slot, id);
+            // Each construction site owns a slot. Loop backedges clean up
+            // their scopes before the same site can run again.
             let task = self
                 .instruction(
                     "ptr",
@@ -2339,6 +2359,7 @@ finished:
             self.cleanups.last_mut().unwrap().truncate(scope);
             self.label(on_success);
             self.store(&slot, &task);
+            self.cleanups.last_mut().unwrap().push((slot, id));
             return task;
         }
         self.instruction(

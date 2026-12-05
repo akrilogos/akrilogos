@@ -1093,12 +1093,19 @@ async fn pending(clock: TaskClock) -> unit effects(nondeterministic) {
     return unit;
 }
 
+async fn parent(allocator: TaskAllocator, clock: TaskClock) -> unit
+    effects(allocate, nondeterministic, release) {
+    return start_task(allocator, pending(clock), return unit).await;
+}
+
 async fn main(allocator: TaskAllocator, clock: TaskClock) -> u32
     effects(allocate, foreign, nondeterministic, release) {
     let _ = start_task(allocator, pending(clock), return 1);
-    let running = start_task(allocator, pending(clock), return 2);
+    let running = start_task(allocator, parent(allocator, clock), return 2);
     match poll(running) { .Pending {} .Ready { return 3; } .Terminated { return 99; } }
     sleep_ms(clock, 5).await;
+    cancel(running);
+    cancel(running);
     let _ = start_task(allocator, pending(clock), return unsafe { test_counts() });
     return 4;
 }
@@ -1118,7 +1125,7 @@ static uint64_t ticks = 1;
 
 static void *allocate(const struct ak_task_allocator *allocator, size_t size) {
     (void)allocator;
-    return ++allocations == 3 ? NULL : malloc(size);
+    return ++allocations == 4 ? NULL : malloc(size);
 }
 static void release(const struct ak_task_allocator *allocator, void *memory) {
     (void)allocator;
@@ -1144,11 +1151,11 @@ const struct ak_task_clock *ak_task_runtime_entry_clock(void) {
     return &clock;
 }
 uint32_t test_counts(void) {
-    assert(allocations == 3 && releases == 1 && waits == 1);
+    assert(allocations == 4 && releases == 2 && waits == 1);
     return 0;
 }
 static void verify_cleanup(void) {
-    assert(releases == 2);
+    assert(releases == 3);
 }
 __attribute__((constructor)) static void install_cleanup_check(void) {
     assert(atexit(verify_cleanup) == 0);
