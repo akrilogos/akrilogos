@@ -260,6 +260,40 @@ The append functions return `CryptoResult::Complete` on success. Errors preserve
 
 The hash and HMAC functions require `effects(allocate, foreign)`. Random generation requires `effects(allocate, block, foreign, io, nondeterministic)`. The timing-safe comparison requires `effects(foreign)`.
 
+### Authenticated encryption
+
+Both functions take `(destination, allocator, source, offset, count, key, key_offset, nonce, nonce_offset, aad, aad_offset, aad_count, algorithm)` and declare `effects(allocate, foreign)`.
+
+| Function | Output appended on success |
+| --- | --- |
+| `aead_seal` | Ciphertext followed by a 16-byte authentication tag |
+| `aead_open` | Plaintext from a source range that includes the tag |
+
+| `AeadAlgorithm` variant | Key bytes read at `key_offset` |
+| --- | --- |
+| `Aes128Gcm` | 16 |
+| `Aes192Gcm` | 24 |
+| `Aes256Gcm` | 32 |
+| `ChaCha20Poly1305` | 32 |
+
+Each operation reads 12 nonce bytes at `nonce_offset`. Use a unique nonce for each seal operation under the same key and supply the same nonce and associated data when opening. The caller stores or transmits the nonce and associated data. Set `aad_count` to zero when there is no associated data. Empty plaintext is supported and produces a tag by itself.
+
+`AeadResult` has the same variants as `CryptoResult` plus `AuthenticationFailed`. A sealed range shorter than the tag or a failed authentication returns `AuthenticationFailed`. All errors preserve the destination's length and bytes. Opening appends plaintext only after successful authentication.
+
+### Signatures and key agreement
+
+| Function | Result |
+| --- | --- |
+| `ed25519_public_key(destination, allocator, seed, seed_offset)` | Appends the 32-byte raw public key derived from a 32-byte private seed |
+| `ed25519_sign(destination, allocator, source, offset, count, seed, seed_offset)` | Signs the message range with the 32-byte seed and appends a 64-byte raw signature |
+| `ed25519_verify(source, offset, count, public_key, key_offset, signature, signature_offset)` | Verifies the message range using a 32-byte raw public key and a 64-byte raw signature |
+| `x25519_public_key(destination, allocator, private_key, key_offset)` | Appends the 32-byte raw public key derived from a 32-byte private key |
+| `x25519_derive(destination, allocator, private_key, key_offset, peer_public_key, peer_offset)` | Appends the 32-byte raw shared secret from the local private key and the peer's public key |
+
+Use `append_random` to generate a fresh 32-byte Ed25519 seed or X25519 private key. Ed25519 uses the original message bytes, including empty messages. Verification returns `VerifyResult::Valid`, `InvalidSignature`, `OutOfBounds`, or `BackendError`. Use the X25519 shared secret as input to the key derivation function specified by your protocol. OpenSSL rejects peer keys that produce an all-zero shared secret, which is reported as `BackendError`.
+
+These functions declare `effects(allocate, foreign)`. The functions with a destination return `CryptoResult` and preserve the destination's length and bytes on failure.
+
 ## `std::unicode`
 
 `utf8_validate(buffer, offset, count) -> ValidateUtf8` returns `Valid`, `InvalidUtf8(u32)`, or `OutOfBounds`. `utf8_count(buffer, offset, count) -> CountUtf8` returns `Count(u32)` on success and has the same failure variants. `InvalidUtf8` carries the absolute offset where the malformed or incomplete sequence starts. A valid empty range has zero code points. Both declare `foreign`.
@@ -280,9 +314,40 @@ The same integer operations are available for `u8`, `u16`, `u32`, and `usize`. P
 
 `append_field` pads a byte range to a minimum width with a fill byte and `Alignment::Left`, `Right` or `Center`. Center alignment puts odd padding on the right. `append_u64_field` applies the same layout to an integer and accepts optional `0b`, `0o`, or `0x` prefixes in bases 2, 8 and 16 respectively. `append_escaped` and `append_unescaped` encode and decode byte escapes for newline, carriage return, tab, backslash, double quote, and two-digit `\xHH` sequences. Formatting errors preserve the destination's contents and length.
 
+## `std::net`
+
+The native network library provides blocking TCP and UDP on Linux x86-64. Both use `SocketAddress` for IPv4 and IPv6 endpoints. Create empty owned handles with `empty_address`, `empty_tcp_stream`, `empty_tcp_listener`, and `empty_udp_socket`. Opening and binding require an empty socket handle. On failure it can be retried. Close consumes the handle even if closing reports an error. Use `release_address` to consume an address handle.
+
+| Address operation | Result |
+| --- | --- |
+| `parse_address(address, host, port)` | Set an address from a numeric IP and a port from 0 to 65535. IPv6 literals are unbracketed and can include a scope. |
+| `address_port(address)` | Return the port as `u32`. An empty address returns 0. |
+| `same_address(left, right)` | Compare the address family, IP address, port, and IPv6 scope. Two empty addresses compare equal. |
+
+| TCP operation | Result |
+| --- | --- |
+| `tcp_connect(stream, address)` | Connect to an endpoint with a nonzero port. |
+| `tcp_connect_host(stream, host, port)` | Resolve a hostname or numeric address and try the resolved endpoints in order. The port must be nonzero. |
+| `tcp_listen(listener, address)` | Bind and listen. Port 0 requests an ephemeral port. |
+| `tcp_listener_local_address(listener, address)` | Store the bound endpoint, including its assigned port. |
+| `tcp_accept(listener, stream)` | Wait for a connection and put it in an empty stream handle. If handle allocation fails, pending connections stay queued. |
+| `tcp_read(stream, buffer, allocator, limit)` | Append up to `limit` bytes, capped at 64 KiB per call. Returns `Transferred(count)` for a read that may be shorter than the limit, or `EndOfStream` when the peer has finished sending. A zero limit returns `Transferred(0)` on an open stream without reading. |
+| `tcp_write(stream, buffer, offset, length)` | Send from the specified byte range and return `Transferred(count)` with the number of bytes accepted. Retry any unwritten suffix separately. |
+| `close_tcp_stream(stream)`, `close_tcp_listener(listener)` | Close and consume the handle. Closing an empty handle returns `Complete`. |
+
+| UDP operation | Result |
+| --- | --- |
+| `udp_bind(socket, address)` | Bind the socket. Port 0 requests an ephemeral port. |
+| `udp_local_address(socket, address)` | Store the bound endpoint, including its assigned port. |
+| `udp_send_to(socket, address, buffer, offset, length)` | Send the supplied byte range as a single datagram to a nonzero port. An empty range sends an empty datagram. An oversized datagram returns `MessageTooLarge`. |
+| `udp_recv_from(socket, sender, buffer, allocator, limit)` | Receive one datagram, store the sender, and append its bytes up to the supplied limit, capped at 65535. If the datagram exceeds the effective limit, return `Truncated(count)` for the bytes appended and discard the rest of that datagram. An empty datagram returns `Transferred(0)`, including with a zero limit. |
+| `close_udp_socket(socket)` | Close and consume the handle. Closing an empty handle returns `Complete`. |
+
+Socket setup, address parsing and lookup, and close return `NetResult`. TCP and UDP transfers return `NetTransfer`. Reads and receives preserve the existing buffer prefix, and allocation failures occur before data is consumed. Failed operations preserve output addresses. Blocking operations declare `block`, and close also declares `release`.
+
 ## `std::http`
 
-The native HTTP library uses blocking TCP on Linux x86-64. It parses HTTP/1.0 and HTTP/1.1 and formats HTTP/1.1. Each client or server connection handles one exchange. TLS, redirects, content decompression, connection reuse, protocol upgrades, and `Expect: 100-continue` are outside this interface.
+The native HTTP library uses the same blocking TCP implementation as `std::net` on Linux x86-64. It parses HTTP/1.0 and HTTP/1.1 and formats HTTP/1.1. Each client or server connection handles one exchange. TLS, redirects, content decompression, connection reuse, protocol upgrades, and `Expect: 100-continue` are outside this interface.
 
 | Interface | Behavior |
 | --- | --- |

@@ -6,6 +6,42 @@
 use std::{fs, process::Command};
 
 #[test]
+fn aead_signatures_and_key_agreement_match_known_answers() {
+    if let Err(error) = Command::new("clang").arg("--version").output() {
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+        return;
+    }
+
+    let directory = std::env::temp_dir().join(format!(
+        "akrilogos-crypto-algorithms-{}",
+        std::process::id()
+    ));
+    fs::create_dir(&directory).unwrap();
+    fs::write(
+        directory.join("main.ak"),
+        include_str!("stdlib_crypto/main.ak"),
+    )
+    .unwrap();
+
+    let built = Command::new(env!("CARGO_BIN_EXE_ak"))
+        .current_dir(&directory)
+        .args(["build", "--release", "main.ak", "-o", "program"])
+        .output()
+        .unwrap();
+    let result = built
+        .status
+        .success()
+        .then(|| Command::new(directory.join("program")).status().unwrap());
+    fs::remove_dir_all(directory).unwrap();
+    assert!(
+        built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    assert_eq!(result.unwrap().code(), Some(0));
+}
+
+#[test]
 fn crypto_appends_known_answers_and_checks_ranges() {
     if let Err(error) = Command::new("clang").arg("--version").output() {
         assert_eq!(error.kind(), std::io::ErrorKind::NotFound);

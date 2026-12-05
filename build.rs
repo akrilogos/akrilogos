@@ -17,7 +17,7 @@ fn main() {
     let mut compiler = DefaultHasher::new();
     env::var("TARGET").unwrap().hash(&mut compiler);
     hash_sources(Path::new("src"), &["rs"], &mut compiler);
-    hash_sources(Path::new("stdlib"), &["ak", "c"], &mut compiler);
+    hash_sources(Path::new("stdlib"), &["ak", "c", "h"], &mut compiler);
     fs::read("Cargo.lock").unwrap().hash(&mut compiler);
     println!("cargo:rerun-if-changed=Cargo.lock");
     println!(
@@ -32,7 +32,7 @@ fn main() {
         println!("cargo:rerun-if-env-changed={name}");
     }
 
-    let adapters = ["io", "http", "math", "thread", "task"];
+    let adapters = ["io", "http", "net", "math", "thread", "task"];
     for adapter in adapters {
         println!("cargo:rerun-if-changed=stdlib/{adapter}.c");
     }
@@ -43,6 +43,7 @@ fn main() {
     if target == "x86_64-unknown-linux-gnu" && env::var("HOST").unwrap() == target {
         let directory = out.join("native-adapters");
         fs::create_dir_all(&directory).unwrap();
+        fs::copy("stdlib/net.h", directory.join("net.h")).unwrap();
         let entries = thread::scope(|scope| {
             let jobs = adapters.map(|adapter| {
                 let directory = &directory;

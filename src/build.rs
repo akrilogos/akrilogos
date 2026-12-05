@@ -222,7 +222,7 @@ pub(super) fn build(options: BuildOptions, emit_llvm: bool) -> Result<Option<Pat
     {
         adapters.push(("std-task.c", include_str!("../stdlib/task.c")));
     }
-    for &(name, source) in &adapters {
+    for (name, source) in project.native_headers().chain(adapters.iter().copied()) {
         fs::write(scratch.0.join(name), source)
             .map_err(|error| format!("writing {name}: {error}"))?;
     }

@@ -402,6 +402,7 @@ impl Project {
                 "fmt",
                 "http",
                 "io",
+                "net",
                 "unicode",
             ]
             .iter()
@@ -432,6 +433,11 @@ impl Project {
                 options
                     .resource_types
                     .extend(["HttpHead", "HttpListener", "HttpConnection"].map(String::from));
+            }
+            if self.standard_modules.contains_key("net") {
+                options.resource_types.extend(
+                    ["SocketAddress", "TcpStream", "TcpListener", "UdpSocket"].map(String::from),
+                );
             }
             if self.standard_modules.contains_key("process") {
                 options
@@ -582,6 +588,15 @@ impl Project {
 
     /// C sources needed to link a native executable using the imported standard modules.
     pub fn native_sources(&self) -> impl Iterator<Item = (&'static str, &'static str)> + '_ {
+        self.native_files().filter(|(name, _)| name.ends_with(".c"))
+    }
+
+    /// Headers staged next to the bundled C sources.
+    pub fn native_headers(&self) -> impl Iterator<Item = (&'static str, &'static str)> + '_ {
+        self.native_files().filter(|(name, _)| name.ends_with(".h"))
+    }
+
+    fn native_files(&self) -> impl Iterator<Item = (&'static str, &'static str)> + '_ {
         self.standard_modules
             .keys()
             .filter_map(|name| standard_module(name))
@@ -633,6 +648,8 @@ struct StandardModule {
 fn standard_module(name: &str) -> Option<StandardModule> {
     const IO: (&str, &str) = ("std-io.c", include_str!("../stdlib/io.c"));
     const COMPRESS: (&str, &str) = ("std-compress.c", include_str!("../stdlib/compress.c"));
+    const NET: (&str, &str) = ("std-net.c", include_str!("../stdlib/net.c"));
+    const NET_HEADER: (&str, &str) = ("net.h", include_str!("../stdlib/net.h"));
     const RUNTIME: &[(&str, &str)] = &[IO];
     let (source, native_sources) = match name {
         "ascii" => (include_str!("../stdlib/ascii.ak"), &[][..]),
@@ -647,7 +664,12 @@ fn standard_module(name: &str) -> Option<StandardModule> {
         "hex" => (include_str!("../stdlib/hex.ak"), RUNTIME),
         "http" => (
             include_str!("../stdlib/http.ak"),
-            &[IO, ("std-http.c", include_str!("../stdlib/http.c"))][..],
+            &[
+                IO,
+                NET,
+                NET_HEADER,
+                ("std-http.c", include_str!("../stdlib/http.c")),
+            ][..],
         ),
         "io" => (include_str!("../stdlib/io.ak"), RUNTIME),
         "bytes" => (include_str!("../stdlib/bytes.ak"), RUNTIME),
@@ -658,6 +680,7 @@ fn standard_module(name: &str) -> Option<StandardModule> {
             &[("std-math.c", include_str!("../stdlib/math.c"))][..],
         ),
         "mem" => (include_str!("../stdlib/mem.ak"), &[][..]),
+        "net" => (include_str!("../stdlib/net.ak"), &[IO, NET, NET_HEADER][..]),
         "num" => (include_str!("../stdlib/num.ak"), &[][..]),
         "process" => (include_str!("../stdlib/process.ak"), RUNTIME),
         "thread" => (

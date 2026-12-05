@@ -2,21 +2,12 @@
 #define _GNU_SOURCE
 #endif
 
-#include <errno.h>
-#include <netdb.h>
-#include <stdint.h>
+#include "net.h"
+
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <sys/socket.h>
 #include <unistd.h>
-
-typedef struct ByteBuffer ByteBuffer;
-typedef struct Allocator Allocator;
-typedef struct {
-    size_t length;
-    uint8_t bytes[];
-} StaticStr;
 
 uint32_t ak_std_byte_len(ByteBuffer *const *slot);
 const uint8_t *ak_std_byte_data(ByteBuffer *const *slot);
@@ -202,10 +193,7 @@ static enum Result fill(Reader *reader) {
     if (reader->pending.length != 0 || reader->fd < 0) {
         return COMPLETE;
     }
-    ssize_t count;
-    do {
-        count = recv(reader->fd, reader->buffer, sizeof(reader->buffer), 0);
-    } while (count < 0 && errno == EINTR);
+    ssize_t count = ak_net_tcp_read(reader->fd, reader->buffer, sizeof(reader->buffer));
     if (count < 0) {
         return IO_ERROR;
     }
@@ -710,54 +698,24 @@ uint32_t ak_std_http_format_response(ByteBuffer **output, const Allocator *const
 }
 
 static enum Result open_socket(const StaticStr *host, uint32_t port, int server, int *output) {
-    char hostname[256];
-    if (host->length == 0 || host->length >= sizeof(hostname) ||
-        memchr(host->bytes, 0, host->length) || port > UINT16_MAX || (!server && port == 0)) {
+    switch (ak_net_tcp_open_host(host, port, server, output)) {
+    case NET_OK:
+        return COMPLETE;
+    case NET_INVALID_ADDRESS:
         return INVALID_MESSAGE;
+    case NET_ALLOCATION_FAILED:
+        return ALLOCATION_FAILED;
+    case NET_RESOLUTION_FAILED:
+        return RESOLUTION_FAILED;
+    default:
+        return IO_ERROR;
     }
-    memcpy(hostname, host->bytes, host->length);
-    hostname[host->length] = 0;
-    char service[6];
-    snprintf(service, sizeof(service), "%u", port);
-    struct addrinfo hints = {.ai_family = AF_UNSPEC, .ai_socktype = SOCK_STREAM,
-                             .ai_protocol = IPPROTO_TCP, .ai_flags = AI_NUMERICSERV};
-    struct addrinfo *addresses;
-    int lookup = getaddrinfo(hostname, service, &hints, &addresses);
-    if (lookup != 0) {
-        return lookup == EAI_MEMORY ? ALLOCATION_FAILED : RESOLUTION_FAILED;
-    }
-    enum Result result = IO_ERROR;
-    for (const struct addrinfo *address = addresses; address != NULL; address = address->ai_next) {
-        int fd = socket(address->ai_family, address->ai_socktype | SOCK_CLOEXEC, address->ai_protocol);
-        if (fd < 0) {
-            continue;
-        }
-        int opened;
-        if (server) {
-            int reuse = 1;
-            setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
-            opened = bind(fd, address->ai_addr, address->ai_addrlen) == 0 && listen(fd, SOMAXCONN) == 0;
-        } else {
-            opened = connect(fd, address->ai_addr, address->ai_addrlen) == 0;
-        }
-        if (opened) {
-            *output = fd;
-            result = COMPLETE;
-            break;
-        }
-        close(fd);
-    }
-    freeaddrinfo(addresses);
-    return result;
 }
 
 static enum Result send_all(int fd, Slice bytes) {
     while (bytes.length) {
         size_t count = bytes.length < 65536 ? bytes.length : 65536;
-        ssize_t sent = send(fd, bytes.bytes, count, MSG_NOSIGNAL);
-        if (sent < 0 && errno == EINTR) {
-            continue;
-        }
+        ssize_t sent = ak_net_tcp_write(fd, bytes.bytes, count);
         if (sent <= 0) {
             return IO_ERROR;
         }
@@ -841,15 +799,9 @@ uint32_t ak_std_http_local_port(HttpListener *const *listener) {
     if (*listener == NULL) {
         return 0;
     }
-    struct sockaddr_storage address;
-    socklen_t length = sizeof(address);
-    if (getsockname((*listener)->fd, (struct sockaddr *)&address, &length) != 0) {
-        return 0;
-    }
-    if (address.ss_family == AF_INET) {
-        return ntohs(((const struct sockaddr_in *)&address)->sin_port);
-    }
-    return ntohs(((const struct sockaddr_in6 *)&address)->sin6_port);
+    SocketAddress address;
+    return ak_net_local_address((*listener)->fd, &address) == NET_OK ?
+           ak_net_address_port(&address) : 0;
 }
 
 void ak_std_http_close_listener(HttpListener *listener) {
@@ -863,10 +815,7 @@ uint32_t ak_std_http_accept(HttpListener *const *listener, HttpConnection **conn
     if (*listener == NULL || *connection != NULL) {
         return INVALID_STATE;
     }
-    int fd;
-    do {
-        fd = accept4((*listener)->fd, NULL, NULL, SOCK_CLOEXEC);
-    } while (fd < 0 && errno == EINTR);
+    int fd = ak_net_tcp_accept((*listener)->fd);
     if (fd < 0) {
         return IO_ERROR;
     }

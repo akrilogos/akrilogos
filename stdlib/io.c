@@ -405,6 +405,24 @@ uint32_t ak_std_append_byte(ByteBuffer **slot, const Allocator *const *allocator
     return 0;
 }
 
+// Reserve writable storage without changing the logical byte length.
+uint8_t *ak_std_reserve_byte_tail(ByteBuffer **slot, const Allocator *const *allocator,
+                                  uint32_t count) {
+    uint32_t length = ak_std_byte_len(slot);
+    if (count == 0 || count > UINT32_MAX - length ||
+        ak_std_reserve_bytes(slot, allocator, length + count)) {
+        return NULL;
+    }
+    return (*slot)->bytes + length;
+}
+
+// Call after writing at most the number of bytes reserved above.
+void ak_std_commit_byte_tail(ByteBuffer **slot, uint32_t count) {
+    if (count != 0) {
+        (*slot)->length += count;
+    }
+}
+
 // Shared with native standard modules that produce bytes directly.
 uint32_t ak_std_append_raw(ByteBuffer **destination, const Allocator *const *allocator,
                            const uint8_t *bytes, size_t count) {

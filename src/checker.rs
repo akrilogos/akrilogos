@@ -560,6 +560,8 @@ impl FunctionCheck<'_> {
                         | "ak_std_http_format_response"
                         | "ak_std_http_fetch"
                         | "ak_std_http_listen"
+                        | "ak_std_net_parse_address"
+                        | "ak_std_net_tcp_connect_host"
                 )
                 && param.ty == plain("Str");
             if param.comptime

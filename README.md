@@ -116,9 +116,10 @@ Use `use std::<module>::<function>;` to import from the standard library bundled
 | `std::base64` | Standard padded Base64 encoding and strict decoding |
 | `std::hex` | Uppercase and lowercase hexadecimal encoding and strict decoding |
 | `std::hash` | CRC-32, Adler-32, and FNV-1a over byte ranges |
-| `std::crypto` | SHA-256, SHA-512, HMAC-SHA-256, secure random bytes, and timing-safe byte comparison |
+| `std::crypto` | AES-GCM and ChaCha20-Poly1305 authenticated encryption, Ed25519 signatures, X25519 key agreement, SHA-256, SHA-512, HMAC-SHA-256, secure random bytes, and timing-safe byte comparison |
 | `std::unicode` | UTF-8 validation, code point counting, scalar iteration, and scalar encoding |
 | `std::fmt` | Checked unsigned integer parsing and formatting in bases 2 through 36 |
+| `std::net` | Blocking IPv4 and IPv6 TCP streams and UDP datagrams |
 | `std::http` | HTTP/1.x message parsing, HTTP/1.1 formatting, and TCP client and server interfaces |
 | `std::collections` | Dynamic arrays with sorting and binary search, and hash maps with scalar or string keys |
 | `std::io` | UTF-8 line output through standard stream handles, bulk reads, range writes, and short-write reporting |
