@@ -205,3 +205,200 @@ pub fn string_hash_map_next['m, 'c, 'k, 'a, 'v, V: Copy](map: &'m StringHashMap[
         return StringHashMapNext::AllocationFailed;
     }
 }
+
+extern "c" fn ak_std_array_list_set['l, T: Copy](list: &'l mut ArrayList[T], index: u32, value: u64) -> u32 effects(foreign);
+pub fn array_list_set['l, T: Copy](list: &'l mut ArrayList[T], index: u32, value: T) -> bool effects(foreign) {
+    return primitive_eq_u32(unsafe { ak_std_array_list_set(move(list), index, primitive_pack_scalar[T](value)) }, 0);
+}
+
+extern "c" fn ak_std_array_list_truncate['l, T: Copy](list: &'l mut ArrayList[T], length: u32) -> unit effects(foreign);
+pub fn array_list_truncate['l, T: Copy](list: &'l mut ArrayList[T], length: u32) -> unit effects(foreign) {
+    unsafe { ak_std_array_list_truncate(move(list), length) };
+    return unit;
+}
+
+extern "c" fn ak_std_array_list_reverse['l, T: Copy](list: &'l mut ArrayList[T]) -> unit effects(foreign);
+pub fn array_list_reverse['l, T: Copy](list: &'l mut ArrayList[T]) -> unit effects(foreign) {
+    unsafe { ak_std_array_list_reverse(move(list)) };
+    return unit;
+}
+
+extern "c" fn ak_std_array_list_swap_remove['l, 'o, T: Copy](list: &'l mut ArrayList[T], index: u32, value: &'o mut u64) -> u32 effects(foreign);
+pub fn array_list_swap_remove['l, 'o, T: Copy](list: &'l mut ArrayList[T], index: u32, value: &'o mut T) -> bool effects(foreign) {
+    var bits = 0u64;
+    if primitive_eq_u32(unsafe { ak_std_array_list_swap_remove(move(list), index, borrow_mut(bits)) }, 0) {
+        *value = primitive_unpack_scalar[T](bits);
+        return true;
+    }
+    return false;
+}
+
+extern "c" fn ak_std_array_list_extend['l, 'a, 's, T: Copy](list: &'l mut ArrayList[T], allocator: &'a Allocator, source: &'s ArrayList[T]) -> u32 effects(allocate, foreign);
+pub fn array_list_extend['l, 'a, 's, T: Copy](list: &'l mut ArrayList[T], allocator: &'a Allocator, source: &'s ArrayList[T]) -> bool effects(allocate, foreign) {
+    return primitive_eq_u32(unsafe { ak_std_array_list_extend(move(list), allocator, source) }, 0);
+}
+
+extern "c" fn ak_std_hash_map_capacity['m, K: Copy, V: Copy](map: &'m HashMap[K, V]) -> u32 effects(foreign);
+pub fn hash_map_capacity['m, K: Copy, V: Copy](map: &'m HashMap[K, V]) -> u32 effects(foreign) {
+    return unsafe { ak_std_hash_map_capacity(map) };
+}
+
+extern "c" fn ak_std_hash_map_clear['m, K: Copy, V: Copy](map: &'m mut HashMap[K, V]) -> unit effects(foreign);
+pub fn hash_map_clear['m, K: Copy, V: Copy](map: &'m mut HashMap[K, V]) -> unit effects(foreign) {
+    unsafe { ak_std_hash_map_clear(move(map)) };
+    return unit;
+}
+
+extern "c" fn ak_std_hash_map_contains['m, K: Copy, V: Copy](map: &'m HashMap[K, V], key: u64) -> u32 effects(foreign);
+pub fn hash_map_contains['m, K: Copy, V: Copy](map: &'m HashMap[K, V], key: K) -> bool effects(foreign) {
+    return primitive_eq_u32(unsafe { ak_std_hash_map_contains(map, primitive_pack_scalar[K](key)) }, 0);
+}
+
+extern "c" fn ak_std_string_hash_map_capacity['m, V: Copy](map: &'m StringHashMap[V]) -> u32 effects(foreign);
+pub fn string_hash_map_capacity['m, V: Copy](map: &'m StringHashMap[V]) -> u32 effects(foreign) {
+    return unsafe { ak_std_string_hash_map_capacity(map) };
+}
+
+extern "c" fn ak_std_string_hash_map_clear['m, V: Copy](map: &'m mut StringHashMap[V]) -> unit effects(foreign, release);
+pub fn string_hash_map_clear['m, V: Copy](map: &'m mut StringHashMap[V]) -> unit effects(foreign, release) {
+    unsafe { ak_std_string_hash_map_clear(move(map)) };
+    return unit;
+}
+
+extern "c" fn ak_std_string_hash_map_contains['m, 'k, V: Copy](map: &'m StringHashMap[V], key: &'k ByteBuffer) -> u32 effects(foreign);
+pub fn string_hash_map_contains['m, 'k, V: Copy](map: &'m StringHashMap[V], key: &'k ByteBuffer) -> bool effects(foreign) {
+    return primitive_eq_u32(unsafe { ak_std_string_hash_map_contains(map, key) }, 0);
+}
+
+extern "c" fn ak_std_empty_hash_set[T: Copy]() -> own HashSet[T] effects(foreign);
+pub fn empty_hash_set[T: Copy]() -> own HashSet[T] effects(foreign) {
+    return unsafe { ak_std_empty_hash_set[T]() };
+}
+
+extern "c" fn ak_std_release_hash_set[T: Copy](resource: own HashSet[T]) -> unit effects(foreign, release);
+pub fn release_hash_set[T: Copy](resource: own HashSet[T]) -> unit effects(foreign, release) {
+    unsafe { ak_std_release_hash_set(move(resource)) };
+    return unit;
+}
+
+extern "c" fn ak_std_hash_set_len['l, T: Copy](container: &'l HashSet[T]) -> u32 effects(foreign);
+pub fn hash_set_len['l, T: Copy](container: &'l HashSet[T]) -> u32 effects(foreign) {
+    return unsafe { ak_std_hash_set_len(container) };
+}
+
+extern "c" fn ak_std_empty_deque[T: Copy]() -> own Deque[T] effects(foreign);
+pub fn empty_deque[T: Copy]() -> own Deque[T] effects(foreign) {
+    return unsafe { ak_std_empty_deque[T]() };
+}
+
+extern "c" fn ak_std_release_deque[T: Copy](resource: own Deque[T]) -> unit effects(foreign, release);
+pub fn release_deque[T: Copy](resource: own Deque[T]) -> unit effects(foreign, release) {
+    unsafe { ak_std_release_deque(move(resource)) };
+    return unit;
+}
+
+extern "c" fn ak_std_deque_len['l, T: Copy](container: &'l Deque[T]) -> u32 effects(foreign);
+pub fn deque_len['l, T: Copy](container: &'l Deque[T]) -> u32 effects(foreign) {
+    return unsafe { ak_std_deque_len(container) };
+}
+
+extern "c" fn ak_std_empty_binary_heap[T: Copy]() -> own BinaryHeap[T] effects(foreign);
+pub fn empty_binary_heap[T: Copy]() -> own BinaryHeap[T] effects(foreign) {
+    return unsafe { ak_std_empty_binary_heap[T]() };
+}
+
+extern "c" fn ak_std_release_binary_heap[T: Copy](resource: own BinaryHeap[T]) -> unit effects(foreign, release);
+pub fn release_binary_heap[T: Copy](resource: own BinaryHeap[T]) -> unit effects(foreign, release) {
+    unsafe { ak_std_release_binary_heap(move(resource)) };
+    return unit;
+}
+
+extern "c" fn ak_std_binary_heap_len['l, T: Copy](container: &'l BinaryHeap[T]) -> u32 effects(foreign);
+pub fn binary_heap_len['l, T: Copy](container: &'l BinaryHeap[T]) -> u32 effects(foreign) {
+    return unsafe { ak_std_binary_heap_len(container) };
+}
+
+extern "c" fn ak_std_hash_set_insert['l, 'a, T: Copy](set: &'l mut HashSet[T], allocator: &'a Allocator, value: u64) -> u32 effects(allocate, foreign);
+pub fn hash_set_insert['l, 'a, T: Copy](set: &'l mut HashSet[T], allocator: &'a Allocator, value: T) -> bool effects(allocate, foreign) {
+    return primitive_eq_u32(unsafe { ak_std_hash_set_insert(move(set), allocator, primitive_pack_scalar[T](value)) }, 0);
+}
+
+extern "c" fn ak_std_hash_set_remove['l, T: Copy](set: &'l mut HashSet[T], value: u64) -> u32 effects(foreign);
+pub fn hash_set_remove['l, T: Copy](set: &'l mut HashSet[T], value: T) -> bool effects(foreign) {
+    return primitive_eq_u32(unsafe { ak_std_hash_set_remove(move(set), primitive_pack_scalar[T](value)) }, 0);
+}
+
+extern "c" fn ak_std_hash_set_contains['l, T: Copy](set: &'l HashSet[T], value: u64) -> u32 effects(foreign);
+pub fn hash_set_contains['l, T: Copy](set: &'l HashSet[T], value: T) -> bool effects(foreign) {
+    return primitive_eq_u32(unsafe { ak_std_hash_set_contains(set, primitive_pack_scalar[T](value)) }, 0);
+}
+
+extern "c" fn ak_std_hash_set_union['l, 'a, 'x, 'y, T: Copy](result: &'l mut HashSet[T], allocator: &'a Allocator, left: &'x HashSet[T], right: &'y HashSet[T]) -> u32 effects(allocate, foreign, release);
+pub fn hash_set_union['l, 'a, 'x, 'y, T: Copy](result: &'l mut HashSet[T], allocator: &'a Allocator, left: &'x HashSet[T], right: &'y HashSet[T]) -> bool effects(allocate, foreign, release) {
+    return primitive_eq_u32(unsafe { ak_std_hash_set_union(move(result), allocator, left, right) }, 0);
+}
+
+extern "c" fn ak_std_hash_set_intersection['l, 'a, 'x, 'y, T: Copy](result: &'l mut HashSet[T], allocator: &'a Allocator, left: &'x HashSet[T], right: &'y HashSet[T]) -> u32 effects(allocate, foreign, release);
+pub fn hash_set_intersection['l, 'a, 'x, 'y, T: Copy](result: &'l mut HashSet[T], allocator: &'a Allocator, left: &'x HashSet[T], right: &'y HashSet[T]) -> bool effects(allocate, foreign, release) {
+    return primitive_eq_u32(unsafe { ak_std_hash_set_intersection(move(result), allocator, left, right) }, 0);
+}
+
+extern "c" fn ak_std_hash_set_difference['l, 'a, 'x, 'y, T: Copy](result: &'l mut HashSet[T], allocator: &'a Allocator, left: &'x HashSet[T], right: &'y HashSet[T]) -> u32 effects(allocate, foreign, release);
+pub fn hash_set_difference['l, 'a, 'x, 'y, T: Copy](result: &'l mut HashSet[T], allocator: &'a Allocator, left: &'x HashSet[T], right: &'y HashSet[T]) -> bool effects(allocate, foreign, release) {
+    return primitive_eq_u32(unsafe { ak_std_hash_set_difference(move(result), allocator, left, right) }, 0);
+}
+
+extern "c" fn ak_std_deque_push_front['l, 'a, T: Copy](deque: &'l mut Deque[T], allocator: &'a Allocator, value: u64) -> u32 effects(allocate, foreign);
+pub fn deque_push_front['l, 'a, T: Copy](deque: &'l mut Deque[T], allocator: &'a Allocator, value: T) -> bool effects(allocate, foreign) {
+    return primitive_eq_u32(unsafe { ak_std_deque_push_front(move(deque), allocator, primitive_pack_scalar[T](value)) }, 0);
+}
+
+extern "c" fn ak_std_deque_pop_front['l, 'o, T: Copy](deque: &'l mut Deque[T], value: &'o mut u64) -> u32 effects(foreign);
+pub fn deque_pop_front['l, 'o, T: Copy](deque: &'l mut Deque[T], value: &'o mut T) -> bool effects(foreign) {
+    var bits = 0u64;
+    if primitive_eq_u32(unsafe { ak_std_deque_pop_front(move(deque), borrow_mut(bits)) }, 0) {
+        *value = primitive_unpack_scalar[T](bits);
+        return true;
+    }
+    return false;
+}
+
+extern "c" fn ak_std_deque_push_back['l, 'a, T: Copy](deque: &'l mut Deque[T], allocator: &'a Allocator, value: u64) -> u32 effects(allocate, foreign);
+pub fn deque_push_back['l, 'a, T: Copy](deque: &'l mut Deque[T], allocator: &'a Allocator, value: T) -> bool effects(allocate, foreign) {
+    return primitive_eq_u32(unsafe { ak_std_deque_push_back(move(deque), allocator, primitive_pack_scalar[T](value)) }, 0);
+}
+
+extern "c" fn ak_std_deque_pop_back['l, 'o, T: Copy](deque: &'l mut Deque[T], value: &'o mut u64) -> u32 effects(foreign);
+pub fn deque_pop_back['l, 'o, T: Copy](deque: &'l mut Deque[T], value: &'o mut T) -> bool effects(foreign) {
+    var bits = 0u64;
+    if primitive_eq_u32(unsafe { ak_std_deque_pop_back(move(deque), borrow_mut(bits)) }, 0) {
+        *value = primitive_unpack_scalar[T](bits);
+        return true;
+    }
+    return false;
+}
+
+extern "c" fn ak_std_binary_heap_push['l, 'a, T: Copy](heap: &'l mut BinaryHeap[T], allocator: &'a Allocator, priority: u64, value: u64) -> u32 effects(allocate, foreign);
+pub fn binary_heap_push['l, 'a, T: Copy](heap: &'l mut BinaryHeap[T], allocator: &'a Allocator, priority: u64, value: T) -> bool effects(allocate, foreign) {
+    return primitive_eq_u32(unsafe { ak_std_binary_heap_push(move(heap), allocator, priority, primitive_pack_scalar[T](value)) }, 0);
+}
+
+extern "c" fn ak_std_binary_heap_peek['l, 'p, 'o, T: Copy](heap: &'l BinaryHeap[T], priority: &'p mut u64, value: &'o mut u64) -> u32 effects(foreign);
+pub fn binary_heap_peek['l, 'p, 'o, T: Copy](heap: &'l BinaryHeap[T], priority: &'p mut u64, value: &'o mut T) -> bool effects(foreign) {
+    var bits = 0u64;
+    if primitive_eq_u32(unsafe { ak_std_binary_heap_peek(heap, move(priority), borrow_mut(bits)) }, 0) {
+        *value = primitive_unpack_scalar[T](bits);
+        return true;
+    }
+    return false;
+}
+
+extern "c" fn ak_std_binary_heap_pop['l, 'p, 'o, T: Copy](heap: &'l mut BinaryHeap[T], priority: &'p mut u64, value: &'o mut u64) -> u32 effects(foreign);
+pub fn binary_heap_pop['l, 'p, 'o, T: Copy](heap: &'l mut BinaryHeap[T], priority: &'p mut u64, value: &'o mut T) -> bool effects(foreign) {
+    var bits = 0u64;
+    if primitive_eq_u32(unsafe { ak_std_binary_heap_pop(move(heap), move(priority), borrow_mut(bits)) }, 0) {
+        *value = primitive_unpack_scalar[T](bits);
+        return true;
+    }
+    return false;
+}

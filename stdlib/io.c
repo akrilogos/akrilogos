@@ -3,6 +3,12 @@
 #endif
 
 #include <errno.h>
+#include <dirent.h>
+#include <fcntl.h>
+#include <sys/stat.h>
+#include <unistd.h>
+#include <locale.h>
+#include <math.h>
 #include <inttypes.h>
 #include <signal.h>
 #include <spawn.h>
@@ -986,6 +992,8 @@ uint32_t ak_std_read_bytes_from(FILE *const *stream, ByteBuffer **slot,
 typedef struct {
     FILE *stream;
     int writable;
+    int readable;
+    enum { FILE_IDLE, FILE_READING, FILE_WRITING } direction;
 } File;
 
 File *ak_std_empty_file(void) {
@@ -997,34 +1005,21 @@ enum OpenStatus {
     OPEN_PERMISSION_DENIED, OPEN_ALLOCATION_FAILED, OPEN_IO_ERROR
 };
 
-static uint32_t open_file(File **file, ByteBuffer *const *path, int writable) {
-    if (*file != NULL) {
-        return OPEN_ALREADY_OPEN;
-    }
+static int path_name(ByteBuffer *const *path, char **name) {
     uint32_t length = ak_std_byte_len(path);
     if (length == 0 || memchr((*path)->bytes, 0, length) != NULL) {
-        return OPEN_INVALID_PATH;
+        return EINVAL;
     }
-    File *opened = malloc(sizeof(*opened));
-    if (opened == NULL) {
-        return OPEN_ALLOCATION_FAILED;
+    *name = malloc((size_t)length + 1);
+    if (*name == NULL) {
+        return ENOMEM;
     }
-    char *name = malloc((size_t)length + 1);
-    if (name == NULL) {
-        free(opened);
-        return OPEN_ALLOCATION_FAILED;
-    }
-    memcpy(name, (*path)->bytes, length);
-    name[length] = '\0';
-    opened->stream = fopen(name, writable ? "wbe" : "rbe");
-    int error = errno;
-    free(name);
-    if (opened->stream != NULL) {
-        opened->writable = writable;
-        *file = opened;
-        return OPEN_COMPLETE;
-    }
-    free(opened);
+    memcpy(*name, (*path)->bytes, length);
+    (*name)[length] = '\0';
+    return 0;
+}
+
+static uint32_t open_error(int error) {
     switch (error) {
     case ENOENT:
     case ENOTDIR:
@@ -1032,6 +1027,7 @@ static uint32_t open_file(File **file, ByteBuffer *const *path, int writable) {
     case EACCES:
     case EPERM:
         return OPEN_PERMISSION_DENIED;
+    case EINVAL:
     case ENAMETOOLONG:
         return OPEN_INVALID_PATH;
     case ENOMEM:
@@ -1041,23 +1037,81 @@ static uint32_t open_file(File **file, ByteBuffer *const *path, int writable) {
     }
 }
 
+static uint32_t open_file(File **file, ByteBuffer *const *path, const char *mode,
+                          int readable, int writable) {
+    if (*file != NULL) {
+        return OPEN_ALREADY_OPEN;
+    }
+    char *name;
+    int path_error = path_name(path, &name);
+    if (path_error != 0) {
+        return open_error(path_error);
+    }
+    File *opened = malloc(sizeof(*opened));
+    if (opened == NULL) {
+        free(name);
+        return OPEN_ALLOCATION_FAILED;
+    }
+    opened->stream = fopen(name, mode);
+    int error = errno;
+    free(name);
+    if (opened->stream != NULL) {
+        opened->writable = writable;
+        opened->readable = readable;
+        opened->direction = FILE_IDLE;
+        *file = opened;
+        return OPEN_COMPLETE;
+    }
+    free(opened);
+    return open_error(error);
+}
+
 uint32_t ak_std_open_read(File **file, ByteBuffer *const *path) {
-    return open_file(file, path, 0);
+    return open_file(file, path, "rbe", 1, 0);
 }
 
 uint32_t ak_std_open_write(File **file, ByteBuffer *const *path) {
-    return open_file(file, path, 1);
+    return open_file(file, path, "wbe", 0, 1);
+}
+
+uint32_t ak_std_open_append(File **file, ByteBuffer *const *path) {
+    return open_file(file, path, "abe", 0, 1);
+}
+
+uint32_t ak_std_open_read_write(File **file, ByteBuffer *const *path) {
+    return open_file(file, path, "r+be", 1, 1);
+}
+
+uint32_t ak_std_open_append_read(File **file, ByteBuffer *const *path) {
+    return open_file(file, path, "a+be", 1, 1);
+}
+
+static int prepare_file_read(File *file) {
+    if (file == NULL || !file->readable || (file->direction == FILE_WRITING && fflush(file->stream) == EOF)) {
+        return 0;
+    }
+    file->direction = FILE_READING;
+    return 1;
+}
+
+static int prepare_file_write(File *file) {
+    if (file == NULL || !file->writable ||
+        (file->direction == FILE_READING && fseeko(file->stream, 0, SEEK_CUR) != 0)) {
+        return 0;
+    }
+    file->direction = FILE_WRITING;
+    return 1;
 }
 
 uint32_t ak_std_read_file_to_end(File **file, ByteBuffer **slot,
                                 const Allocator *const *allocator, uint32_t limit) {
-    return *file == NULL || (*file)->writable
+    return !prepare_file_read(*file)
         ? READ_IO_ERROR : read_to_end((*file)->stream, slot, allocator, limit);
 }
 
 uint32_t ak_std_read_file_bytes(File **file, ByteBuffer **slot,
                                const Allocator *const *allocator, uint32_t count) {
-    return *file == NULL || (*file)->writable
+    return !prepare_file_read(*file)
         ? READ_IO_ERROR : read_bytes((*file)->stream, slot, allocator, count);
 }
 
@@ -1065,6 +1119,18 @@ uint32_t ak_std_write_file_bytes(File **file, ByteBuffer *const *slot,
                                  uint32_t offset, uint32_t count, uint32_t *written) {
     if (*file == NULL || !(*file)->writable) {
         return 3;
+    }
+    if (!valid_range(slot, offset, count)) {
+        *written = 0;
+        return 2;
+    }
+    if (count == 0) {
+        *written = 0;
+        return 0;
+    }
+    if (!prepare_file_write(*file)) {
+        *written = 0;
+        return 1;
     }
     return write_bytes((*file)->stream, slot, offset, count, written);
 }
@@ -1101,6 +1167,7 @@ uint32_t ak_std_seek_file(File **file, uint64_t offset, uint32_t from_end) {
                from_end ? SEEK_END : SEEK_SET) != 0) {
         return seek_error(errno);
     }
+    (*file)->direction = FILE_IDLE;
     return SEEK_COMPLETE;
 }
 
@@ -1802,4 +1869,1353 @@ uint32_t ak_std_kill_child(Child **child, uint32_t *output) {
         return CHILD_FAILED;
     }
     return wait_child(child, output, 0);
+}
+
+// Collection extensions.
+uint32_t ak_std_array_list_set(ArrayList **slot, uint32_t index, uint64_t value) {
+    if (index >= ak_std_array_list_len(slot)) {
+        return 1;
+    }
+    (*slot)->items[index] = value;
+    return 0;
+}
+
+void ak_std_array_list_truncate(ArrayList **slot, uint32_t length) {
+    if (length < ak_std_array_list_len(slot)) {
+        (*slot)->length = length;
+    }
+}
+
+void ak_std_array_list_reverse(ArrayList **slot) {
+    uint32_t length = ak_std_array_list_len(slot);
+    for (uint32_t i = 0; i < length / 2; ++i) {
+        uint64_t *items = (*slot)->items;
+        uint64_t value = items[i];
+        items[i] = items[length - 1 - i];
+        items[length - 1 - i] = value;
+    }
+}
+
+uint32_t ak_std_array_list_swap_remove(ArrayList **slot, uint32_t index, uint64_t *value) {
+    if (ak_std_array_list_get(slot, index, value)) {
+        return 1;
+    }
+    ArrayList *list = *slot;
+    list->items[index] = list->items[--list->length];
+    return 0;
+}
+
+uint32_t ak_std_array_list_extend(ArrayList **slot, const Allocator *const *allocator,
+                                 ArrayList *const *source) {
+    uint32_t count = ak_std_array_list_len(source);
+    uint32_t length = ak_std_array_list_len(slot);
+    if (count == 0) {
+        return 0;
+    }
+    if (count > UINT32_MAX - length || ak_std_array_list_reserve(slot, allocator, length + count)) {
+        return 1;
+    }
+    ArrayList *list = *slot;
+    memcpy(list->items + length, (*source)->items, count * sizeof(uint64_t));
+    list->length = length + count;
+    return 0;
+}
+
+uint32_t ak_std_hash_map_capacity(HashMap *const *slot) {
+    return *slot == NULL ? 0 : map_capacity_limit((*slot)->capacity);
+}
+
+uint32_t ak_std_string_hash_map_capacity(HashMap *const *slot) {
+    return ak_std_hash_map_capacity(slot);
+}
+
+static void map_clear(HashMap *map, int strings) {
+    if (map == NULL) {
+        return;
+    }
+    if (strings) {
+        for (uint32_t i = 0; i < map->capacity; ++i) {
+            MapEntry *entry = &map->entries[i];
+            if (entry->hash != 0 && entry->key.length != 0) {
+                map->allocator.release((void *)entry->key.data.bytes);
+            }
+        }
+    }
+    memset(map->entries, 0, map->capacity * sizeof(MapEntry));
+    map->length = 0;
+}
+
+void ak_std_hash_map_clear(HashMap **slot) {
+    map_clear(*slot, 0);
+}
+
+void ak_std_string_hash_map_clear(HashMap **slot) {
+    map_clear(*slot, 1);
+}
+
+uint32_t ak_std_hash_map_contains(HashMap *const *slot, uint64_t key) {
+    uint64_t ignored;
+    return ak_std_hash_map_get(slot, key, &ignored);
+}
+
+uint32_t ak_std_string_hash_map_contains(HashMap *const *slot, ByteBuffer *const *key) {
+    uint64_t ignored;
+    return ak_std_string_hash_map_get(slot, key, &ignored);
+}
+
+HashMap *ak_std_empty_hash_set(void) {
+    return ak_std_empty_hash_map();
+}
+
+void ak_std_release_hash_set(HashMap *set) {
+    ak_std_release_hash_map(set);
+}
+
+uint32_t ak_std_hash_set_len(HashMap *const *set) {
+    return ak_std_hash_map_len(set);
+}
+
+uint32_t ak_std_hash_set_insert(HashMap **set, const Allocator *const *allocator, uint64_t value) {
+    return ak_std_hash_map_put(set, allocator, value, 0);
+}
+
+uint32_t ak_std_hash_set_remove(HashMap **set, uint64_t value) {
+    return ak_std_hash_map_remove(set, value);
+}
+
+uint32_t ak_std_hash_set_contains(HashMap *const *set, uint64_t value) {
+    return ak_std_hash_map_contains(set, value);
+}
+
+enum SetOperation { SET_UNION, SET_INTERSECTION, SET_DIFFERENCE };
+
+static uint32_t set_add_entries(HashMap **result, const Allocator *const *allocator,
+                                HashMap *const *left, HashMap *const *right,
+                                enum SetOperation operation) {
+    uint32_t cursor = 0;
+    uint64_t key, ignored;
+    while (ak_std_hash_map_next(left, &cursor, &key, &ignored) == 0) {
+        if (operation != SET_UNION) {
+            int present = ak_std_hash_set_contains(right, key) == 0;
+            if (present != (operation == SET_INTERSECTION)) {
+                continue;
+            }
+        }
+        if (ak_std_hash_set_insert(result, allocator, key)) {
+            return 1;
+        }
+    }
+    return 0;
+}
+
+static uint32_t set_operation(HashMap **result, const Allocator *const *allocator,
+                              HashMap *const *left, HashMap *const *right,
+                              enum SetOperation operation) {
+    HashMap *replacement = NULL;
+    if (set_add_entries(&replacement, allocator, left, right, operation) ||
+        (operation == SET_UNION && set_add_entries(&replacement, allocator, right, left, operation))) {
+        ak_std_release_hash_map(replacement);
+        return 1;
+    }
+    ak_std_release_hash_map(*result);
+    *result = replacement;
+    return 0;
+}
+
+uint32_t ak_std_hash_set_union(HashMap **result, const Allocator *const *allocator,
+                              HashMap *const *left, HashMap *const *right) {
+    return set_operation(result, allocator, left, right, SET_UNION);
+}
+
+uint32_t ak_std_hash_set_intersection(HashMap **result, const Allocator *const *allocator,
+                                     HashMap *const *left, HashMap *const *right) {
+    return set_operation(result, allocator, left, right, SET_INTERSECTION);
+}
+
+uint32_t ak_std_hash_set_difference(HashMap **result, const Allocator *const *allocator,
+                                   HashMap *const *left, HashMap *const *right) {
+    return set_operation(result, allocator, left, right, SET_DIFFERENCE);
+}
+
+typedef struct {
+    Allocator allocator;
+    uint32_t length;
+    uint32_t capacity;
+    uint32_t head;
+    uint64_t items[];
+} Deque;
+
+Deque *ak_std_empty_deque(void) {
+    return NULL;
+}
+
+void ak_std_release_deque(Deque *deque) {
+    if (deque != NULL) {
+        deque->allocator.release(deque);
+    }
+}
+
+uint32_t ak_std_deque_len(Deque *const *slot) {
+    return *slot == NULL ? 0 : (*slot)->length;
+}
+
+static uint32_t deque_index(const Deque *deque, uint32_t offset) {
+    return (deque->head + offset) & (deque->capacity - 1);
+}
+
+static Deque *deque_grow(Deque **slot, const Allocator *allocator) {
+    Deque *old = *slot;
+    if (old != NULL && old->capacity == (UINT32_C(1) << 31)) {
+        return NULL;
+    }
+    uint32_t capacity = old == NULL ? 8 : old->capacity * 2;
+    Allocator selected = old == NULL ? *allocator : old->allocator;
+    Deque *deque = selected.resize(NULL, sizeof(*deque) + sizeof(uint64_t) * capacity);
+    if (deque == NULL) {
+        return NULL;
+    }
+    deque->allocator = selected;
+    deque->length = ak_std_deque_len(slot);
+    deque->capacity = capacity;
+    deque->head = 0;
+    for (uint32_t i = 0; i < deque->length; ++i) {
+        deque->items[i] = old->items[deque_index(old, i)];
+    }
+    ak_std_release_deque(old);
+    return *slot = deque;
+}
+
+static uint32_t deque_push(Deque **slot, const Allocator *allocator, uint64_t value, int front) {
+    Deque *deque = *slot;
+    if (deque == NULL || deque->length == deque->capacity) {
+        deque = deque_grow(slot, allocator);
+        if (deque == NULL) {
+            return 1;
+        }
+    }
+    if (front) {
+        deque->head = deque_index(deque, deque->capacity - 1);
+    }
+    deque->items[deque_index(deque, front ? 0 : deque->length)] = value;
+    ++deque->length;
+    return 0;
+}
+
+uint32_t ak_std_deque_push_front(Deque **slot, const Allocator *const *allocator, uint64_t value) {
+    return deque_push(slot, *allocator, value, 1);
+}
+
+uint32_t ak_std_deque_push_back(Deque **slot, const Allocator *const *allocator, uint64_t value) {
+    return deque_push(slot, *allocator, value, 0);
+}
+
+static uint32_t deque_pop(Deque **slot, uint64_t *value, int front) {
+    Deque *deque = *slot;
+    if (deque == NULL || deque->length == 0) {
+        return 1;
+    }
+    --deque->length;
+    *value = deque->items[deque_index(deque, front ? 0 : deque->length)];
+    if (front) {
+        deque->head = deque_index(deque, 1);
+    }
+    return 0;
+}
+
+uint32_t ak_std_deque_pop_front(Deque **slot, uint64_t *value) {
+    return deque_pop(slot, value, 1);
+}
+
+uint32_t ak_std_deque_pop_back(Deque **slot, uint64_t *value) {
+    return deque_pop(slot, value, 0);
+}
+
+ArrayList *ak_std_empty_binary_heap(void) {
+    return ak_std_empty_array_list();
+}
+
+void ak_std_release_binary_heap(ArrayList *heap) {
+    ak_std_release_array_list(heap);
+}
+
+uint32_t ak_std_binary_heap_len(ArrayList *const *slot) {
+    return ak_std_array_list_len(slot) / 2;
+}
+
+// Each heap node occupies two list entries: priority followed by value.
+uint32_t ak_std_binary_heap_push(ArrayList **slot, const Allocator *const *allocator,
+                                 uint64_t priority, uint64_t value) {
+    uint32_t length = ak_std_array_list_len(slot);
+    if (length > UINT32_MAX - 2 || ak_std_array_list_reserve(slot, allocator, length + 2)) {
+        return 1;
+    }
+    ArrayList *heap = *slot;
+    uint32_t node = length / 2;
+    while (node != 0) {
+        uint32_t parent = (node - 1) / 2;
+        if (heap->items[2 * parent] >= priority) {
+            break;
+        }
+        heap->items[2 * node] = heap->items[2 * parent];
+        heap->items[2 * node + 1] = heap->items[2 * parent + 1];
+        node = parent;
+    }
+    heap->items[2 * node] = priority;
+    heap->items[2 * node + 1] = value;
+    heap->length += 2;
+    return 0;
+}
+
+uint32_t ak_std_binary_heap_peek(ArrayList *const *slot, uint64_t *priority, uint64_t *value) {
+    if (ak_std_array_list_len(slot) == 0) {
+        return 1;
+    }
+    *priority = (*slot)->items[0];
+    *value = (*slot)->items[1];
+    return 0;
+}
+
+uint32_t ak_std_binary_heap_pop(ArrayList **slot, uint64_t *priority, uint64_t *value) {
+    if (ak_std_binary_heap_peek(slot, priority, value)) {
+        return 1;
+    }
+    ArrayList *heap = *slot;
+    heap->length -= 2;
+    uint32_t length = heap->length / 2;
+    uint64_t last_priority = heap->items[heap->length];
+    uint64_t last_value = heap->items[heap->length + 1];
+    uint32_t node = 0;
+    while (node < length / 2) {
+        uint32_t child = 2 * node + 1;
+        if (child + 1 < length && heap->items[2 * child] < heap->items[2 * child + 2]) {
+            ++child;
+        }
+        if (last_priority >= heap->items[2 * child]) {
+            break;
+        }
+        heap->items[2 * node] = heap->items[2 * child];
+        heap->items[2 * node + 1] = heap->items[2 * child + 1];
+        node = child;
+    }
+    heap->items[2 * node] = last_priority;
+    heap->items[2 * node + 1] = last_value;
+    return 0;
+}
+
+// Byte buffer extensions.
+uint32_t ak_std_byte_capacity(ByteBuffer *const *slot) {
+    return *slot == NULL ? 0 : (*slot)->capacity;
+}
+
+uint32_t ak_std_shrink_bytes(ByteBuffer **slot) {
+    ByteBuffer *buffer = *slot;
+    if (buffer == NULL) {
+        return 0;
+    }
+    uint32_t length = buffer->length;
+    if (length == 0) {
+        ak_std_release_byte_buffer(buffer);
+        *slot = NULL;
+    } else if (length < buffer->capacity) {
+        ByteBuffer *shrunk = buffer->allocator.resize(buffer, sizeof(*buffer) + (size_t)length);
+        if (shrunk == NULL) {
+            return 1;
+        }
+        shrunk->capacity = length;
+        *slot = shrunk;
+    }
+    return 0;
+}
+
+uint32_t ak_std_resize_bytes(ByteBuffer **slot, const Allocator *const *allocator,
+                              uint32_t length, uint32_t fill) {
+    uint32_t current = ak_std_byte_len(slot);
+    if (length <= current) {
+        ak_std_truncate_bytes(slot, length);
+        return 0;
+    }
+    if (ak_std_reserve_bytes(slot, allocator, length)) {
+        return 3;
+    }
+    memset((*slot)->bytes + current, fill, length - current);
+    (*slot)->length = length;
+    return 0;
+}
+
+uint32_t ak_std_insert_byte(ByteBuffer **slot, const Allocator *const *allocator,
+                             uint32_t offset, uint32_t value) {
+    uint32_t length = ak_std_byte_len(slot);
+    if (offset > length) {
+        return 1;
+    }
+    if (length == UINT32_MAX) {
+        return 2;
+    }
+    if (ak_std_reserve_bytes(slot, allocator, length + 1)) {
+        return 3;
+    }
+    ByteBuffer *buffer = *slot;
+    memmove(buffer->bytes + offset + 1, buffer->bytes + offset, length - offset);
+    buffer->bytes[offset] = value;
+    buffer->length = length + 1;
+    return 0;
+}
+
+uint32_t ak_std_delete_byte_range(ByteBuffer **slot, uint32_t offset, uint32_t count) {
+    if (!valid_range(slot, offset, count)) {
+        return 1;
+    }
+    if (count != 0) {
+        ByteBuffer *buffer = *slot;
+        memmove(buffer->bytes + offset, buffer->bytes + offset + count,
+                buffer->length - offset - count);
+        buffer->length -= count;
+    }
+    return 0;
+}
+
+uint32_t ak_std_reverse_byte_range(ByteBuffer **slot, uint32_t offset, uint32_t count) {
+    if (!valid_range(slot, offset, count)) {
+        return 1;
+    }
+    for (uint32_t i = 0; i < count / 2; ++i) {
+        uint8_t *start = (*slot)->bytes + offset;
+        uint8_t byte = start[i];
+        start[i] = start[count - 1 - i];
+        start[count - 1 - i] = byte;
+    }
+    return 0;
+}
+
+uint32_t ak_std_fill_byte_range(ByteBuffer **slot, uint32_t offset, uint32_t count, uint32_t value) {
+    if (!valid_range(slot, offset, count)) {
+        return 1;
+    }
+    if (count != 0) {
+        memset((*slot)->bytes + offset, value, count);
+    }
+    return 0;
+}
+
+uint32_t ak_std_copy_byte_range(ByteBuffer **slot, uint32_t destination, uint32_t source,
+                                 uint32_t count) {
+    if (!valid_range(slot, destination, count) || !valid_range(slot, source, count)) {
+        return 1;
+    }
+    if (count != 0) {
+        memmove((*slot)->bytes + destination, (*slot)->bytes + source, count);
+    }
+    return 0;
+}
+
+uint32_t ak_std_split_bytes_off(ByteBuffer **slot, const Allocator *const *allocator,
+                                uint32_t offset, ByteBuffer **tail) {
+    uint32_t length = ak_std_byte_len(slot);
+    if (offset > length) {
+        return 1;
+    }
+    uint32_t result = ak_std_append_bytes(tail, allocator, slot, offset, length - offset);
+    if (result == 0) {
+        ak_std_truncate_bytes(slot, offset);
+    }
+    return result;
+}
+
+uint32_t ak_std_trim_bytes(ByteBuffer **slot, uint32_t offset, uint32_t count) {
+    if (!valid_range(slot, offset, count)) {
+        return 1;
+    }
+    if (count != 0) {
+        memmove((*slot)->bytes, (*slot)->bytes + offset, count);
+    }
+    ak_std_truncate_bytes(slot, count);
+    return 0;
+}
+
+uint32_t ak_std_compare_bytes(ByteBuffer *const *left, ByteBuffer *const *right) {
+    uint32_t left_length = ak_std_byte_len(left);
+    uint32_t right_length = ak_std_byte_len(right);
+    uint32_t common = left_length < right_length ? left_length : right_length;
+    int order = common == 0 ? 0 : memcmp((*left)->bytes, (*right)->bytes, common);
+    if (order == 0) {
+        return left_length < right_length ? 0 : 1 + (left_length > right_length);
+    }
+    return order < 0 ? 0 : 2;
+}
+
+void ak_std_fill_byte_view(uint8_t *data, uint32_t length, uint32_t value) {
+    if (length != 0) {
+        memset(data, value, length);
+    }
+}
+
+uint32_t ak_std_copy_byte_view(uint8_t *destination, uint32_t capacity,
+                                const uint8_t *source, uint32_t length) {
+    if (length > capacity) {
+        return 1;
+    }
+    if (length != 0) {
+        memcpy(destination, source, length);
+    }
+    return 0;
+}
+
+// Formatting extensions.
+static uint32_t append_field(ByteBuffer **slot, const Allocator *const *allocator,
+                             const uint8_t *bytes, uint32_t count, uint32_t width,
+                             uint32_t alignment, uint32_t fill) {
+    uint32_t length = ak_std_byte_len(slot);
+    if (width < count) {
+        width = count;
+    }
+    if (width > UINT32_MAX - length) {
+        return 2;
+    }
+    if (width == 0) {
+        return 0;
+    }
+    if (ak_std_reserve_bytes(slot, allocator, length + width)) {
+        return 3;
+    }
+    uint32_t padding = width - count;
+    uint32_t left = alignment == 0 ? 0 : alignment == 1 ? padding : padding / 2;
+    uint8_t *output = (*slot)->bytes + length;
+    memset(output, fill, left);
+    if (count != 0) {
+        memcpy(output + left, bytes, count);
+    }
+    memset(output + left + count, fill, padding - left);
+    (*slot)->length = length + width;
+    return 0;
+}
+
+uint32_t ak_std_append_field(ByteBuffer **slot, const Allocator *const *allocator,
+                             ByteBuffer *const *source, uint32_t offset, uint32_t count,
+                             uint32_t width, uint32_t alignment, uint32_t fill) {
+    if (!valid_range(source, offset, count)) {
+        return 1;
+    }
+    const uint8_t *bytes = count == 0 ? NULL : (*source)->bytes + offset;
+    return append_field(slot, allocator, bytes, count, width, alignment, fill);
+}
+
+uint32_t ak_std_append_u64_field(ByteBuffer **slot, const Allocator *const *allocator,
+                                 uint64_t value, uint32_t base, uint32_t prefix,
+                                 uint32_t width, uint32_t alignment, uint32_t fill) {
+    static const char digits[] = "0123456789abcdefghijklmnopqrstuvwxyz";
+    if (base < 2 || base > 36 || (prefix && base != 2 && base != 8 && base != 16)) {
+        return 1;
+    }
+    uint8_t bytes[66];
+    uint32_t start = sizeof(bytes);
+    do {
+        bytes[--start] = (uint8_t)digits[value % base];
+        value /= base;
+    } while (value != 0);
+    if (prefix) {
+        bytes[--start] = base == 2 ? 'b' : base == 8 ? 'o' : 'x';
+        bytes[--start] = '0';
+    }
+    return append_field(slot, allocator, bytes + start, sizeof(bytes) - start,
+                        width, alignment, fill);
+}
+
+uint32_t ak_std_parse_bool(ByteBuffer *const *slot, uint32_t offset, uint32_t count,
+                           uint32_t *value) {
+    if (!valid_range(slot, offset, count)) {
+        return 1;
+    }
+    if (count == 4 && memcmp((*slot)->bytes + offset, "true", 4) == 0) {
+        *value = 1;
+        return 0;
+    }
+    if (count == 5 && memcmp((*slot)->bytes + offset, "false", 5) == 0) {
+        *value = 0;
+        return 0;
+    }
+    return 2;
+}
+
+uint32_t ak_std_append_bool(ByteBuffer **slot, const Allocator *const *allocator, uint32_t value) {
+    return ak_std_append_raw(slot, allocator, (const uint8_t *)(value ? "true" : "false"),
+                             value ? 4 : 5);
+}
+
+static uint32_t parse_float(ByteBuffer *const *slot, uint32_t offset, uint32_t count,
+                            float *single, double *wide) {
+    if (!valid_range(slot, offset, count)) {
+        return 1;
+    }
+    if (count == 0) {
+        return 2;
+    }
+    const uint8_t *bytes = (*slot)->bytes + offset;
+    if (bytes[0] == ' ' || (bytes[0] >= '\t' && bytes[0] <= '\r')) {
+        return 2;
+    }
+    char *text = malloc((size_t)count + 1);
+    if (text == NULL) {
+        return 4;
+    }
+    memcpy(text, bytes, count);
+    text[count] = '\0';
+    locale_t locale = newlocale(LC_NUMERIC_MASK, "C", (locale_t)0);
+    if (locale == (locale_t)0) {
+        free(text);
+        return 4;
+    }
+    char *end;
+    errno = 0;
+    double value = single != NULL ? strtof_l(text, &end, locale) : strtod_l(text, &end, locale);
+    uint32_t status = end != text + count ? 2 :
+        errno == ERANGE && (isinf(value) || value == 0.0) ? 3 : 0;
+    freelocale(locale);
+    free(text);
+    if (status == 0) {
+        if (single != NULL) {
+            *single = (float)value;
+        } else {
+            *wide = value;
+        }
+    }
+    return status;
+}
+
+uint32_t ak_std_parse_f32(ByteBuffer *const *slot, uint32_t offset, uint32_t count, uint64_t *value) {
+    float parsed;
+    uint32_t status = parse_float(slot, offset, count, &parsed, NULL);
+    if (status == 0) {
+        uint32_t bits;
+        memcpy(&bits, &parsed, sizeof(bits));
+        *value = bits;
+    }
+    return status;
+}
+
+uint32_t ak_std_parse_f64(ByteBuffer *const *slot, uint32_t offset, uint32_t count, uint64_t *value) {
+    double parsed;
+    uint32_t status = parse_float(slot, offset, count, NULL, &parsed);
+    if (status == 0) {
+        memcpy(value, &parsed, sizeof(*value));
+    }
+    return status;
+}
+
+static uint32_t append_float(ByteBuffer **slot, const Allocator *const *allocator,
+                             double value, uint32_t mode, uint32_t precision,
+                             uint32_t default_precision) {
+    if (mode == 0 && precision == 0) {
+        precision = default_precision;
+    }
+    uint32_t length = ak_std_byte_len(slot);
+    if (precision > INT32_MAX || (mode != 0 && isfinite(value) && precision >= UINT32_MAX - length)) {
+        return 2;
+    }
+    const char *format = mode == 0 ? "%.*g" : mode == 1 ? "%.*f" : "%.*e";
+    locale_t locale = newlocale(LC_NUMERIC_MASK, "C", (locale_t)0);
+    if (locale == (locale_t)0) {
+        return 3;
+    }
+    locale_t previous = uselocale(locale);
+    int count = snprintf(NULL, 0, format, (int)precision, value);
+    uint32_t status = 0;
+    if (count < 0 || (uint32_t)count > UINT32_MAX - length) {
+        status = 2;
+    } else {
+        char *text = malloc((size_t)count + 1);
+        if (text == NULL) {
+            status = 3;
+        } else {
+            snprintf(text, (size_t)count + 1, format, (int)precision, value);
+            status = ak_std_append_raw(slot, allocator, (const uint8_t *)text, (uint32_t)count);
+            free(text);
+        }
+    }
+    uselocale(previous);
+    freelocale(locale);
+    return status;
+}
+
+uint32_t ak_std_append_f32(ByteBuffer **slot, const Allocator *const *allocator, float value,
+                          uint32_t mode, uint32_t precision) {
+    return append_float(slot, allocator, value, mode, precision, 9);
+}
+
+uint32_t ak_std_append_f64(ByteBuffer **slot, const Allocator *const *allocator, double value,
+                          uint32_t mode, uint32_t precision) {
+    return append_float(slot, allocator, value, mode, precision, 17);
+}
+
+static const char escape_values[] = "\n\r\t\\\"";
+static const char escape_names[] = "nrt\\\"";
+
+uint32_t ak_std_append_escaped(ByteBuffer **slot, const Allocator *const *allocator,
+                               ByteBuffer *const *source, uint32_t offset, uint32_t count) {
+    if (!valid_range(source, offset, count)) {
+        return 1;
+    }
+    if (count == 0) {
+        return 0;
+    }
+    static const char hex[] = "0123456789abcdef";
+    const uint8_t *bytes = (*source)->bytes + offset;
+    uint32_t length = ak_std_byte_len(slot);
+    uint64_t required = length;
+    for (uint32_t i = 0; i < count; ++i) {
+        uint8_t byte = bytes[i];
+        required += memchr(escape_values, byte, sizeof(escape_values) - 1) != NULL ? 2 :
+            byte < 32 || byte > 126 ? 4 : 1;
+    }
+    if (required > UINT32_MAX) {
+        return 2;
+    }
+    if (ak_std_reserve_bytes(slot, allocator, (uint32_t)required)) {
+        return 3;
+    }
+    uint8_t *output = (*slot)->bytes + length;
+    for (uint32_t i = 0; i < count; ++i) {
+        uint8_t byte = bytes[i];
+        const char *special = memchr(escape_values, byte, sizeof(escape_values) - 1);
+        if (special != NULL) {
+            *output++ = '\\';
+            *output++ = (uint8_t)escape_names[special - escape_values];
+        } else if (byte < 32 || byte > 126) {
+            *output++ = '\\';
+            *output++ = 'x';
+            *output++ = (uint8_t)hex[byte >> 4];
+            *output++ = (uint8_t)hex[byte & 15];
+        } else {
+            *output++ = byte;
+        }
+    }
+    (*slot)->length = (uint32_t)required;
+    return 0;
+}
+
+static uint32_t unescape(const uint8_t *bytes, uint32_t count, uint8_t *output,
+                         uint32_t *written) {
+    *written = 0;
+    for (uint32_t i = 0; i < count; ++i) {
+        uint8_t byte = bytes[i];
+        if (byte == '\\') {
+            if (++i == count) {
+                return 4;
+            }
+            byte = bytes[i];
+            const char *special = memchr(escape_names, byte, sizeof(escape_names) - 1);
+            if (special != NULL) {
+                byte = (uint8_t)escape_values[special - escape_names];
+            } else if (byte == 'x' && count - i >= 3) {
+                uint32_t high = ascii_digit_value(bytes[++i]);
+                uint32_t low = ascii_digit_value(bytes[++i]);
+                if (high >= 16 || low >= 16) {
+                    return 4;
+                }
+                byte = (uint8_t)(high * 16 + low);
+            } else {
+                return 4;
+            }
+        }
+        if (output != NULL) {
+            output[*written] = byte;
+        }
+        ++*written;
+    }
+    return 0;
+}
+
+uint32_t ak_std_append_unescaped(ByteBuffer **slot, const Allocator *const *allocator,
+                                 ByteBuffer *const *source, uint32_t offset, uint32_t count) {
+    if (!valid_range(source, offset, count)) {
+        return 1;
+    }
+    if (count == 0) {
+        return 0;
+    }
+    const uint8_t *bytes = (*source)->bytes + offset;
+    uint32_t length = ak_std_byte_len(slot), written;
+    uint32_t status = unescape(bytes, count, NULL, &written);
+    if (status != 0) {
+        return status;
+    }
+    if (written > UINT32_MAX - length) {
+        return 2;
+    }
+    if (ak_std_reserve_bytes(slot, allocator, length + written)) {
+        return 3;
+    }
+    unescape(bytes, count, (*slot)->bytes + length, &written);
+    (*slot)->length = length + written;
+    return 0;
+}
+
+// Filesystem extensions.
+enum FsStatus {
+    FS_COMPLETE, FS_NOT_FOUND, FS_PERMISSION_DENIED, FS_ALREADY_EXISTS,
+    FS_NOT_DIRECTORY, FS_IS_DIRECTORY, FS_DIRECTORY_NOT_EMPTY, FS_INVALID_PATH,
+    FS_NO_SPACE, FS_READ_ONLY, FS_CROSS_DEVICE, FS_NOT_OPEN, FS_NOT_WRITABLE,
+    FS_OUT_OF_RANGE, FS_ALLOCATION_FAILED, FS_IO_ERROR, FS_END,
+    FS_ALREADY_OPEN, FS_SAME_FILE
+};
+
+static uint32_t fs_error(int error) {
+    switch (error) {
+    case 0: return FS_COMPLETE;
+    case ENOENT: return FS_NOT_FOUND;
+    case EACCES: case EPERM: return FS_PERMISSION_DENIED;
+    case EEXIST: return FS_ALREADY_EXISTS;
+    case ENOTDIR: return FS_NOT_DIRECTORY;
+    case EISDIR: return FS_IS_DIRECTORY;
+    case ENOTEMPTY: return FS_DIRECTORY_NOT_EMPTY;
+    case EINVAL: case ENAMETOOLONG: case ELOOP: return FS_INVALID_PATH;
+    case ENOSPC: case EDQUOT: return FS_NO_SPACE;
+    case EROFS: return FS_READ_ONLY;
+    case EXDEV: return FS_CROSS_DEVICE;
+    case EOVERFLOW: case EFBIG: return FS_OUT_OF_RANGE;
+    case ENOMEM: return FS_ALLOCATION_FAILED;
+    default: return FS_IO_ERROR;
+    }
+}
+
+static int mkdir_if_missing(const char *name) {
+    if (mkdir(name, 0777) == 0) {
+        return 0;
+    }
+    if (errno != EEXIST) {
+        return errno;
+    }
+    struct stat metadata;
+    if (stat(name, &metadata) != 0) {
+        return errno;
+    }
+    return S_ISDIR(metadata.st_mode) ? 0 : ENOTDIR;
+}
+
+static int mkdir_parents(char *name) {
+    for (char *separator = name + 1; *separator != '\0'; ++separator) {
+        if (*separator == '/' && separator[-1] != '/') {
+            *separator = '\0';
+            int error = mkdir_if_missing(name);
+            *separator = '/';
+            if (error != 0) {
+                return error;
+            }
+        }
+    }
+    return mkdir_if_missing(name);
+}
+
+uint32_t ak_std_create_dir_all(ByteBuffer *const *path) {
+    char *name;
+    int error = path_name(path, &name);
+    if (error == 0) {
+        error = mkdir_parents(name);
+        free(name);
+    }
+    return fs_error(error);
+}
+
+static uint32_t path_operation(ByteBuffer *const *path, int (*operation)(const char *)) {
+    char *name;
+    int error = path_name(path, &name);
+    if (error == 0) {
+        error = operation(name) == 0 ? 0 : errno;
+        free(name);
+    }
+    return fs_error(error);
+}
+
+static int create_directory(const char *name) {
+    return mkdir(name, 0777);
+}
+
+uint32_t ak_std_create_dir(ByteBuffer *const *path) {
+    return path_operation(path, create_directory);
+}
+
+uint32_t ak_std_remove_dir(ByteBuffer *const *path) {
+    return path_operation(path, rmdir);
+}
+
+uint32_t ak_std_remove_file(ByteBuffer *const *path) {
+    return path_operation(path, unlink);
+}
+
+static uint32_t copy_files(const char *source, const char *destination) {
+    int input = open(source, O_RDONLY | O_CLOEXEC | O_NONBLOCK);
+    if (input < 0) {
+        return fs_error(errno);
+    }
+    struct stat original, target;
+    uint32_t status = FS_COMPLETE;
+    int output = -1;
+    if (fstat(input, &original) != 0) {
+        status = fs_error(errno);
+    } else if (!S_ISREG(original.st_mode)) {
+        status = S_ISDIR(original.st_mode) ? FS_IS_DIRECTORY : FS_IO_ERROR;
+    } else {
+        output = open(destination, O_WRONLY | O_CLOEXEC | O_CREAT | O_NONBLOCK,
+                      original.st_mode & 0777);
+        if (output < 0 || fstat(output, &target) != 0) {
+            status = fs_error(errno);
+        } else if (original.st_dev == target.st_dev && original.st_ino == target.st_ino) {
+            status = FS_SAME_FILE;
+        } else if (!S_ISREG(target.st_mode)) {
+            status = FS_IO_ERROR;
+        } else if (ftruncate(output, 0) != 0) {
+            status = fs_error(errno);
+        }
+    }
+    uint8_t buffer[16384];
+    while (status == FS_COMPLETE) {
+        ssize_t count = read(input, buffer, sizeof(buffer));
+        if (count == 0) {
+            break;
+        }
+        if (count < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            status = fs_error(errno);
+            break;
+        }
+        for (ssize_t offset = 0; offset < count;) {
+            ssize_t written = write(output, buffer + offset, (size_t)(count - offset));
+            if (written > 0) {
+                offset += written;
+            } else if (written == 0 || errno != EINTR) {
+                status = written == 0 ? FS_IO_ERROR : fs_error(errno);
+                break;
+            }
+        }
+    }
+    if (output >= 0 && close(output) != 0 && status == FS_COMPLETE) {
+        status = fs_error(errno);
+    }
+    close(input);
+    return status;
+}
+
+static uint32_t two_paths(ByteBuffer *const *source, ByteBuffer *const *destination, int copy) {
+    char *from = NULL, *to = NULL;
+    int error = path_name(source, &from);
+    if (error == 0) {
+        error = path_name(destination, &to);
+    }
+    uint32_t status = fs_error(error);
+    if (error == 0) {
+        status = copy ? copy_files(from, to) : fs_error(rename(from, to) == 0 ? 0 : errno);
+    }
+    free(from);
+    free(to);
+    return status;
+}
+
+uint32_t ak_std_copy_file(ByteBuffer *const *source, ByteBuffer *const *destination) {
+    return two_paths(source, destination, 1);
+}
+
+uint32_t ak_std_rename_path(ByteBuffer *const *source, ByteBuffer *const *destination) {
+    return two_paths(source, destination, 0);
+}
+
+uint32_t ak_std_path_metadata(ByteBuffer *const *path, uint32_t *kind,
+                              uint64_t *size, uint64_t *modified) {
+    char *name;
+    int error = path_name(path, &name);
+    if (error != 0) {
+        return fs_error(error);
+    }
+    struct stat metadata;
+    error = lstat(name, &metadata) == 0 ? 0 : errno;
+    free(name);
+    if (error != 0) {
+        return fs_error(error);
+    }
+    mode_t mode = metadata.st_mode;
+    *kind = S_ISREG(mode) ? 0 : S_ISDIR(mode) ? 1 : S_ISLNK(mode) ? 2 : 3;
+    *size = (uint64_t)metadata.st_size;
+#ifdef __APPLE__
+    struct timespec timestamp = metadata.st_mtimespec;
+#else
+    struct timespec timestamp = metadata.st_mtim;
+#endif
+    double seconds = (double)timestamp.tv_sec + (double)timestamp.tv_nsec / 1e9;
+    memcpy(modified, &seconds, sizeof(seconds));
+    return FS_COMPLETE;
+}
+
+uint32_t ak_std_sync_file(File **slot) {
+    if (*slot == NULL) {
+        return FS_NOT_OPEN;
+    }
+    File *file = *slot;
+    if (file->direction == FILE_WRITING && fflush(file->stream) == EOF) {
+        return fs_error(errno);
+    }
+    return fs_error(fsync(fileno(file->stream)) == 0 ? 0 : errno);
+}
+
+uint32_t ak_std_truncate_file(File **slot, uint64_t length) {
+    if (*slot == NULL) {
+        return FS_NOT_OPEN;
+    }
+    if (!(*slot)->writable) {
+        return FS_NOT_WRITABLE;
+    }
+    if (length > INT64_MAX) {
+        return FS_OUT_OF_RANGE;
+    }
+    File *file = *slot;
+    if (fflush(file->stream) == EOF) {
+        return fs_error(errno);
+    }
+    if (ftruncate(fileno(file->stream), (off_t)length) != 0) {
+        return fs_error(errno);
+    }
+    file->direction = FILE_IDLE;
+    clearerr(file->stream);
+    return FS_COMPLETE;
+}
+
+typedef struct {
+    DIR *stream;
+    struct dirent *pending;
+} Directory;
+
+Directory *ak_std_empty_directory(void) {
+    return NULL;
+}
+
+uint32_t ak_std_open_directory(Directory **slot, ByteBuffer *const *path) {
+    if (*slot != NULL) {
+        return FS_ALREADY_OPEN;
+    }
+    char *name;
+    int error = path_name(path, &name);
+    if (error != 0) {
+        return fs_error(error);
+    }
+    DIR *stream = opendir(name);
+    error = errno;
+    free(name);
+    if (stream == NULL) {
+        return fs_error(error);
+    }
+    Directory *directory = malloc(sizeof(*directory));
+    if (directory == NULL) {
+        closedir(stream);
+        return FS_ALLOCATION_FAILED;
+    }
+    *directory = (Directory){stream, NULL};
+    *slot = directory;
+    return FS_COMPLETE;
+}
+
+uint32_t ak_std_next_directory(Directory **slot, ByteBuffer **name,
+                               const Allocator *const *allocator) {
+    Directory *directory = *slot;
+    if (directory == NULL) {
+        return FS_NOT_OPEN;
+    }
+    while (directory->pending == NULL) {
+        errno = 0;
+        struct dirent *entry = readdir(directory->stream);
+        if (entry == NULL) {
+            return errno == 0 ? FS_END : fs_error(errno);
+        }
+        if (strcmp(entry->d_name, ".") != 0 && strcmp(entry->d_name, "..") != 0) {
+            directory->pending = entry;
+        }
+    }
+    size_t length = strlen(directory->pending->d_name);
+    if (ak_std_reserve_bytes(name, allocator, (uint32_t)length)) {
+        return FS_ALLOCATION_FAILED;
+    }
+    memcpy((*name)->bytes, directory->pending->d_name, length);
+    (*name)->length = (uint32_t)length;
+    directory->pending = NULL;
+    return FS_COMPLETE;
+}
+
+uint32_t ak_std_close_directory(Directory *directory) {
+    if (directory == NULL) {
+        return FS_COMPLETE;
+    }
+    int error = closedir(directory->stream) == 0 ? 0 : errno;
+    free(directory);
+    return fs_error(error);
+}
+
+// Stream extensions.
+enum IoStatus {
+    IO_COMPLETE, IO_END, IO_OUT_OF_BOUNDS, IO_LIMIT, IO_ALLOCATION,
+    IO_NOT_OPEN, IO_ALREADY_OPEN, IO_INVALID_PATH, IO_NOT_FOUND,
+    IO_PERMISSION, IO_INTERRUPTED, IO_WOULD_BLOCK, IO_BROKEN_PIPE,
+    IO_NO_SPACE, IO_FAILED
+};
+
+static uint32_t io_error(int error) {
+    switch (error) {
+    case EINVAL: case ENAMETOOLONG: return IO_INVALID_PATH;
+    case ENOENT: case ENOTDIR: return IO_NOT_FOUND;
+    case EACCES: case EPERM: return IO_PERMISSION;
+    case EINTR: return IO_INTERRUPTED;
+    case EAGAIN: return IO_WOULD_BLOCK;
+    case EPIPE: return IO_BROKEN_PIPE;
+    case ENOSPC: case EDQUOT: return IO_NO_SPACE;
+    case ENOMEM: return IO_ALLOCATION;
+    default: return IO_FAILED;
+    }
+}
+
+static uint32_t input_status(FILE *stream) {
+    if (ferror(stream)) {
+        int error = errno;
+        clearerr(stream);
+        return io_error(error);
+    }
+    return IO_END;
+}
+
+// Reserve before consuming input so a failed allocation can be retried.
+static uint32_t read_delimited(FILE *stream, ByteBuffer **slot, const Allocator *const *allocator,
+                               uint32_t delimiter, uint32_t limit) {
+    uint32_t length = ak_std_byte_len(slot);
+    if (length > limit) {
+        return IO_LIMIT;
+    }
+    for (;;) {
+        int byte = fgetc_unlocked(stream);
+        if (byte == EOF) {
+            return input_status(stream);
+        }
+        if (length == limit || length == ak_std_byte_capacity(slot)) {
+            uint32_t status = length == limit ? IO_LIMIT : IO_ALLOCATION;
+            if (length == limit || grow(slot, *allocator, length + 1, limit) == NULL) {
+                return ungetc(byte, stream) == EOF ? IO_FAILED : status;
+            }
+        }
+        (*slot)->bytes[length++] = (uint8_t)byte;
+        (*slot)->length = length;
+        if ((uint32_t)byte == delimiter) {
+            return IO_COMPLETE;
+        }
+    }
+}
+
+static uint32_t io_read(FILE *stream, ByteBuffer **slot, const Allocator *const *allocator,
+                        uint32_t delimiter, uint32_t count, uint64_t *transferred) {
+    if (stream == NULL) {
+        return IO_NOT_OPEN;
+    }
+    uint32_t start = ak_std_byte_len(slot);
+    flockfile(stream);
+    errno = 0;
+    uint32_t status;
+    if (delimiter <= UINT8_MAX) {
+        status = read_delimited(stream, slot, allocator, delimiter, count);
+    } else {
+        switch (read_bytes(stream, slot, allocator, count)) {
+        case READ_COMPLETE: status = IO_COMPLETE; break;
+        case READ_EOF: status = IO_END; break;
+        case READ_LIMIT_EXCEEDED: status = IO_LIMIT; break;
+        case READ_ALLOCATION_FAILED: status = IO_ALLOCATION; break;
+        default: status = ferror(stream) ? input_status(stream) : IO_FAILED; break;
+        }
+    }
+    funlockfile(stream);
+    *transferred = ak_std_byte_len(slot) - start;
+    return status;
+}
+
+static uint32_t write_all_raw(FILE *stream, const uint8_t *bytes, size_t count,
+                              uint64_t *transferred) {
+    while (count != 0) {
+        errno = 0;
+        size_t written = fwrite(bytes, 1, count, stream);
+        *transferred += written;
+        if (written < count && ferror(stream)) {
+            int error = errno;
+            clearerr(stream);
+            if (error != EINTR) {
+                return io_error(error);
+            }
+        } else if (written == 0) {
+            return IO_FAILED;
+        }
+        bytes += written;
+        count -= written;
+    }
+    return IO_COMPLETE;
+}
+
+static uint32_t io_write(FILE *stream, ByteBuffer *const *slot, uint32_t offset,
+                         uint32_t count, uint64_t *transferred) {
+    if (stream == NULL) {
+        return IO_NOT_OPEN;
+    }
+    if (!valid_range(slot, offset, count)) {
+        return IO_OUT_OF_BOUNDS;
+    }
+    if (count == 0) {
+        return IO_COMPLETE;
+    }
+    flockfile(stream);
+    uint32_t status = write_all_raw(stream, (*slot)->bytes + offset, count, transferred);
+    funlockfile(stream);
+    return status;
+}
+
+static uint32_t io_copy(FILE *input, FILE *output, uint64_t *transferred) {
+    if (input == NULL || output == NULL) {
+        return IO_NOT_OPEN;
+    }
+    uint8_t bytes[16384];
+    for (;;) {
+        flockfile(input);
+        errno = 0;
+        size_t count = fread(bytes, 1, sizeof(bytes), input);
+        uint32_t status = count < sizeof(bytes) ? input_status(input) : IO_COMPLETE;
+        funlockfile(input);
+        flockfile(output);
+        uint32_t written = write_all_raw(output, bytes, count, transferred);
+        funlockfile(output);
+        if (written != IO_COMPLETE) {
+            return written;
+        }
+        if (status == IO_END) {
+            return IO_COMPLETE;
+        }
+        if (status != IO_COMPLETE && status != IO_INTERRUPTED) {
+            return status;
+        }
+    }
+}
+
+uint32_t ak_std_read_until(FILE *const *stream, ByteBuffer **slot,
+                           const Allocator *const *allocator, uint32_t delimiter, uint32_t limit,
+                           uint64_t *transferred) {
+    return io_read(*stream, slot, allocator, delimiter, limit, transferred);
+}
+
+uint32_t ak_std_read_exact(FILE *const *stream, ByteBuffer **slot,
+                           const Allocator *const *allocator, uint32_t count, uint64_t *transferred) {
+    return io_read(*stream, slot, allocator, 256, count, transferred);
+}
+
+uint32_t ak_std_write_all(FILE *const *stream, ByteBuffer *const *slot, uint32_t offset,
+                          uint32_t count, uint64_t *transferred) {
+    return io_write(*stream, slot, offset, count, transferred);
+}
+
+uint32_t ak_std_copy_stream(FILE *const *input, FILE *const *output, uint64_t *transferred) {
+    return io_copy(*input, *output, transferred);
+}
+
+typedef struct {
+    FILE *stream;
+    char bytes[];
+} BufferedStream;
+
+BufferedStream *ak_std_empty_buffered_reader(void) {
+    return NULL;
+}
+
+BufferedStream *ak_std_empty_buffered_writer(void) {
+    return NULL;
+}
+
+static uint32_t open_buffered(BufferedStream **slot, ByteBuffer *const *path, const char *mode,
+                              uint32_t capacity) {
+    if (*slot != NULL) {
+        return IO_ALREADY_OPEN;
+    }
+    char *name;
+    int error = path_name(path, &name);
+    if (error != 0) {
+        return io_error(error);
+    }
+    size_t size = capacity == 0 ? BUFSIZ : capacity;
+    BufferedStream *buffered = malloc(sizeof(*buffered) + size);
+    if (buffered == NULL) {
+        free(name);
+        return IO_ALLOCATION;
+    }
+    FILE *stream = fopen(name, mode);
+    error = errno;
+    free(name);
+    if (stream == NULL) {
+        free(buffered);
+        return io_error(error);
+    }
+    if (setvbuf(stream, buffered->bytes, _IOFBF, size) != 0) {
+        fclose(stream);
+        free(buffered);
+        return IO_ALLOCATION;
+    }
+    buffered->stream = stream;
+    *slot = buffered;
+    return IO_COMPLETE;
+}
+
+static FILE *buffered_file(BufferedStream **slot) {
+    return *slot == NULL ? NULL : (*slot)->stream;
+}
+
+uint32_t ak_std_open_buffered_reader(BufferedStream **slot, ByteBuffer *const *path,
+                                    uint32_t capacity) {
+    return open_buffered(slot, path, "rbe", capacity);
+}
+
+uint32_t ak_std_open_buffered_writer(BufferedStream **slot, ByteBuffer *const *path,
+                                    uint32_t capacity) {
+    return open_buffered(slot, path, "wbe", capacity);
+}
+
+uint32_t ak_std_buffered_read_until(BufferedStream **stream, ByteBuffer **slot,
+                                    const Allocator *const *allocator, uint32_t delimiter,
+                                    uint32_t limit, uint64_t *transferred) {
+    return io_read(buffered_file(stream), slot, allocator, delimiter, limit, transferred);
+}
+
+uint32_t ak_std_buffered_read_exact(BufferedStream **stream, ByteBuffer **slot,
+                                    const Allocator *const *allocator, uint32_t count,
+                                    uint64_t *transferred) {
+    return io_read(buffered_file(stream), slot, allocator, 256, count, transferred);
+}
+
+uint32_t ak_std_buffered_write_all(BufferedStream **stream, ByteBuffer *const *slot,
+                                   uint32_t offset, uint32_t count, uint64_t *transferred) {
+    return io_write(buffered_file(stream), slot, offset, count, transferred);
+}
+
+uint32_t ak_std_flush_buffered_writer(BufferedStream **slot) {
+    FILE *stream = buffered_file(slot);
+    if (stream == NULL) {
+        return IO_NOT_OPEN;
+    }
+    return fflush(stream) == 0 ? IO_COMPLETE : io_error(errno);
+}
+
+static uint32_t close_buffered(BufferedStream *buffered) {
+    if (buffered == NULL) {
+        return IO_COMPLETE;
+    }
+    uint32_t status = fclose(buffered->stream) == 0 ? IO_COMPLETE : io_error(errno);
+    free(buffered);
+    return status;
+}
+
+uint32_t ak_std_close_buffered_reader(BufferedStream *stream) {
+    return close_buffered(stream);
+}
+
+uint32_t ak_std_close_buffered_writer(BufferedStream *stream) {
+    return close_buffered(stream);
+}
+
+uint32_t ak_std_copy_buffered(BufferedStream **input, BufferedStream **output,
+                              uint64_t *transferred) {
+    return io_copy(buffered_file(input), buffered_file(output), transferred);
 }

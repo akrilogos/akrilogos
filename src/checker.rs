@@ -270,7 +270,7 @@ impl FunctionCheck<'_> {
 
     fn resource_type(&self, ty: &TypeName) -> bool {
         let arity = match ty.name.as_str() {
-            "ArrayList" | "StringHashMap" => 1,
+            "ArrayList" | "StringHashMap" | "HashSet" | "Deque" | "BinaryHeap" => 1,
             "HashMap" => 2,
             _ => 0,
         };
@@ -466,6 +466,12 @@ impl FunctionCheck<'_> {
                     Type::Own(name) | Type::Ref { target: name, .. } => self.resource_type(name),
                     Type::Plain(_) | Type::Enum { .. } | Type::ByteView { .. } => false,
                 };
+            let byte_view = standard
+                && matches!(
+                    function.name.as_str(),
+                    "ak_std_fill_byte_view" | "ak_std_copy_byte_view"
+                )
+                && matches!(param.ty, Type::ByteView { .. });
             let scalar_output = standard
                 && matches!(&param.ty, Type::Ref { mutable: true, target, .. } if matches!(target.name.as_str(), "u32" | "u64") && target.args.is_empty());
             let thread_entry = standard
@@ -489,6 +495,7 @@ impl FunctionCheck<'_> {
                 || !(c_scalar(&param.ty)
                     || byte_ref
                     || resource
+                    || byte_view
                     || scalar_output
                     || thread_entry
                     || static_text)

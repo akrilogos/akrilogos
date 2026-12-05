@@ -154,6 +154,14 @@ Output may be buffered. Check the return value of `flush_output`, `flush_error`,
 
 If standard output is connected to a pipe whose read end is closed, writes and flushes follow the process's `SIGPIPE` handling policy. The default policy terminates the process. If the process ignores the signal, write failures are reported through return values.
 
+### Typed and buffered streams
+
+`read_line(stream, buffer, allocator, limit)` appends bytes through the newline. `read_until(stream, buffer, allocator, delimiter, limit)` takes a `u8` delimiter and includes it in the result. The limit counts the entire destination buffer. Reaching the limit preserves the next byte for a retry. `read_exact(stream, buffer, allocator, count)` attempts to append exactly `count` bytes.
+
+These operations return `IoResult` with the number of bytes appended in `Complete(count)`, `Eof(count)`, or a partial-transfer error such as `LimitExceeded(count)`. `Eof(count)` can carry a final line without a newline or an incomplete exact read. `write_all(stream, buffer, offset, count)` writes a checked range to stdout. `copy_stream(input, output)` copies stdin to stdout through EOF and counts the bytes accepted by the output stream. Check `flush_output` for deferred write errors.
+
+Create file-backed streams with `empty_buffered_reader` and `empty_buffered_writer`. Open them with `open_buffered_reader` or `open_buffered_writer`, passing an exclusive borrow, a path buffer, and a buffer capacity in bytes. Zero selects the libc default. The writer creates or truncates the file. Use `buffered_read_line`, `buffered_read_until`, `buffered_read_exact`, `buffered_write_all` and `copy_buffered` with exclusive stream borrows. Check `flush_buffered_writer` or `close_buffered_writer` for deferred write errors. `close_buffered_reader` and `close_buffered_writer` consume the handle.
+
 ## `std::compress`
 
 `Format` selects the zlib-wrapped DEFLATE stream, raw DEFLATE stream, or gzip stream. `compress` appends a compressed byte range to a destination buffer. `decompress` appends decoded bytes and takes a maximum output length. Both return `Result`, with `Complete`, `InvalidRange`, `InvalidData`, `LimitExceeded`, and `AllocationFailed` variants. Native builds using this module link the system zlib library.
@@ -203,6 +211,14 @@ Range interfaces use `offset` and `count` to specify a byte range. An empty rang
 `read_uint(buffer, offset, width, order) -> ReadUint` reads an unsigned integer occupying 1 through 8 bytes, using `ByteOrder::Little` or `ByteOrder::Big`. The result is `Value(u64)`, `InvalidWidth`, or `OutOfBounds`. It declares `foreign`.
 
 `append_uint(buffer, allocator, value, width, order) -> AppendUint` uses the same widths and byte orders. It returns `Complete`, `InvalidWidth`, `ValueOutOfRange`, `LimitExceeded`, or `AllocationFailed`. It preserves the original buffer on failure and declares `allocate` and `foreign`.
+
+### Editing and bulk operations
+
+`byte_capacity` returns reserved capacity. `shrink_bytes` releases spare capacity and frees an empty buffer's allocation. `truncate_bytes` shortens the initialized prefix. `resize_bytes` can also extend it with a fill byte. `insert_byte` inserts before an offset, including the end, and `delete_byte_range` removes a checked range.
+
+`copy_byte_range` copies within one buffer and accepts overlapping ranges. `fill_byte_range` and `reverse_byte_range` edit a checked range in place. `compare_bytes` returns lexicographic order over unsigned bytes. `split_bytes_off(buffer, allocator, offset, tail)` appends the suffix to `tail` and truncates the source on success. `trim_bytes(buffer, offset, count)` retains only the specified range.
+
+`read_f32`, `read_f64`, `append_f32`, and `append_f64` preserve the IEEE 754 bits in the selected byte order. `fill_byte_view` consumes an exclusive byte view and fills it. `copy_byte_view` consumes two disjoint exclusive views and copies the complete source into the start of the destination. It returns `false` if the destination is too short.
 
 ## `std::base64`
 
@@ -258,6 +274,12 @@ The hash and HMAC functions require `effects(allocate, foreign)`. Random generat
 
 `append_u64(buffer, allocator, value, base) -> AppendU64` appends the ASCII representation of a `u64` in base 2 through 36. It emits lowercase digits `a–z`, represents zero as `0`, and omits prefixes and padding. It returns `Complete`, `InvalidBase`, `LimitExceeded`, or `AllocationFailed`. Failure preserves the buffer length and contents. The function declares `allocate` and `foreign`.
 
+The same integer operations are available for `u8`, `u16`, `u32`, and `usize`. Parsers check the destination type's range. `parse_bool` accepts the complete ASCII words `true` and `false`, which `append_bool` emits.
+
+`parse_f32` and `parse_f64` consume a complete range using C-locale syntax. Underflow to zero and overflow return `OutOfRange`. `append_f32` and `append_f64` accept `FloatMode::General`, `Fixed` or `Scientific`. Fixed and scientific precision sets the number of decimal places. General precision sets the number of significant digits, with zero selecting 9 digits for `f32` or 17 for `f64`.
+
+`append_field` pads a byte range to a minimum width with a fill byte and `Alignment::Left`, `Right` or `Center`. Center alignment puts odd padding on the right. `append_u64_field` applies the same layout to an integer and accepts optional `0b`, `0o`, or `0x` prefixes in bases 2, 8 and 16 respectively. `append_escaped` and `append_unescaped` encode and decode byte escapes for newline, carriage return, tab, backslash, double quote, and two-digit `\xHH` sequences. Formatting errors preserve the destination's contents and length.
+
 ## `std::http`
 
 The native HTTP library uses blocking TCP on Linux x86-64. It parses HTTP/1.0 and HTTP/1.1 and formats HTTP/1.1. Each client or server connection handles one exchange. TLS, redirects, content decompression, connection reuse, protocol upgrades, and `Expect: 100-continue` are outside this interface.
@@ -307,6 +329,14 @@ Import `ReadToEnd` and `ReadBytes` from `std::io` for pattern matching. Reading 
 
 Positioning operations use an exclusive borrow and declare `block`, `foreign`, `io`, and `nondeterministic`. Seek success returns `Complete`, clears EOF, and may flush pending writes. All three positioning operations can return `NotOpen`, `NotSeekable`, `OutOfRange`, or `IoError`.
 
+### Filesystem operations
+
+`open_append` creates a file if needed and writes at EOF. `open_read_write` requires an existing file and enables reads and writes from the current position. `open_append_read` supports reads and sends writes to EOF. `truncate_file` changes the file size while preserving the logical position. `sync_file` flushes pending writes and calls `fsync`.
+
+`copy_file` copies a regular file into a new or existing destination. A copy to the same inode returns `SameFile`. Other copy errors can leave a partial destination. `rename_path` and `move_file` use the filesystem's rename operation and report `CrossDevice` when the paths are on different filesystems. `remove_file` unlinks a path and `remove_dir` removes an empty directory. `create_dir` creates one directory, while `create_dir_all` also creates missing parents and accepts existing directories.
+
+`path_exists` checks whether metadata is available. `path_metadata` returns the entry type, size in bytes, and modification time as Unix seconds in an `f64`. It reports the metadata of a symbolic link itself. To enumerate a directory, use `empty_directory`, `open_directory`, `next_directory` and `close_directory`. Each successful `next_directory` replaces the destination buffer with the entry's raw name. Iteration skips `.` and `..` and reports `FsResult::End` at EOF.
+
 ## `std::collections`
 
 Collections are owned resources that require explicit release. Type arguments use the types supported by `Copy` generics, including `bool`, unsigned integers, `usize`, `f32`, `f64`, and `unit`. For example, `empty_array_list[u32]()` creates an `own ArrayList[u32]`. Queries use shared borrows, and modifications use exclusive borrows. Creating an empty collection allocates no storage. After its first allocation, the collection retains the allocator state required for growth and release.
@@ -334,6 +364,18 @@ String keys are compared by their full byte contents and can be empty or contain
 The basic operations in the table return `bool`, except for length queries and string map iteration. Depending on the operation, `false` indicates allocation or capacity failure, an out-of-bounds index, an empty collection, a missing key, or the end of iteration. String map iteration returns `StringHashMapNext::Entry`, `End`, or `AllocationFailed`. Failed operations preserve existing data and output parameters. Reaching the end of iteration preserves the cursor and output parameters.
 
 All operations declare `foreign`. Reserving, appending, inserting, and iterating over string maps also declare `allocate`. Releasing collections and removing string keys also declare `release`.
+
+### Additional collection operations
+
+`array_list_set` replaces an element by index. `array_list_truncate` shortens the list and `array_list_reverse` reverses it in place. `array_list_swap_remove` returns the removed element and moves the final element into its slot in constant time. `array_list_extend` appends all elements from a second list.
+
+Both map types provide `contains`, `clear` and `capacity` with their respective prefixes. Clearing retains space for entries and frees the copied keys in a string map. The capacity reports how many entries fit before the table must grow.
+
+| Type | Operations |
+| --- | --- |
+| `HashSet[T]` | `empty_hash_set`, `release_hash_set`, `hash_set_len`, `hash_set_insert`, `hash_set_remove`, and `hash_set_contains`. Duplicate inserts succeed and retain a single element. Union, intersection and difference replace an exclusively borrowed destination on success. |
+| `Deque[T]` | `empty_deque`, `release_deque`, `deque_len`, `deque_push_front`, `deque_push_back`, `deque_pop_front`, and `deque_pop_back`. Insertions take an allocator and pops write into an output parameter. |
+| `BinaryHeap[T]` | `empty_binary_heap`, `release_binary_heap`, `binary_heap_len`, `binary_heap_push`, `binary_heap_peek`, and `binary_heap_pop`. Push takes a `u64` priority and a value. Peek and pop write out the largest priority and its value, with unspecified order for ties. |
 
 Native builds support Linux x86-64. When manually linking a program that uses `std::base64`, `std::bytes`, `std::collections`, `std::fmt`, `std::fs`, `std::io`, or `std::unicode` and was generated with `build --emit-llvm`, pass the C adapter to Clang as well. [io.c](io.c)
 

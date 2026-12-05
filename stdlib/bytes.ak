@@ -215,3 +215,131 @@ pub fn append_uint['b, 'a](buffer: &'b mut ByteBuffer, allocator: &'a Allocator,
         return AppendUint::ValueOutOfRange;
     }
 }
+
+extern "c" fn ak_std_byte_capacity['b](buffer: &'b ByteBuffer) -> u32 effects(foreign);
+pub fn byte_capacity['b](buffer: &'b ByteBuffer) -> u32 effects(foreign) {
+    return unsafe { ak_std_byte_capacity(buffer) };
+}
+
+extern "c" fn ak_std_truncate_bytes['b](buffer: &'b mut ByteBuffer, length: u32) -> unit effects(foreign);
+pub fn truncate_bytes['b](buffer: &'b mut ByteBuffer, length: u32) -> unit effects(foreign) {
+    unsafe { ak_std_truncate_bytes(move(buffer), length) };
+    return unit;
+}
+
+extern "c" fn ak_std_shrink_bytes['b](buffer: &'b mut ByteBuffer) -> u32 effects(allocate, foreign, release);
+pub fn shrink_bytes['b](buffer: &'b mut ByteBuffer) -> bool effects(allocate, foreign, release) {
+    return primitive_eq_u32(unsafe { ak_std_shrink_bytes(move(buffer)) }, 0);
+}
+
+extern "c" fn ak_std_resize_bytes['b, 'a](buffer: &'b mut ByteBuffer, allocator: &'a Allocator, length: u32, fill: u32) -> u32 effects(allocate, foreign);
+pub fn resize_bytes['b, 'a](buffer: &'b mut ByteBuffer, allocator: &'a Allocator, length: u32, fill: u8) -> AppendBytes effects(allocate, foreign) {
+    return append_result(unsafe { ak_std_resize_bytes(move(buffer), allocator, length, primitive_unpack_scalar[u32](primitive_pack_scalar[u8](fill))) });
+}
+
+extern "c" fn ak_std_insert_byte['b, 'a](buffer: &'b mut ByteBuffer, allocator: &'a Allocator, offset: u32, value: u32) -> u32 effects(allocate, foreign);
+pub fn insert_byte['b, 'a](buffer: &'b mut ByteBuffer, allocator: &'a Allocator, offset: u32, value: u8) -> AppendBytes effects(allocate, foreign) {
+    return append_result(unsafe { ak_std_insert_byte(move(buffer), allocator, offset, primitive_unpack_scalar[u32](primitive_pack_scalar[u8](value))) });
+}
+
+extern "c" fn ak_std_delete_byte_range['b](buffer: &'b mut ByteBuffer, offset: u32, count: u32) -> u32 effects(foreign);
+pub fn delete_byte_range['b](buffer: &'b mut ByteBuffer, offset: u32, count: u32) -> bool effects(foreign) {
+    return primitive_eq_u32(unsafe { ak_std_delete_byte_range(move(buffer), offset, count) }, 0);
+}
+
+extern "c" fn ak_std_reverse_byte_range['b](buffer: &'b mut ByteBuffer, offset: u32, count: u32) -> u32 effects(foreign);
+pub fn reverse_byte_range['b](buffer: &'b mut ByteBuffer, offset: u32, count: u32) -> bool effects(foreign) {
+    return primitive_eq_u32(unsafe { ak_std_reverse_byte_range(move(buffer), offset, count) }, 0);
+}
+
+extern "c" fn ak_std_fill_byte_range['b](buffer: &'b mut ByteBuffer, offset: u32, count: u32, value: u32) -> u32 effects(foreign);
+pub fn fill_byte_range['b](buffer: &'b mut ByteBuffer, offset: u32, count: u32, value: u8) -> bool effects(foreign) {
+    return primitive_eq_u32(unsafe { ak_std_fill_byte_range(move(buffer), offset, count, primitive_unpack_scalar[u32](primitive_pack_scalar[u8](value))) }, 0);
+}
+
+extern "c" fn ak_std_copy_byte_range['b](buffer: &'b mut ByteBuffer, destination: u32, source: u32, count: u32) -> u32 effects(foreign);
+pub fn copy_byte_range['b](buffer: &'b mut ByteBuffer, destination: u32, source: u32, count: u32) -> bool effects(foreign) {
+    return primitive_eq_u32(unsafe { ak_std_copy_byte_range(move(buffer), destination, source, count) }, 0);
+}
+
+extern "c" fn ak_std_split_bytes_off['b, 'a, 't](buffer: &'b mut ByteBuffer, allocator: &'a Allocator, offset: u32, tail: &'t mut ByteBuffer) -> u32 effects(allocate, foreign);
+pub fn split_bytes_off['b, 'a, 't](buffer: &'b mut ByteBuffer, allocator: &'a Allocator, offset: u32, tail: &'t mut ByteBuffer) -> AppendBytes effects(allocate, foreign) {
+    return append_result(unsafe { ak_std_split_bytes_off(move(buffer), allocator, offset, move(tail)) });
+}
+
+extern "c" fn ak_std_trim_bytes['b](buffer: &'b mut ByteBuffer, offset: u32, count: u32) -> u32 effects(foreign);
+pub fn trim_bytes['b](buffer: &'b mut ByteBuffer, offset: u32, count: u32) -> bool effects(foreign) {
+    return primitive_eq_u32(unsafe { ak_std_trim_bytes(move(buffer), offset, count) }, 0);
+}
+
+pub enum ByteOrdering {
+    Less, Equal, Greater
+}
+
+extern "c" fn ak_std_compare_bytes['l, 'r](left: &'l ByteBuffer, right: &'r ByteBuffer) -> u32 effects(foreign);
+pub fn compare_bytes['l, 'r](left: &'l ByteBuffer, right: &'r ByteBuffer) -> ByteOrdering effects(foreign) {
+    let status = unsafe { ak_std_compare_bytes(left, right) };
+    if primitive_eq_u32(status, 0) {
+        return ByteOrdering::Less;
+    }
+    if primitive_eq_u32(status, 1) {
+        return ByteOrdering::Equal;
+    }
+    return ByteOrdering::Greater;
+}
+
+pub enum ReadF32 {
+    Value(f32), OutOfBounds
+}
+
+pub fn read_f32['b](buffer: &'b ByteBuffer, offset: u32, order: ByteOrder) -> ReadF32 effects(foreign) {
+    match read_uint(buffer, offset, 4, order) {
+        .Value(bits) {
+            return ReadF32::Value(primitive_unpack_scalar[f32](bits));
+        }
+        .InvalidWidth {
+            return ReadF32::OutOfBounds;
+        }
+        .OutOfBounds {
+            return ReadF32::OutOfBounds;
+        }
+    }
+}
+
+pub fn append_f32['b, 'a](buffer: &'b mut ByteBuffer, allocator: &'a Allocator, value: f32, order: ByteOrder) -> AppendUint effects(allocate, foreign) {
+    return append_uint(move(buffer), allocator, primitive_pack_scalar[f32](value), 4, order);
+}
+
+pub enum ReadF64 {
+    Value(f64), OutOfBounds
+}
+
+pub fn read_f64['b](buffer: &'b ByteBuffer, offset: u32, order: ByteOrder) -> ReadF64 effects(foreign) {
+    match read_uint(buffer, offset, 8, order) {
+        .Value(bits) {
+            return ReadF64::Value(primitive_unpack_scalar[f64](bits));
+        }
+        .InvalidWidth {
+            return ReadF64::OutOfBounds;
+        }
+        .OutOfBounds {
+            return ReadF64::OutOfBounds;
+        }
+    }
+}
+
+pub fn append_f64['b, 'a](buffer: &'b mut ByteBuffer, allocator: &'a Allocator, value: f64, order: ByteOrder) -> AppendUint effects(allocate, foreign) {
+    return append_uint(move(buffer), allocator, primitive_pack_scalar[f64](value), 8, order);
+}
+
+extern "c" fn ak_std_fill_byte_view['r](view: &'r mut [u8], value: u32) -> unit effects(foreign);
+pub fn fill_byte_view['r](view: &'r mut [u8], value: u8) -> unit effects(foreign) {
+    let byte = primitive_unpack_scalar[u32](primitive_pack_scalar[u8](value));
+    unsafe { ak_std_fill_byte_view(move(view), byte) };
+    return unit;
+}
+
+extern "c" fn ak_std_copy_byte_view['d, 's](destination: &'d mut [u8], source: &'s mut [u8]) -> u32 effects(foreign);
+pub fn copy_byte_view['d, 's](destination: &'d mut [u8], source: &'s mut [u8]) -> bool effects(foreign) {
+    return primitive_eq_u32(unsafe { ak_std_copy_byte_view(move(destination), move(source)) }, 0);
+}

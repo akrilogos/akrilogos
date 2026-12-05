@@ -193,3 +193,152 @@ pub fn read_bytes_from['s, 'b, 'a](stream: &'s Stdin, buffer: &'b mut ByteBuffer
     }
     return ReadBytes::Eof;
 }
+
+pub enum IoResult {
+    Complete(u64), Eof(u64), OutOfBounds, LimitExceeded(u64), AllocationFailed(u64), NotOpen, AlreadyOpen, InvalidPath, NotFound, PermissionDenied, Interrupted(u64), WouldBlock(u64), BrokenPipe(u64), NoSpace(u64), IoError(u64)
+}
+
+fn io_result(status: u32, transferred: u64) -> IoResult {
+    if primitive_eq_u32(status, 0) {
+        return IoResult::Complete(transferred);
+    }
+    if primitive_eq_u32(status, 1) {
+        return IoResult::Eof(transferred);
+    }
+    if primitive_eq_u32(status, 2) {
+        return IoResult::OutOfBounds;
+    }
+    if primitive_eq_u32(status, 3) {
+        return IoResult::LimitExceeded(transferred);
+    }
+    if primitive_eq_u32(status, 4) {
+        return IoResult::AllocationFailed(transferred);
+    }
+    if primitive_eq_u32(status, 5) {
+        return IoResult::NotOpen;
+    }
+    if primitive_eq_u32(status, 6) {
+        return IoResult::AlreadyOpen;
+    }
+    if primitive_eq_u32(status, 7) {
+        return IoResult::InvalidPath;
+    }
+    if primitive_eq_u32(status, 8) {
+        return IoResult::NotFound;
+    }
+    if primitive_eq_u32(status, 9) {
+        return IoResult::PermissionDenied;
+    }
+    if primitive_eq_u32(status, 10) {
+        return IoResult::Interrupted(transferred);
+    }
+    if primitive_eq_u32(status, 11) {
+        return IoResult::WouldBlock(transferred);
+    }
+    if primitive_eq_u32(status, 12) {
+        return IoResult::BrokenPipe(transferred);
+    }
+    if primitive_eq_u32(status, 13) {
+        return IoResult::NoSpace(transferred);
+    }
+    return IoResult::IoError(transferred);
+}
+
+extern "c" fn ak_std_read_until['s, 'b, 'a, 't](stream: &'s Stdin, buffer: &'b mut ByteBuffer, allocator: &'a Allocator, delimiter: u32, limit: u32, transferred: &'t mut u64) -> u32 effects(allocate, block, foreign, io, nondeterministic);
+pub fn read_until['s, 'b, 'a](stream: &'s Stdin, buffer: &'b mut ByteBuffer, allocator: &'a Allocator, delimiter: u8, limit: u32) -> IoResult effects(allocate, block, foreign, io, nondeterministic) {
+    var transferred = 0u64;
+    let status = unsafe { ak_std_read_until(stream, move(buffer), allocator, primitive_unpack_scalar[u32](primitive_pack_scalar[u8](delimiter)), limit, borrow_mut(transferred)) };
+    return io_result(status, transferred);
+}
+
+extern "c" fn ak_std_read_exact['s, 'b, 'a, 't](stream: &'s Stdin, buffer: &'b mut ByteBuffer, allocator: &'a Allocator, count: u32, transferred: &'t mut u64) -> u32 effects(allocate, block, foreign, io, nondeterministic);
+pub fn read_exact['s, 'b, 'a](stream: &'s Stdin, buffer: &'b mut ByteBuffer, allocator: &'a Allocator, count: u32) -> IoResult effects(allocate, block, foreign, io, nondeterministic) {
+    var transferred = 0u64;
+    let status = unsafe { ak_std_read_exact(stream, move(buffer), allocator, count, borrow_mut(transferred)) };
+    return io_result(status, transferred);
+}
+
+extern "c" fn ak_std_write_all['s, 'b, 't](stream: &'s Stdout, buffer: &'b ByteBuffer, offset: u32, count: u32, transferred: &'t mut u64) -> u32 effects(block, foreign, io, nondeterministic);
+pub fn write_all['s, 'b](stream: &'s Stdout, buffer: &'b ByteBuffer, offset: u32, count: u32) -> IoResult effects(block, foreign, io, nondeterministic) {
+    var transferred = 0u64;
+    let status = unsafe { ak_std_write_all(stream, buffer, offset, count, borrow_mut(transferred)) };
+    return io_result(status, transferred);
+}
+
+pub fn read_line['s, 'b, 'a](stream: &'s Stdin, buffer: &'b mut ByteBuffer, allocator: &'a Allocator, limit: u32) -> IoResult effects(allocate, block, foreign, io, nondeterministic) {
+    return read_until(stream, move(buffer), allocator, 10u8, limit);
+}
+
+extern "c" fn ak_std_buffered_read_until['s, 'b, 'a, 't](stream: &'s mut BufferedReader, buffer: &'b mut ByteBuffer, allocator: &'a Allocator, delimiter: u32, limit: u32, transferred: &'t mut u64) -> u32 effects(allocate, block, foreign, io, nondeterministic);
+pub fn buffered_read_until['s, 'b, 'a](stream: &'s mut BufferedReader, buffer: &'b mut ByteBuffer, allocator: &'a Allocator, delimiter: u8, limit: u32) -> IoResult effects(allocate, block, foreign, io, nondeterministic) {
+    var transferred = 0u64;
+    let status = unsafe { ak_std_buffered_read_until(move(stream), move(buffer), allocator, primitive_unpack_scalar[u32](primitive_pack_scalar[u8](delimiter)), limit, borrow_mut(transferred)) };
+    return io_result(status, transferred);
+}
+
+extern "c" fn ak_std_buffered_read_exact['s, 'b, 'a, 't](stream: &'s mut BufferedReader, buffer: &'b mut ByteBuffer, allocator: &'a Allocator, count: u32, transferred: &'t mut u64) -> u32 effects(allocate, block, foreign, io, nondeterministic);
+pub fn buffered_read_exact['s, 'b, 'a](stream: &'s mut BufferedReader, buffer: &'b mut ByteBuffer, allocator: &'a Allocator, count: u32) -> IoResult effects(allocate, block, foreign, io, nondeterministic) {
+    var transferred = 0u64;
+    let status = unsafe { ak_std_buffered_read_exact(move(stream), move(buffer), allocator, count, borrow_mut(transferred)) };
+    return io_result(status, transferred);
+}
+
+extern "c" fn ak_std_buffered_write_all['s, 'b, 't](stream: &'s mut BufferedWriter, buffer: &'b ByteBuffer, offset: u32, count: u32, transferred: &'t mut u64) -> u32 effects(block, foreign, io, nondeterministic);
+pub fn buffered_write_all['s, 'b](stream: &'s mut BufferedWriter, buffer: &'b ByteBuffer, offset: u32, count: u32) -> IoResult effects(block, foreign, io, nondeterministic) {
+    var transferred = 0u64;
+    let status = unsafe { ak_std_buffered_write_all(move(stream), buffer, offset, count, borrow_mut(transferred)) };
+    return io_result(status, transferred);
+}
+
+pub fn buffered_read_line['s, 'b, 'a](stream: &'s mut BufferedReader, buffer: &'b mut ByteBuffer, allocator: &'a Allocator, limit: u32) -> IoResult effects(allocate, block, foreign, io, nondeterministic) {
+    return buffered_read_until(move(stream), move(buffer), allocator, 10u8, limit);
+}
+
+extern "c" fn ak_std_copy_stream['i, 'o, 't](input: &'i Stdin, output: &'o Stdout, transferred: &'t mut u64) -> u32 effects(block, foreign, io, nondeterministic);
+pub fn copy_stream['i, 'o](input: &'i Stdin, output: &'o Stdout) -> IoResult effects(block, foreign, io, nondeterministic) {
+    var transferred = 0u64;
+    let status = unsafe { ak_std_copy_stream(input, output, borrow_mut(transferred)) };
+    return io_result(status, transferred);
+}
+
+extern "c" fn ak_std_copy_buffered['i, 'o, 't](input: &'i mut BufferedReader, output: &'o mut BufferedWriter, transferred: &'t mut u64) -> u32 effects(block, foreign, io, nondeterministic);
+pub fn copy_buffered['i, 'o](input: &'i mut BufferedReader, output: &'o mut BufferedWriter) -> IoResult effects(block, foreign, io, nondeterministic) {
+    var transferred = 0u64;
+    let status = unsafe { ak_std_copy_buffered(move(input), move(output), borrow_mut(transferred)) };
+    return io_result(status, transferred);
+}
+
+extern "c" fn ak_std_empty_buffered_reader() -> own BufferedReader effects(foreign);
+pub fn empty_buffered_reader() -> own BufferedReader effects(foreign) {
+    return unsafe { ak_std_empty_buffered_reader() };
+}
+
+extern "c" fn ak_std_open_buffered_reader['s, 'p](stream: &'s mut BufferedReader, path: &'p ByteBuffer, capacity: u32) -> u32 effects(allocate, block, foreign, io, nondeterministic);
+pub fn open_buffered_reader['s, 'p](stream: &'s mut BufferedReader, path: &'p ByteBuffer, capacity: u32) -> IoResult effects(allocate, block, foreign, io, nondeterministic) {
+    return io_result(unsafe { ak_std_open_buffered_reader(move(stream), path, capacity) }, 0u64);
+}
+
+extern "c" fn ak_std_close_buffered_reader(stream: own BufferedReader) -> u32 effects(block, foreign, io, nondeterministic, release);
+pub fn close_buffered_reader(stream: own BufferedReader) -> IoResult effects(block, foreign, io, nondeterministic, release) {
+    return io_result(unsafe { ak_std_close_buffered_reader(move(stream)) }, 0u64);
+}
+
+extern "c" fn ak_std_empty_buffered_writer() -> own BufferedWriter effects(foreign);
+pub fn empty_buffered_writer() -> own BufferedWriter effects(foreign) {
+    return unsafe { ak_std_empty_buffered_writer() };
+}
+
+extern "c" fn ak_std_open_buffered_writer['s, 'p](stream: &'s mut BufferedWriter, path: &'p ByteBuffer, capacity: u32) -> u32 effects(allocate, block, foreign, io, nondeterministic);
+pub fn open_buffered_writer['s, 'p](stream: &'s mut BufferedWriter, path: &'p ByteBuffer, capacity: u32) -> IoResult effects(allocate, block, foreign, io, nondeterministic) {
+    return io_result(unsafe { ak_std_open_buffered_writer(move(stream), path, capacity) }, 0u64);
+}
+
+extern "c" fn ak_std_close_buffered_writer(stream: own BufferedWriter) -> u32 effects(block, foreign, io, nondeterministic, release);
+pub fn close_buffered_writer(stream: own BufferedWriter) -> IoResult effects(block, foreign, io, nondeterministic, release) {
+    return io_result(unsafe { ak_std_close_buffered_writer(move(stream)) }, 0u64);
+}
+
+extern "c" fn ak_std_flush_buffered_writer['s](stream: &'s mut BufferedWriter) -> u32 effects(block, foreign, io, nondeterministic);
+pub fn flush_buffered_writer['s](stream: &'s mut BufferedWriter) -> IoResult effects(block, foreign, io, nondeterministic) {
+    return io_result(unsafe { ak_std_flush_buffered_writer(move(stream)) }, 0u64);
+}

@@ -410,12 +410,21 @@ impl Project {
                     .extend(["Allocator", "ByteBuffer"].map(String::from));
             }
             if self.standard_modules.contains_key("io") {
-                options
-                    .resource_types
-                    .extend(["Stdin", "Stdout", "Stderr"].map(String::from));
+                options.resource_types.extend(
+                    [
+                        "Stdin",
+                        "Stdout",
+                        "Stderr",
+                        "BufferedReader",
+                        "BufferedWriter",
+                    ]
+                    .map(String::from),
+                );
             }
             if self.standard_modules.contains_key("fs") {
-                options.resource_types.insert("File".into());
+                options
+                    .resource_types
+                    .extend(["File", "Directory"].map(String::from));
             }
             if self.standard_modules.contains_key("http") {
                 options
@@ -431,9 +440,17 @@ impl Project {
                 options.resource_types.insert("Thread".into());
             }
             if self.standard_modules.contains_key("collections") {
-                options
-                    .resource_types
-                    .extend(["ArrayList", "HashMap", "StringHashMap"].map(String::from));
+                options.resource_types.extend(
+                    [
+                        "ArrayList",
+                        "HashMap",
+                        "StringHashMap",
+                        "HashSet",
+                        "Deque",
+                        "BinaryHeap",
+                    ]
+                    .map(String::from),
+                );
             }
             let inputs = self.function_keys();
             let incremental = cache

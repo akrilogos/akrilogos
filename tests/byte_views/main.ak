@@ -5,6 +5,8 @@ use kernel::check_bounds;
 use std::bytes::append_byte;
 use std::bytes::byte_at;
 use std::bytes::clear_bytes;
+use std::bytes::copy_byte_view;
+use std::bytes::fill_byte_view;
 use std::bytes::empty_byte_buffer;
 use std::bytes::release_allocator;
 use std::bytes::release_byte_buffer;
@@ -85,6 +87,36 @@ fn exercise(buffer_input: own ByteBuffer, at: u32) -> u32 effects(foreign, relea
                     return 9;
                 }
             }
+        }
+        let bulk = view_bytes_mut['r](borrow_mut['r](buffer));
+        match split_bytes_mut(move(bulk), 2) {
+            .Split(left, right) {
+                if !copy_byte_view(move(right), move(left)) {
+                    release_byte_buffer(move(buffer));
+                    return 15;
+                }
+            }
+            .OutOfBounds {
+                release_byte_buffer(move(buffer));
+                return 16;
+            }
+        }
+        if !eq_u32(byte_at(borrow['r](buffer), 2), 11) {
+            release_byte_buffer(move(buffer));
+            return 17;
+        }
+        if !eq_u32(byte_at(borrow['r](buffer), 3), 22) {
+            release_byte_buffer(move(buffer));
+            return 18;
+        }
+        fill_byte_view(view_bytes_mut['r](borrow_mut['r](buffer)), 42);
+        if !eq_u32(byte_at(borrow['r](buffer), 0), 42) {
+            release_byte_buffer(move(buffer));
+            return 19;
+        }
+        if !eq_u32(byte_at(borrow['r](buffer), 3), 42) {
+            release_byte_buffer(move(buffer));
+            return 20;
         }
         clear_bytes(borrow_mut['r](buffer));
         if !split_edge(view_bytes_mut['r](borrow_mut['r](buffer)), 0, true) {

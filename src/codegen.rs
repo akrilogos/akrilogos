@@ -119,7 +119,13 @@ fn compile_module(
             let params = function
                 .params
                 .iter()
-                .map(|param| ir_type(&BTreeMap::new(), &param.ty))
+                .flat_map(|param| {
+                    let (first, second) = match &param.ty {
+                        Type::ByteView { .. } => ("ptr", Some("i32")),
+                        ty => (ir_type(&BTreeMap::new(), ty), None),
+                    };
+                    std::iter::once(first).chain(second)
+                })
                 .collect::<Vec<_>>();
             writeln!(
                 ir,
@@ -1438,7 +1444,13 @@ impl<'a, 'm> FunctionIr<'a, 'm> {
                 );
             } else {
                 let value = self.expr(arg);
-                runtime.push(format!("{} {}", value.ty, value.operand));
+                if callee.body.is_none() && matches!(param.ty, Type::ByteView { .. }) {
+                    let (data, length) = self.view_parts(&value);
+                    runtime.push(format!("ptr {}", data.operand));
+                    runtime.push(format!("i32 {}", length.operand));
+                } else {
+                    runtime.push(format!("{} {}", value.ty, value.operand));
+                }
             }
         }
         if callee.body.is_none() {
