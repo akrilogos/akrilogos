@@ -457,13 +457,7 @@ impl<'a> Parser<'a> {
                 self.bump();
                 let value = self.expr()?;
                 self.symbol('{')?;
-                let mut arms = if matches!(&value.kind, ExprKind::Call { name, .. }
-                    if matches!(ByteViewOp::named(name), Some(ByteViewOp::Split)))
-                {
-                    Vec::new()
-                } else {
-                    vec![self.match_arm()?]
-                };
+                let mut arms = Vec::new();
                 while !self.eat(TokenKind::Symbol('}')) {
                     arms.push(self.match_arm()?);
                 }
@@ -530,22 +524,14 @@ impl<'a> Parser<'a> {
 
     fn match_pattern(&mut self) -> Option<MatchPattern> {
         let start = self.span();
-        let inferred = self.eat(TokenKind::Symbol('.'));
-        let name = self.ident()?;
-        let (qualifier, variant) = if inferred {
-            (MatchQualifier::Inferred, name)
-        } else if self.eat(TokenKind::PathSeparator) {
-            (MatchQualifier::Explicit(name), self.ident()?)
-        } else {
-            (MatchQualifier::Bare, name)
-        };
+        self.symbol('.')?;
+        let variant = self.ident()?;
         let bindings = if self.eat(TokenKind::Symbol('(')) {
             Some(self.list(')', true, Self::ident)?)
         } else {
             None
         };
         Some(MatchPattern {
-            qualifier,
             variant,
             bindings,
             span: self.since(start),
@@ -681,16 +667,12 @@ impl<'a> Parser<'a> {
                 self.bump();
                 ExprKind::ThreadEntry(self.ident()?)
             }
-            TokenKind::Keyword("copy" | "move") => {
-                let copy = *self.bump() == TokenKind::Keyword("copy");
+            TokenKind::Keyword("move") => {
+                self.bump();
                 self.symbol('(')?;
-                let kind = if copy {
-                    ExprKind::Copy(self.place()?)
-                } else {
-                    ExprKind::Move(self.ident()?)
-                };
+                let name = self.ident()?;
                 self.symbol(')')?;
-                kind
+                ExprKind::Move(name)
             }
             TokenKind::Keyword("borrow" | "borrow_mut") => {
                 let mutable = *self.bump() == TokenKind::Keyword("borrow_mut");

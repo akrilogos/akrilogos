@@ -49,7 +49,6 @@ const KEYWORDS: &[&str] = &[
     "continue",
     "return",
     "region",
-    "copy",
     "move",
     "borrow",
     "borrow_mut",

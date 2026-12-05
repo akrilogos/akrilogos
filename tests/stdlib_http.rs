@@ -125,18 +125,18 @@ use std::io::println;
 use std::num::eq_u32;
 
 fn result_code(result: HttpResult) -> u32 {
-    match copy(result) {
-        HttpResult::Complete { return 0u32; }
-        HttpResult::InvalidMessage { return 1u32; }
-        HttpResult::Truncated { return 2u32; }
-        HttpResult::HeadTooLarge { return 3u32; }
-        HttpResult::BodyTooLarge { return 4u32; }
-        HttpResult::Unsupported { return 5u32; }
-        HttpResult::AllocationFailed { return 6u32; }
-        HttpResult::NotFound { return 7u32; }
-        HttpResult::InvalidState { return 8u32; }
-        HttpResult::IoError { return 9u32; }
-        HttpResult::ResolutionFailed { return 10u32; }
+    match result {
+        .Complete { return 0u32; }
+        .InvalidMessage { return 1u32; }
+        .Truncated { return 2u32; }
+        .HeadTooLarge { return 3u32; }
+        .BodyTooLarge { return 4u32; }
+        .Unsupported { return 5u32; }
+        .AllocationFailed { return 6u32; }
+        .NotFound { return 7u32; }
+        .InvalidState { return 8u32; }
+        .IoError { return 9u32; }
+        .ResolutionFailed { return 10u32; }
     }
 }
 
@@ -148,19 +148,19 @@ fn check_memory['a](allocator: &'a Allocator) -> bool effects(allocate, foreign,
     var code: u32 = 0u32;
     var length: u32 = 0u32;
     region 'r {
-        let result: AppendBytes = append_str['r, 'a](borrow_mut['r](wire), copy(allocator), "HTTP/1.0 201 Created\r\n\r\nx");
+        let result: AppendBytes = append_str['r, 'a](borrow_mut['r](wire), allocator, "HTTP/1.0 201 Created\r\n\r\nx");
     }
     region 'r {
-        parsed = result_code(parse_response['r, 'r, 'r, 'a](borrow['r](wire), false, borrow_mut['r](head), borrow_mut['r](body), copy(allocator), 1u32));
+        parsed = result_code(parse_response['r, 'r, 'r, 'a](borrow['r](wire), false, borrow_mut['r](head), borrow_mut['r](body), allocator, 1u32));
     }
     region 'r {
         clear_bytes['r](borrow_mut['r](wire));
     }
     region 'r {
-        let result: AppendBytes = append_str['r, 'a](borrow_mut['r](wire), copy(allocator), "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\ny\r\n2\r\nz");
+        let result: AppendBytes = append_str['r, 'a](borrow_mut['r](wire), allocator, "HTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\n\r\n1\r\ny\r\n2\r\nz");
     }
     region 'r {
-        code = result_code(parse_response['r, 'r, 'r, 'a](borrow['r](wire), false, borrow_mut['r](head), borrow_mut['r](body), copy(allocator), 10u32));
+        code = result_code(parse_response['r, 'r, 'r, 'a](borrow['r](wire), false, borrow_mut['r](head), borrow_mut['r](body), allocator, 10u32));
     }
     var saved: u32 = 0u32;
     region 'r {
@@ -170,10 +170,10 @@ fn check_memory['a](allocator: &'a Allocator) -> bool effects(allocate, foreign,
     release_head(move(head));
     release_byte_buffer(move(wire));
     release_byte_buffer(move(body));
-    if eq_u32(copy(parsed), 0u32) {} else { return false; }
-    if eq_u32(copy(code), 2u32) {} else { return false; }
-    if eq_u32(copy(saved), 201u32) {} else { return false; }
-    return eq_u32(copy(length), 1u32);
+    if eq_u32(parsed, 0u32) {} else { return false; }
+    if eq_u32(code, 2u32) {} else { return false; }
+    if eq_u32(saved, 201u32) {} else { return false; }
+    return eq_u32(length, 1u32);
 }
 
 fn exchange['a](allocator: &'a Allocator, connection: own HttpConnection) -> u32 effects(allocate, block, foreign, io, nondeterministic, release) {
@@ -185,14 +185,14 @@ fn exchange['a](allocator: &'a Allocator, connection: own HttpConnection) -> u32
     var payload: own ByteBuffer = empty_byte_buffer();
     var outcome: u32 = 0u32;
     region 'r {
-        outcome = result_code(receive_request['r, 'r, 'r, 'a](borrow_mut['r](channel), borrow_mut['r](head), borrow_mut['r](body), copy(allocator), 0u32));
-        let result: AppendBytes = append_str['r, 'a](borrow_mut['r](payload), copy(allocator), "x");
+        outcome = result_code(receive_request['r, 'r, 'r, 'a](borrow_mut['r](channel), borrow_mut['r](head), borrow_mut['r](body), allocator, 0u32));
+        let result: AppendBytes = append_str['r, 'a](borrow_mut['r](payload), allocator, "x");
     }
     region 'r {
-        state = result_code(format_response['r, 'a, 'r](borrow_mut['r](wire), copy(allocator), 200u32, "OK", "", borrow['r](payload), true));
+        state = result_code(format_response['r, 'a, 'r](borrow_mut['r](wire), allocator, 200u32, "OK", "", borrow['r](payload), true));
     }
-    if eq_u32(copy(outcome), 0u32) {
-        if eq_u32(copy(state), 0u32) {
+    if eq_u32(outcome, 0u32) {
+        if eq_u32(state, 0u32) {
             region 'r {
                 outcome = result_code(respond['r, 'r](borrow_mut['r](channel), borrow['r](wire)));
             }
@@ -203,19 +203,19 @@ fn exchange['a](allocator: &'a Allocator, connection: own HttpConnection) -> u32
         clear_bytes['r](borrow_mut['r](payload));
         clear_bytes['r](borrow_mut['r](wire));
     }
-    if eq_u32(copy(outcome), 0u32) {
+    if eq_u32(outcome, 0u32) {
         region 'r {
-            outcome = result_code(format_request['r, 'a, 'r](borrow_mut['r](wire), copy(allocator), "GET", "/", "localhost", "", borrow['r](payload)));
+            outcome = result_code(format_request['r, 'a, 'r](borrow_mut['r](wire), allocator, "GET", "/", "localhost", "", borrow['r](payload)));
         }
     } else {}
-    if eq_u32(copy(outcome), 0u32) {
+    if eq_u32(outcome, 0u32) {
         region 'r {
-            outcome = result_code(fetch['r, 'r, 'r, 'a]("127.0.0.1", UPSTREAM_PORTu32, borrow['r](wire), borrow_mut['r](head), borrow_mut['r](body), copy(allocator), 3u32));
+            outcome = result_code(fetch['r, 'r, 'r, 'a]("127.0.0.1", UPSTREAM_PORTu32, borrow['r](wire), borrow_mut['r](head), borrow_mut['r](body), allocator, 3u32));
         }
     } else {}
-    if eq_u32(copy(outcome), 0u32) {
+    if eq_u32(outcome, 0u32) {
         region 'r {
-            outcome = result_code(append_header['r, 'r, 'a](borrow['r](head), "X-TEST", 1u32, borrow_mut['r](payload), copy(allocator)));
+            outcome = result_code(append_header['r, 'r, 'a](borrow['r](head), "X-TEST", 1u32, borrow_mut['r](payload), allocator));
             if eq_u32(status['r](borrow['r](head)), 200u32) {} else { outcome = 17u32; }
             if eq_u32(byte_at['r](borrow['r](body), 1u32), 0u32) {} else { outcome = 18u32; }
             if eq_u32(byte_at['r](borrow['r](body), 2u32), 98u32) {} else { outcome = 19u32; }
@@ -228,25 +228,25 @@ fn exchange['a](allocator: &'a Allocator, connection: own HttpConnection) -> u32
     release_byte_buffer(move(wire));
     release_byte_buffer(move(body));
     release_byte_buffer(move(payload));
-    return copy(outcome);
+    return outcome;
 }
 
 fn run['a](allocator: &'a Allocator) -> u32 effects(allocate, block, foreign, io, nondeterministic, release) {
-    if check_memory['a](copy(allocator)) {} else { return 11u32; }
+    if check_memory['a](allocator) {} else { return 11u32; }
     var listener: own HttpListener = empty_listener();
     var state: u32 = 0u32;
     var port: u32 = 0u32;
     region 'r {
         state = result_code(listen['r](borrow_mut['r](listener), "127.0.0.1", 0u32));
     }
-    if eq_u32(copy(state), 0u32) {} else {
+    if eq_u32(state, 0u32) {} else {
         close_listener(move(listener));
         return 12u32;
     }
     region 'r {
         port = local_port['r](borrow['r](listener));
     }
-    if write_u32(copy(port)) {} else {
+    if write_u32(port) {} else {
         close_listener(move(listener));
         return 13u32;
     }
@@ -259,11 +259,11 @@ fn run['a](allocator: &'a Allocator) -> u32 effects(allocate, block, foreign, io
         state = result_code(accept['r, 'r](borrow['r](listener), borrow_mut['r](connection)));
     }
     close_listener(move(listener));
-    if eq_u32(copy(state), 0u32) {} else {
+    if eq_u32(state, 0u32) {} else {
         close_connection(move(connection));
         return 15u32;
     }
-    return exchange['a](copy(allocator), move(connection));
+    return exchange['a](allocator, move(connection));
 }
 
 fn main() -> u32 effects(allocate, block, foreign, io, nondeterministic, release) {
@@ -273,6 +273,6 @@ fn main() -> u32 effects(allocate, block, foreign, io, nondeterministic, release
         code = run['r](borrow['r](allocator));
     }
     release_allocator(move(allocator));
-    return copy(code);
+    return code;
 }
 "#;

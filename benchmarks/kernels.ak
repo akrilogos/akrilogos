@@ -48,7 +48,7 @@ fn prng(seed: u32, rounds: u32) -> u32 {
 
 // Unroll the bounded search so each exit has a constant attempt count.
 fn search_round['r](state: &'r mut u32) -> u32 {
-    var next = copy(*state);
+    var next = *state;
     next = advance(next);
     if less_u32(next, 536870912u32) {
         *state = next;
@@ -144,7 +144,7 @@ fn search(seed: u32, rounds: u32) -> u32 {
 }
 
 fn read_state['r, T: Copy](state: &'r T) -> T {
-    return copy(*state);
+    return *state;
 }
 
 fn choose(test: bool, yes: u32, no: u32) -> u32 {
@@ -156,12 +156,12 @@ fn choose(test: bool, yes: u32, no: u32) -> u32 {
 }
 
 fn mix_state['r](left: &'r mut u32, right: &'r mut u32, comptime flip: bool) -> unit {
-    let next = advance(add_wrapping_u32(copy(*left), copy(*right)));
+    let next = advance(add_wrapping_u32(*left, *right));
     if flip {
-        *right = add_wrapping_u32(next, copy(*left));
+        *right = add_wrapping_u32(next, *left);
         *left = next;
     } else {
-        *left = add_wrapping_u32(next, copy(*right));
+        *left = add_wrapping_u32(next, *right);
         *right = next;
     }
     return unit;

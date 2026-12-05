@@ -1,5 +1,5 @@
 fn choose(flag: bool) -> u32 {
-    if copy(flag) {
+    if flag {
         return 1u32;
     } else {
     }

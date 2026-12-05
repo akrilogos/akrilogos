@@ -40,64 +40,64 @@ fn check_file['p, 'a](path: &'p ByteBuffer, allocator: &'a Allocator) -> u32 eff
     var file: own File = empty_file();
     var status: u32 = 0u32;
     region 'f {
-        match write_file_bytes['f, 'p](borrow_mut['f](file), copy(path), 0u32, 0u32) {
-            WriteFileBytes::NotWritable {}
-            WriteFileBytes::Complete { status = 1u32; }
-            WriteFileBytes::ShortWrite(count) { status = 1u32; }
-            WriteFileBytes::OutOfBounds { status = 1u32; }
+        match write_file_bytes['f, 'p](borrow_mut['f](file), path, 0u32, 0u32) {
+            .NotWritable {}
+            .Complete { status = 1u32; }
+            .ShortWrite(count) { status = 1u32; }
+            .OutOfBounds { status = 1u32; }
         }
     }
     region 'f {
-        match open_write['f, 'p](borrow_mut['f](file), copy(path)) {
-            OpenFile::Opened {}
-            OpenFile::AlreadyOpen { status = 2u32; }
-            OpenFile::InvalidPath { status = 2u32; }
-            OpenFile::NotFound { status = 2u32; }
-            OpenFile::PermissionDenied { status = 2u32; }
-            OpenFile::AllocationFailed { status = 2u32; }
-            OpenFile::IoError { status = 2u32; }
+        match open_write['f, 'p](borrow_mut['f](file), path) {
+            .Opened {}
+            .AlreadyOpen { status = 2u32; }
+            .InvalidPath { status = 2u32; }
+            .NotFound { status = 2u32; }
+            .PermissionDenied { status = 2u32; }
+            .AllocationFailed { status = 2u32; }
+            .IoError { status = 2u32; }
         }
     }
-    if eq_u32(copy(status), 0u32) {} else {
+    if eq_u32(status, 0u32) {} else {
         if close_file(move(file)) {} else {}
-        return copy(status);
+        return status;
     }
 
     var scratch: own ByteBuffer = empty_byte_buffer();
     region 'f {
-        match read_file_bytes['f, 'f, 'a](borrow_mut['f](file), borrow_mut['f](scratch), copy(allocator), 0u32) {
-            ReadBytes::IoError {}
-            ReadBytes::Complete { status = 3u32; }
-            ReadBytes::Eof { status = 3u32; }
-            ReadBytes::LimitExceeded { status = 3u32; }
-            ReadBytes::AllocationFailed { status = 3u32; }
+        match read_file_bytes['f, 'f, 'a](borrow_mut['f](file), borrow_mut['f](scratch), allocator, 0u32) {
+            .IoError {}
+            .Complete { status = 3u32; }
+            .Eof { status = 3u32; }
+            .LimitExceeded { status = 3u32; }
+            .AllocationFailed { status = 3u32; }
         }
     }
     region 'f {
-        match write_file_bytes['f, 'p](borrow_mut['f](file), copy(path), 1u32, 4294967295u32) {
-            WriteFileBytes::OutOfBounds {}
-            WriteFileBytes::Complete { status = 4u32; }
-            WriteFileBytes::ShortWrite(count) { status = 4u32; }
-            WriteFileBytes::NotWritable { status = 4u32; }
+        match write_file_bytes['f, 'p](borrow_mut['f](file), path, 1u32, 4294967295u32) {
+            .OutOfBounds {}
+            .Complete { status = 4u32; }
+            .ShortWrite(count) { status = 4u32; }
+            .NotWritable { status = 4u32; }
         }
     }
     region 'f {
-        match write_file_bytes['f, 'p](borrow_mut['f](file), copy(path), 1u32, 2u32) {
-            WriteFileBytes::Complete {}
-            WriteFileBytes::ShortWrite(count) { status = 5u32; }
-            WriteFileBytes::OutOfBounds { status = 5u32; }
-            WriteFileBytes::NotWritable { status = 5u32; }
+        match write_file_bytes['f, 'p](borrow_mut['f](file), path, 1u32, 2u32) {
+            .Complete {}
+            .ShortWrite(count) { status = 5u32; }
+            .OutOfBounds { status = 5u32; }
+            .NotWritable { status = 5u32; }
         }
     }
     region 'f {
-        match open_write['f, 'p](borrow_mut['f](file), copy(path)) {
-            OpenFile::AlreadyOpen {}
-            OpenFile::Opened { status = 6u32; }
-            OpenFile::InvalidPath { status = 6u32; }
-            OpenFile::NotFound { status = 6u32; }
-            OpenFile::PermissionDenied { status = 6u32; }
-            OpenFile::AllocationFailed { status = 6u32; }
-            OpenFile::IoError { status = 6u32; }
+        match open_write['f, 'p](borrow_mut['f](file), path) {
+            .AlreadyOpen {}
+            .Opened { status = 6u32; }
+            .InvalidPath { status = 6u32; }
+            .NotFound { status = 6u32; }
+            .PermissionDenied { status = 6u32; }
+            .AllocationFailed { status = 6u32; }
+            .IoError { status = 6u32; }
         }
     }
     region 'f {
@@ -105,35 +105,35 @@ fn check_file['p, 'a](path: &'p ByteBuffer, allocator: &'a Allocator) -> u32 eff
     }
     release_byte_buffer(move(scratch));
     if close_file(move(file)) {} else {
-        if eq_u32(copy(status), 0u32) { status = 8u32; } else {}
+        if eq_u32(status, 0u32) { status = 8u32; } else {}
     }
-    if eq_u32(copy(status), 0u32) {} else { return copy(status); }
+    if eq_u32(status, 0u32) {} else { return status; }
 
     var reader: own File = empty_file();
     region 'r {
-        match open_read['r, 'p](borrow_mut['r](reader), copy(path)) {
-            OpenFile::Opened {}
-            OpenFile::AlreadyOpen { status = 9u32; }
-            OpenFile::InvalidPath { status = 9u32; }
-            OpenFile::NotFound { status = 9u32; }
-            OpenFile::PermissionDenied { status = 9u32; }
-            OpenFile::AllocationFailed { status = 9u32; }
-            OpenFile::IoError { status = 9u32; }
+        match open_read['r, 'p](borrow_mut['r](reader), path) {
+            .Opened {}
+            .AlreadyOpen { status = 9u32; }
+            .InvalidPath { status = 9u32; }
+            .NotFound { status = 9u32; }
+            .PermissionDenied { status = 9u32; }
+            .AllocationFailed { status = 9u32; }
+            .IoError { status = 9u32; }
         }
     }
     region 'r {
-        match write_file_bytes['r, 'p](borrow_mut['r](reader), copy(path), 0u32, 0u32) {
-            WriteFileBytes::NotWritable {}
-            WriteFileBytes::Complete { status = 10u32; }
-            WriteFileBytes::ShortWrite(count) { status = 10u32; }
-            WriteFileBytes::OutOfBounds { status = 10u32; }
+        match write_file_bytes['r, 'p](borrow_mut['r](reader), path, 0u32, 0u32) {
+            .NotWritable {}
+            .Complete { status = 10u32; }
+            .ShortWrite(count) { status = 10u32; }
+            .OutOfBounds { status = 10u32; }
         }
     }
     region 'r {
         if flush_file['r](borrow_mut['r](reader)) { status = 11u32; } else {}
     }
     if close_file(move(reader)) {} else { status = 12u32; }
-    return copy(status);
+    return status;
 }
 
 fn main(input: own Stdin) -> u32 effects(allocate, block, foreign, io, nondeterministic, release) {
@@ -142,24 +142,24 @@ fn main(input: own Stdin) -> u32 effects(allocate, block, foreign, io, nondeterm
     var status: u32 = 0u32;
     region 'r {
         match read_bytes_from['r, 'r, 'r](borrow['r](input), borrow_mut['r](path), borrow['r](allocator), 64u32) {
-            ReadBytes::Eof {}
-            ReadBytes::Complete { status = 13u32; }
-            ReadBytes::IoError { status = 13u32; }
-            ReadBytes::LimitExceeded { status = 13u32; }
-            ReadBytes::AllocationFailed { status = 13u32; }
+            .Eof {}
+            .Complete { status = 13u32; }
+            .IoError { status = 13u32; }
+            .LimitExceeded { status = 13u32; }
+            .AllocationFailed { status = 13u32; }
         }
     }
     region 'r {
     }
     region 'r {
-        if eq_u32(copy(status), 0u32) {
+        if eq_u32(status, 0u32) {
             status = check_file['r, 'r](borrow['r](path), borrow['r](allocator));
         } else {}
     }
     release_byte_buffer(move(path));
     release_allocator(move(allocator));
     release_stdin(move(input));
-    return copy(status);
+    return status;
 }
 "#,
     )

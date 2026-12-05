@@ -65,7 +65,7 @@ fn checks_conditional_sugar_with_the_existing_control_flow_rules() {
 
 #[test]
 fn checks_syntax_names_and_literal_ranges() {
-    accept("fn f() -> u8 { let a: u8 = 255u8; return copy(a); }");
+    accept("fn f() -> u8 { let a: u8 = 255u8; return a; }");
     reject("fn f() -> u8 { return 256u8; }", "T001", "256u8");
     reject(
         "fn f() -> usize { return 4294967296usize; }",
@@ -85,11 +85,13 @@ fn checks_syntax_names_and_literal_ranges() {
     accept("fn f(a: u8) -> u8 { return a; }");
     reject("fn f() -> u8 { return a; }", "N001", "a");
     reject(
-        "fn f() -> u8 { if true { let a: u8 = 1u8; } else {} return copy(a); }",
+        "fn f() -> u8 { if true { let a: u8 = 1u8; } else {} return a; }",
         "N001",
         "a",
     );
     reject("fn f() -> u8 { return absent(); }", "N001", "absent()");
+    reject("fn f(x: u8) -> u8 { return copy(x); }", "N001", "copy(x)");
+    accept("fn copy(x: u8) -> u8 { return x; } fn f() -> u8 { return copy(1u8); }");
     reject("fn f() -> u8 { return 1u32; }", "T001", "1u32");
     reject(
         "fn f() -> unit { let a: u8 = 1u8; a = 2u8; return unit; }",
@@ -249,7 +251,7 @@ fn checks_each_pattern_in_a_grouped_match_arm() {
     let declaration = "enum Status { Value(u8), Eof, Error }";
     let program = |arms| format!("{declaration} fn f(s: Status) -> u8 {{ match s {{ {arms} }} }}");
     accept(&program(
-        ".Value(n) { return n; } .Eof, Status::Error { return 0u8; }",
+        ".Value(n) { return n; } .Eof, .Error { return 0u8; }",
     ));
     reject(
         &program(".Value(n) { return n; } .Eof, .Eof { return 0u8; }"),
@@ -283,6 +285,16 @@ fn formats_only_lists_with_trailing_commas_as_multiline() {
 fn checks_enum_construction_and_match_flow() {
     let declaration = "enum Status { Value(u32), Empty }";
     reject(
+        &format!("{declaration} fn f(status: Status) -> unit {{ match status {{ Status::Empty {{}} }} return unit; }}"),
+        "S001",
+        "Status",
+    );
+    reject(
+        &format!("{declaration} fn f(status: Status) -> unit {{ match status {{}} return unit; }}"),
+        "T004",
+        "match status {}",
+    );
+    reject(
         &format!("{declaration} fn f() -> Status {{ return Status::Value(true); }}"),
         "T001",
         "true",
@@ -295,23 +307,23 @@ fn checks_enum_construction_and_match_flow() {
     );
     let duplicate = ".Empty {}";
     reject(
-        &format!("{declaration} fn f(status: Status) -> unit {{ match copy(status) {{ Status::Value(value) {{}} Status::Empty {{}} {duplicate} }} return unit; }}"),
+        &format!("{declaration} fn f(status: Status) -> unit {{ match status {{ .Value(value) {{}} .Empty {{}} {duplicate} }} return unit; }}"),
         "T004",
         duplicate,
     );
     let wrong_payload = ".Value {}";
     reject(
-        &format!("{declaration} fn f(status: Status) -> unit {{ match copy(status) {{ {wrong_payload} Status::Empty {{}} }} return unit; }}"),
+        &format!("{declaration} fn f(status: Status) -> unit {{ match status {{ {wrong_payload} .Empty {{}} }} return unit; }}"),
         "T004",
         wrong_payload,
     );
     reject(
-        &format!("{declaration} fn f(status: Status) -> unit {{ match copy(status) {{ Status::Value(value) {{}} Status::Empty {{}} }} let escaped: u32 = copy(value); return unit; }}"),
+        &format!("{declaration} fn f(status: Status) -> unit {{ match status {{ .Value(value) {{}} .Empty {{}} }} let escaped: u32 = value; return unit; }}"),
         "N001",
         "value",
     );
     reject(
-        &format!("{declaration} fn f(item: own Item, status: Status) -> own Item {{ match copy(status) {{ Status::Value(value) {{ let other: own Item = move(item); }} Status::Empty {{}} }} return move(item); }}"),
+        &format!("{declaration} fn f(item: own Item, status: Status) -> own Item {{ match status {{ .Value(value) {{ let other: own Item = move(item); }} .Empty {{}} }} return move(item); }}"),
         "O003",
         "}",
     );
@@ -330,10 +342,14 @@ fn checks_enum_construction_and_match_flow() {
 
 #[test]
 fn checks_compile_time_arguments_and_effect_bounds() {
-    accept("fn f(comptime a: u8) -> u8 { return copy(a); } fn g(comptime b: u8) -> u8 { return f(comptime copy(b)); }");
-    reject("fn f(comptime a: u8) -> u8 { return copy(a); } fn g(b: u8) -> u8 { return f(comptime copy(b)); }", "T002", "copy(b)");
+    accept("fn f(comptime a: u8) -> u8 { return a; } fn g(comptime b: u8) -> u8 { return f(comptime b); }");
     reject(
-        "fn f(comptime a: u8) -> u8 { return copy(a); } fn g() -> u8 { return f(1u8); }",
+        "fn f(comptime a: u8) -> u8 { return a; } fn g(b: u8) -> u8 { return f(comptime b); }",
+        "T002",
+        "b",
+    );
+    reject(
+        "fn f(comptime a: u8) -> u8 { return a; } fn g() -> u8 { return f(1u8); }",
         "T002",
         "1u8",
     );
@@ -368,7 +384,7 @@ fn checks_c_import_contracts() {
         call,
     );
     reject(
-        &format!("{declaration}\nfn f() -> u32 effects(foreign) {{ var byte: u8 = 42u8; region 'read {{ let view: &'read u8 = borrow['read](byte); byte = 1u8; return unsafe {{ read_byte['read](copy(view)) }}; }} }}"),
+        &format!("{declaration}\nfn f() -> u32 effects(foreign) {{ var byte: u8 = 42u8; region 'read {{ let view: &'read u8 = borrow['read](byte); byte = 1u8; return unsafe {{ read_byte['read](view) }}; }} }}"),
         "B002",
         "byte",
     );
@@ -398,9 +414,9 @@ fn checks_explicit_exits_and_resource_transfers() {
         "move(item)",
     );
     reject(
-        "fn f(item: own Item) -> own Item { return copy(item); }",
+        "fn f(item: own Item) -> own Item { return item; }",
         "O001",
-        "copy(item)",
+        "item",
     );
     reject("fn f(item: own Item, other: own Item) -> own Item { var next: own Item = move(item); next = move(other); return move(next); }", "O002", "next");
     reject(
@@ -429,47 +445,47 @@ fn checks_explicit_exits_and_resource_transfers() {
 
 #[test]
 fn checks_borrow_permissions_and_region_bounds() {
-    accept("fn f() -> u8 { var x: u8 = 1u8; region 'r { let view: &'r mut u8 = borrow_mut['r](x); let next: &'r mut u8 = move(view); *next = 2u8; } return copy(x); }");
-    reject("fn f() -> u8 { var x: u8 = 1u8; region 'r { let view: &'r mut u8 = borrow_mut['r](x); let next: &'r mut u8 = move(view); return copy(*view); } }", "B002", "*view");
-    accept("fn f() -> u8 { var x: u8 = 1u8; region 'r { if true { let view: &'r u8 = borrow['r](x); } else {} x = 2u8; } return copy(x); }");
+    accept("fn f() -> u8 { var x: u8 = 1u8; region 'r { let view: &'r mut u8 = borrow_mut['r](x); let next: &'r mut u8 = move(view); *next = 2u8; } return x; }");
+    reject("fn f() -> u8 { var x: u8 = 1u8; region 'r { let view: &'r mut u8 = borrow_mut['r](x); let next: &'r mut u8 = move(view); return *view; } }", "B002", "*view");
+    accept("fn f() -> u8 { var x: u8 = 1u8; region 'r { if true { let view: &'r u8 = borrow['r](x); } else {} x = 2u8; } return x; }");
     accept("fn f() -> u8 { var x: u8 = 1u8; region 'r { loop { x = 2u8; let view: &'r u8 = borrow['r](x); continue; } } }");
-    accept("fn f() -> u8 { var x: u8 = 1u8; loop { region 'r { let view: &'r u8 = borrow['r](x); break; } } x = 2u8; return copy(x); }");
+    accept("fn f() -> u8 { var x: u8 = 1u8; loop { region 'r { let view: &'r u8 = borrow['r](x); break; } } x = 2u8; return x; }");
     accept("fn f() -> u8 { var x: u8 = 1u8; loop { region 'r { let view: &'r u8 = borrow['r](x); continue; } } }");
     reject("fn f() -> unit { region 'r { let x: u8 = 1u8; let view: &'r u8 = borrow['r](x); } return unit; }", "B001", "borrow['r](x)");
 }
 
 #[test]
 fn checks_borrows_through_last_use() {
-    accept("fn f() -> u8 { var x: u8 = 1u8; region 'r { let view: &'r u8 = borrow['r](x); let previous: u8 = copy(*view); x = 2u8; } return copy(x); }");
-    reject("fn f() -> u8 { var x: u8 = 1u8; region 'r { let view: &'r u8 = borrow['r](x); x = 2u8; return copy(*view); } }", "B002", "x");
-    accept("fn f() -> u8 { var x: u8 = 1u8; region 'r { let view: &'r mut u8 = borrow_mut['r](x); let next: &'r mut u8 = move(view); *next = 2u8; x = 3u8; } return copy(x); }");
-    reject("fn f() -> u8 { var x: u8 = 1u8; region 'r { let view: &'r mut u8 = borrow_mut['r](x); let next: &'r mut u8 = move(view); x = 3u8; return copy(*next); } }", "B002", "x");
-    reject("fn f() -> u8 { var x: u8 = 1u8; region 'r { let view: &'r u8 = borrow['r](x); let alias: &'r u8 = copy(view); x = 2u8; return copy(*alias); } }", "B002", "x");
-    accept("fn f() -> u8 { var x: u8 = 1u8; let y: u8 = 3u8; region 'r { var view: &'r u8 = borrow['r](x); x = 2u8; view = borrow['r](y); return copy(*view); } }");
-    accept("fn f() -> u8 { var x: u8 = 1u8; region 'r { let view: &'r u8 = borrow['r](x); x = copy(*view); } return copy(x); }");
-    reject("fn f(x: own Item) -> own Item { region 'r { let view: &'r Item = borrow['r](x); let moved: own Item = move(x); let alias: &'r Item = copy(view); return move(moved); } }", "B002", "move(x)");
+    accept("fn f() -> u8 { var x: u8 = 1u8; region 'r { let view: &'r u8 = borrow['r](x); let previous: u8 = *view; x = 2u8; } return x; }");
+    reject("fn f() -> u8 { var x: u8 = 1u8; region 'r { let view: &'r u8 = borrow['r](x); x = 2u8; return *view; } }", "B002", "x");
+    accept("fn f() -> u8 { var x: u8 = 1u8; region 'r { let view: &'r mut u8 = borrow_mut['r](x); let next: &'r mut u8 = move(view); *next = 2u8; x = 3u8; } return x; }");
+    reject("fn f() -> u8 { var x: u8 = 1u8; region 'r { let view: &'r mut u8 = borrow_mut['r](x); let next: &'r mut u8 = move(view); x = 3u8; return *next; } }", "B002", "x");
+    reject("fn f() -> u8 { var x: u8 = 1u8; region 'r { let view: &'r u8 = borrow['r](x); let alias: &'r u8 = view; x = 2u8; return *alias; } }", "B002", "x");
+    accept("fn f() -> u8 { var x: u8 = 1u8; let y: u8 = 3u8; region 'r { var view: &'r u8 = borrow['r](x); x = 2u8; view = borrow['r](y); return *view; } }");
+    accept("fn f() -> u8 { var x: u8 = 1u8; region 'r { let view: &'r u8 = borrow['r](x); x = *view; } return x; }");
+    reject("fn f(x: own Item) -> own Item { region 'r { let view: &'r Item = borrow['r](x); let moved: own Item = move(x); let alias: &'r Item = view; return move(moved); } }", "B002", "move(x)");
 }
 
 #[test]
 fn checks_borrow_liveness_on_control_flow_edges() {
-    accept("fn f(flag: bool) -> u8 { var x: u8 = 1u8; region 'r { let view: &'r u8 = borrow['r](x); if copy(flag) { return copy(*view); } else { x = 2u8; } } return copy(x); }");
-    reject("fn f(flag: bool) -> u8 { var x: u8 = 1u8; region 'r { let view: &'r u8 = borrow['r](x); x = 2u8; if copy(flag) { return copy(*view); } else { return 0u8; } } }", "B002", "x");
-    reject("fn f() -> u8 { var x: u8 = 1u8; region 'r { let view: &'r u8 = borrow['r](x); loop { let previous: u8 = copy(*view); x = 2u8; continue; } } }", "B002", "x");
-    accept("fn f() -> u8 { var x: u8 = 1u8; region 'r { let view: &'r u8 = borrow['r](x); loop { let previous: u8 = copy(*view); x = 2u8; break; } } return copy(x); }");
-    reject("fn f() -> u8 { var x: u8 = 1u8; region 'r { let view: &'r u8 = borrow['r](x); loop { x = 2u8; break; } return copy(*view); } }", "B002", "x");
-    accept("fn f(flag: bool) -> u8 { var x: u8 = 1u8; region 'r { loop { let view: &'r u8 = borrow['r](x); let previous: u8 = copy(*view); x = 2u8; if copy(flag) { break; } else {} } } return copy(x); }");
+    accept("fn f(flag: bool) -> u8 { var x: u8 = 1u8; region 'r { let view: &'r u8 = borrow['r](x); if flag { return *view; } else { x = 2u8; } } return x; }");
+    reject("fn f(flag: bool) -> u8 { var x: u8 = 1u8; region 'r { let view: &'r u8 = borrow['r](x); x = 2u8; if flag { return *view; } else { return 0u8; } } }", "B002", "x");
+    reject("fn f() -> u8 { var x: u8 = 1u8; region 'r { let view: &'r u8 = borrow['r](x); loop { let previous: u8 = *view; x = 2u8; continue; } } }", "B002", "x");
+    accept("fn f() -> u8 { var x: u8 = 1u8; region 'r { let view: &'r u8 = borrow['r](x); loop { let previous: u8 = *view; x = 2u8; break; } } return x; }");
+    reject("fn f() -> u8 { var x: u8 = 1u8; region 'r { let view: &'r u8 = borrow['r](x); loop { x = 2u8; break; } return *view; } }", "B002", "x");
+    accept("fn f(flag: bool) -> u8 { var x: u8 = 1u8; region 'r { loop { let view: &'r u8 = borrow['r](x); let previous: u8 = *view; x = 2u8; if flag { break; } else {} } } return x; }");
 }
 
 #[test]
 fn checks_borrow_liveness_across_calls() {
     let helpers = "
-fn id['r](value: &'r u8) -> &'r u8 from(value) { return copy(value); }
-fn pair['r](a: &'r u8, b: &'r mut u8) -> u8 { *b = 2u8; return copy(*a); }
-fn read['r](value: &'r u8) -> u8 { return copy(*value); }
-fn write['r](value: &'r mut u8) -> u8 { *value = 2u8; return copy(*value); }
-fn first(a: u8, b: u8) -> u8 { return copy(a); }
+fn id['r](value: &'r u8) -> &'r u8 from(value) { return value; }
+fn pair['r](a: &'r u8, b: &'r mut u8) -> u8 { *b = 2u8; return *a; }
+fn read['r](value: &'r u8) -> u8 { return *value; }
+fn write['r](value: &'r mut u8) -> u8 { *value = 2u8; return *value; }
+fn first(a: u8, b: u8) -> u8 { return a; }
 ";
-    reject(&format!("{helpers} fn f() -> u8 {{ var x: u8 = 1u8; region 'r {{ let alias: &'r u8 = id['r](borrow['r](x)); x = 2u8; return copy(*alias); }} }}"), "B002", "x");
+    reject(&format!("{helpers} fn f() -> u8 {{ var x: u8 = 1u8; region 'r {{ let alias: &'r u8 = id['r](borrow['r](x)); x = 2u8; return *alias; }} }}"), "B002", "x");
     reject(&format!("{helpers} fn f() -> u8 {{ var x: u8 = 1u8; region 'r {{ return pair['r](id['r](borrow['r](x)), borrow_mut['r](x)); }} }}"), "B002", "borrow_mut['r](x)");
     accept(&format!("{helpers} fn f() -> u8 {{ var x: u8 = 1u8; region 'r {{ return first(read['r](borrow['r](x)), write['r](borrow_mut['r](x))); }} }}"));
 }
@@ -481,9 +497,9 @@ fn f(flag: bool) -> u8 {
     var x: u8 = 1u8;
     region 'r {
         var view: &'r u8 = borrow['r](x);
-        if copy(flag) { view = borrow['r](x); } else {}
+        if flag { view = borrow['r](x); } else {}
         x = 2u8;
-        return copy(*view);
+        return *view;
     }
 }";
     reject(source, "B002", "x");
@@ -534,7 +550,7 @@ fn reports_the_use_that_holds_an_exclusive_borrow() {
         ),
     ] {
         let source = format!(
-            "fn pair['r](a: &'r mut u8, b: &'r u8) -> u8 {{ return copy(*b); }}
+            "fn pair['r](a: &'r mut u8, b: &'r u8) -> u8 {{ return *b; }}
              fn f() -> u8 {{
                  var x: u8 = 1u8;
                  region 'r {{ let view: &'r mut u8 = borrow_mut['r](x); {body} }}
@@ -565,9 +581,9 @@ fn reports_the_use_that_holds_an_exclusive_borrow() {
 
 #[test]
 fn checks_return_reference_provenance() {
-    accept("fn f['r](left: &'r u8, right: &'r u8) -> &'r u8 from(left, right) { var view: &'r u8 = copy(left); if true { view = copy(right); } else {} return copy(view); }");
-    reject("fn f['r](left: &'r u8, right: &'r u8) -> &'r u8 from(left) { var view: &'r u8 = copy(left); if true { view = copy(right); } else {} return copy(view); }", "B001", "copy(view)");
-    reject("fn id['r](value: &'r u8) -> &'r u8 from(value) { return copy(value); } fn f['r](left: &'r u8, right: &'r u8) -> &'r u8 from(left) { return id['r](copy(right)); }", "B001", "id['r](copy(right))");
+    accept("fn f['r](left: &'r u8, right: &'r u8) -> &'r u8 from(left, right) { var view: &'r u8 = left; if true { view = right; } else {} return view; }");
+    reject("fn f['r](left: &'r u8, right: &'r u8) -> &'r u8 from(left) { var view: &'r u8 = left; if true { view = right; } else {} return view; }", "B001", "view");
+    reject("fn id['r](value: &'r u8) -> &'r u8 from(value) { return value; } fn f['r](left: &'r u8, right: &'r u8) -> &'r u8 from(left) { return id['r](right); }", "B001", "id['r](right)");
     reject("fn f['r](left: &'r u8) -> &'r u8 from(left) { let local: u8 = 1u8; region 'local { return borrow['local](local); } }", "B001", "borrow['local](local)");
 }
 

@@ -70,7 +70,7 @@ fn replays_borrow_diagnostics_with_and_without_related_spans() {
     let dir = TestDir::new("borrow-snapshot");
     fs::write(
         dir.0.join("case.ak"),
-        "fn f() -> u8 { var x: u8 = 1u8; region 'r { let r: &'r u8 = borrow['r](x); x = 2u8; return copy(*r); } }",
+        "fn f() -> u8 { var x: u8 = 1u8; region 'r { let r: &'r u8 = borrow['r](x); x = 2u8; return *r; } }",
     )
     .unwrap();
     let check = ak(&dir.0, &["check", "case.ak"]);
@@ -180,7 +180,7 @@ fn main() -> u32 {
             region 'r {
                 let source = borrow['r](value);
                 let reference = keep['r, u32](source);
-                result = copy(*reference);
+                result = *reference;
             }
         }
     }

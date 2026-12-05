@@ -186,17 +186,9 @@ pub struct MatchArm {
 
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct MatchPattern {
-    pub qualifier: MatchQualifier,
     pub variant: String,
     pub bindings: Option<Vec<String>>,
     pub span: Span,
-}
-
-#[derive(Clone, Debug, Deserialize, Serialize)]
-pub enum MatchQualifier {
-    Explicit(String),
-    Inferred,
-    Bare,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

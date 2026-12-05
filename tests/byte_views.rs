@@ -26,7 +26,7 @@ fn byte_view_loans_follow_evaluation_and_control_flow() {
     let dir = TestDir::new("loans");
     let root = dir.0.join("main.ak");
     let cases = [
-        ("copy(left);", "B002", "copy(left)"),
+        ("left;", "B002", "left"),
         ("let n: u32 = view_len(view);", "B002", "view"),
         ("let ok: bool = both['r](move(left), move(left));", "B002", "move(left)"),
         ("let n: u32 = view_len(left); left = move(right);", "T001", "left"),
@@ -37,17 +37,18 @@ fn byte_view_loans_follow_evaluation_and_control_flow() {
         ("let descended: &'r mut [u8] = move(right); clear_bytes['r](borrow_mut['r](buffer)); let n: u32 = view_len(descended);", "B002", "borrow_mut['r](buffer)"),
         ("release_byte_buffer(move(buffer)); let n: u32 = view_len(right);", "B002", "move(buffer)"),
         ("region 's { let bytes: &'s mut [u8] = move(right); }", "B001", "move(right)"),
-        ("clear_bytes['r](borrow_mut['r](buffer)); if copy(flag) { let n: u32 = view_len(left); } else {}", "B002", "borrow_mut['r](buffer)"),
-        ("match split_bytes_mut(move(left), 4294967295u32) { Split(a, b) {} OutOfBounds { clear_bytes['r](borrow_mut['r](buffer)); let n: u32 = view_len(right); } }", "B002", "borrow_mut['r](buffer)"),
-        ("match split_bytes_mut(move(left), 0u32) { Split(a, b) {} }", "T004", "match split_bytes_mut(move(left), 0u32) { Split(a, b) {} }"),
-        ("match split_bytes_mut(move(left), 0u32) { Split(a, a) {} OutOfBounds {} }", "T004", "Split(a, a) {}"),
-        ("match split_bytes_mut(move(left), 0u32) { Split(a, b) {} OutOfBounds {} OutOfBounds {} }", "T004", "OutOfBounds {}"),
+        ("clear_bytes['r](borrow_mut['r](buffer)); if flag { let n: u32 = view_len(left); } else {}", "B002", "borrow_mut['r](buffer)"),
+        ("match split_bytes_mut(move(left), 4294967295u32) { .Split(a, b) {} .OutOfBounds { clear_bytes['r](borrow_mut['r](buffer)); let n: u32 = view_len(right); } }", "B002", "borrow_mut['r](buffer)"),
+        ("match split_bytes_mut(move(left), 0u32) { .Split(a, b) {} }", "T004", "match split_bytes_mut(move(left), 0u32) { .Split(a, b) {} }"),
+        ("match split_bytes_mut(move(left), 0u32) { .Split(a, a) {} .OutOfBounds {} }", "T004", ".Split(a, a) {}"),
+        ("match split_bytes_mut(move(left), 0u32) { .Split(a, b) {} .OutOfBounds {} .OutOfBounds {} }", "T004", ".OutOfBounds {}"),
         ("match split_bytes_mut(move(left), 0u32) {}", "T004", "match split_bytes_mut(move(left), 0u32) {}"),
+        ("match split_bytes_mut(move(left), 0u32) { Split(a, b) {} .OutOfBounds {} }", "S001", "Split"),
         ("loop { let n: u32 = view_len(left); clear_bytes['r](borrow_mut['r](buffer)); continue; }", "B002", "borrow_mut['r](buffer)"),
         ("return move(left);", "B001", "move(left)"),
         ("let ok: bool = both['r](move(left), move(right));", "", ""),
         ("loop { let n: u32 = view_len(left); clear_bytes['r](borrow_mut['r](buffer)); break; }", "", ""),
-        ("match split_bytes_mut(move(left), 4294967295u32) { Split(a, b) {} OutOfBounds { let n: u32 = view_len(right); clear_bytes['r](borrow_mut['r](buffer)); } }", "", ""),
+        ("match split_bytes_mut(move(left), 4294967295u32) { .Split(a, b) {} .OutOfBounds { let n: u32 = view_len(right); clear_bytes['r](borrow_mut['r](buffer)); } }", "", ""),
     ];
     let helpers = "
 use std::bytes::clear_bytes;
@@ -83,8 +84,8 @@ fn exercise(input: own ByteBuffer, flag: bool) -> unit effects(foreign, release)
     region 'r {{
         let view: &'r mut [u8] = view_bytes_mut['r](borrow_mut['r](buffer));
         match split_bytes_mut(move(view), 0u32) {{
-            Split(left, right) {{ {body} }}
-            OutOfBounds {{}}
+            .Split(left, right) {{ {body} }}
+            .OutOfBounds {{}}
         }}
         release_byte_buffer(move(buffer));
     }}
@@ -103,8 +104,8 @@ fn exercise(input: own ByteBuffer) -> unit effects(foreign, release) {{
         "{prefix}
         let view: &'r mut [u8] = view_bytes_mut['r](borrow_mut['r](buffer));
         match split_bytes_mut(move(view), index_buffer['r](borrow_mut['r](buffer))) {{
-            Split(left, right) {{}}
-            OutOfBounds {{}}
+            .Split(left, right) {{}}
+            .OutOfBounds {{}}
         }}
         release_byte_buffer(move(buffer));
     }}
@@ -137,8 +138,8 @@ fn exercise(input: own ByteBuffer) -> unit effects(foreign, release) {{
         loop {{
             let view: &'r mut [u8] = view_bytes_mut['r](borrow_mut['r](buffer));
             match split_bytes_mut(move(view), 0u32) {{
-                Split(left, right) {{ let ok: bool = both['r](move(left), move(right)); continue; }}
-                OutOfBounds {{ break; }}
+                .Split(left, right) {{ let ok: bool = both['r](move(left), move(right)); continue; }}
+                .OutOfBounds {{ break; }}
             }}
         }}
         release_byte_buffer(move(buffer));

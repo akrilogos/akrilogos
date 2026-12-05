@@ -47,26 +47,26 @@ use std::num::eq_u32;
 
 fn byte_result(result: FindByte) -> u32 {
     match result {
-        FindByte::Found(offset) { return copy(offset); }
-        FindByte::NotFound { return 10u32; }
-        FindByte::OutOfBounds { return 11u32; }
-        FindByte::InvalidByte { return 12u32; }
+        .Found(offset) { return offset; }
+        .NotFound { return 10u32; }
+        .OutOfBounds { return 11u32; }
+        .InvalidByte { return 12u32; }
     }
 }
 
 fn bytes_result(result: FindBytes) -> u32 {
     match result {
-        FindBytes::Found(offset) { return copy(offset); }
-        FindBytes::NotFound { return 10u32; }
-        FindBytes::OutOfBounds { return 11u32; }
+        .Found(offset) { return offset; }
+        .NotFound { return 10u32; }
+        .OutOfBounds { return 11u32; }
     }
 }
 
 fn compare_result(result: ByteRangeComparison) -> u32 {
     match result {
-        ByteRangeComparison::Equal { return 0u32; }
-        ByteRangeComparison::NotEqual { return 1u32; }
-        ByteRangeComparison::OutOfBounds { return 2u32; }
+        .Equal { return 0u32; }
+        .NotEqual { return 1u32; }
+        .OutOfBounds { return 2u32; }
     }
 }
 
@@ -77,10 +77,10 @@ fn main() -> u32 effects(allocate, foreign, release) {
     var status = 0u32;
     region 'write {
         match append_str['write, 'write](borrow_mut['write](buffer), borrow['write](allocator), "xaaa\0a\0z") {
-            AppendBytes::Complete {}
-            AppendBytes::OutOfBounds { status = 1u32; }
-            AppendBytes::LimitExceeded { status = 1u32; }
-            AppendBytes::AllocationFailed { status = 1u32; }
+            .Complete {}
+            .OutOfBounds { status = 1u32; }
+            .LimitExceeded { status = 1u32; }
+            .AllocationFailed { status = 1u32; }
         }
     }
     region 'r {
@@ -91,7 +91,7 @@ fn main() -> u32 effects(allocate, foreign, release) {
     release_byte_buffer(move(empty));
     release_byte_buffer(move(buffer));
     release_allocator(move(allocator));
-    return copy(status);
+    return status;
 }
 "#;
     let mut checks = String::new();
@@ -134,7 +134,7 @@ fn main() -> u32 effects(allocate, foreign, release) {
         let args = args
             .split(", ")
             .map(|arg| match arg {
-                "b" | "e" => format!("copy({arg})"),
+                "b" | "e" => arg.into(),
                 _ => format!("{arg}u32"),
             })
             .collect::<Vec<_>>()
@@ -193,41 +193,41 @@ use std::num::eq_u32;
 use std::num::eq_u64;
 
 fn result_code(result: ParseU64, expected: u64) -> u32 {
-    match copy(result) {
-        ParseU64::Value(value) {
-            if eq_u64(copy(value), copy(expected)) { return 0u32; } else { return 5u32; }
+    match result {
+        .Value(value) {
+            if eq_u64(value, expected) { return 0u32; } else { return 5u32; }
         }
-        ParseU64::OutOfBounds { return 1u32; }
-        ParseU64::InvalidBase { return 2u32; }
-        ParseU64::InvalidDigit { return 3u32; }
-        ParseU64::Overflow { return 4u32; }
+        .OutOfBounds { return 1u32; }
+        .InvalidBase { return 2u32; }
+        .InvalidDigit { return 3u32; }
+        .Overflow { return 4u32; }
     }
 }
 
 fn check_find['b](buffer: &'b ByteBuffer) -> u32 effects(foreign) {
-    match find_bytes['b, 'b](copy(buffer), 1u32, 25u32, copy(buffer), 2u32, 2u32) {
-        FindBytes::Found(offset) {
-            if eq_u32(copy(offset), 2u32) {} else { return 30u32; }
+    match find_bytes['b, 'b](buffer, 1u32, 25u32, buffer, 2u32, 2u32) {
+        .Found(offset) {
+            if eq_u32(offset, 2u32) {} else { return 30u32; }
         }
-        FindBytes::NotFound { return 31u32; }
-        FindBytes::OutOfBounds { return 32u32; }
+        .NotFound { return 31u32; }
+        .OutOfBounds { return 32u32; }
     }
-    match find_bytes['b, 'b](copy(buffer), 26u32, 0u32, copy(buffer), 26u32, 0u32) {
-        FindBytes::Found(offset) {
-            if eq_u32(copy(offset), 26u32) {} else { return 33u32; }
+    match find_bytes['b, 'b](buffer, 26u32, 0u32, buffer, 26u32, 0u32) {
+        .Found(offset) {
+            if eq_u32(offset, 26u32) {} else { return 33u32; }
         }
-        FindBytes::NotFound { return 34u32; }
-        FindBytes::OutOfBounds { return 35u32; }
+        .NotFound { return 34u32; }
+        .OutOfBounds { return 35u32; }
     }
-    match find_bytes['b, 'b](copy(buffer), 1u32, 2u32, copy(buffer), 2u32, 2u32) {
-        FindBytes::Found(offset) { return 36u32; }
-        FindBytes::NotFound {}
-        FindBytes::OutOfBounds { return 37u32; }
+    match find_bytes['b, 'b](buffer, 1u32, 2u32, buffer, 2u32, 2u32) {
+        .Found(offset) { return 36u32; }
+        .NotFound {}
+        .OutOfBounds { return 37u32; }
     }
-    match find_bytes['b, 'b](copy(buffer), 0u32, 26u32, copy(buffer), 26u32, 4294967295u32) {
-        FindBytes::Found(offset) { return 38u32; }
-        FindBytes::NotFound { return 39u32; }
-        FindBytes::OutOfBounds { return 0u32; }
+    match find_bytes['b, 'b](buffer, 0u32, 26u32, buffer, 26u32, 4294967295u32) {
+        .Found(offset) { return 38u32; }
+        .NotFound { return 39u32; }
+        .OutOfBounds { return 0u32; }
     }
 }
 
@@ -235,67 +235,67 @@ fn check_binary['a](allocator: &'a Allocator) -> u32 effects(allocate, foreign, 
     var buffer: own ByteBuffer = empty_byte_buffer();
     var status: u32 = 0u32;
     region 'w {
-        match append_uint['w, 'a](borrow_mut['w](buffer), copy(allocator), 66051u64, 3u32, ByteOrder::Big) {
-            AppendUint::Complete {}
-            AppendUint::InvalidWidth { status = 1u32; }
-            AppendUint::LimitExceeded { status = 1u32; }
-            AppendUint::AllocationFailed { status = 1u32; }
-            AppendUint::ValueOutOfRange { status = 1u32; }
+        match append_uint['w, 'a](borrow_mut['w](buffer), allocator, 66051u64, 3u32, ByteOrder::Big) {
+            .Complete {}
+            .InvalidWidth { status = 1u32; }
+            .LimitExceeded { status = 1u32; }
+            .AllocationFailed { status = 1u32; }
+            .ValueOutOfRange { status = 1u32; }
         }
     }
     region 'w {
-        match append_uint['w, 'a](borrow_mut['w](buffer), copy(allocator), 256u64, 1u32, ByteOrder::Little) {
-            AppendUint::Complete { status = 2u32; }
-            AppendUint::InvalidWidth { status = 2u32; }
-            AppendUint::LimitExceeded { status = 2u32; }
-            AppendUint::AllocationFailed { status = 2u32; }
-            AppendUint::ValueOutOfRange {}
+        match append_uint['w, 'a](borrow_mut['w](buffer), allocator, 256u64, 1u32, ByteOrder::Little) {
+            .Complete { status = 2u32; }
+            .InvalidWidth { status = 2u32; }
+            .LimitExceeded { status = 2u32; }
+            .AllocationFailed { status = 2u32; }
+            .ValueOutOfRange {}
         }
     }
     region 'r {
         let view: &'r ByteBuffer = borrow['r](buffer);
-        if eq_u32(byte_len['r](copy(view)), 3u32) {} else { status = 3u32; }
-        if eq_u32(byte_at['r](copy(view), 0u32), 1u32) {} else { status = 4u32; }
-        match read_uint['r](copy(view), 0u32, 3u32, ByteOrder::Little) {
-            ReadUint::Value(value) {
-                if eq_u64(copy(value), 197121u64) {} else { status = 5u32; }
+        if eq_u32(byte_len['r](view), 3u32) {} else { status = 3u32; }
+        if eq_u32(byte_at['r](view, 0u32), 1u32) {} else { status = 4u32; }
+        match read_uint['r](view, 0u32, 3u32, ByteOrder::Little) {
+            .Value(value) {
+                if eq_u64(value, 197121u64) {} else { status = 5u32; }
             }
-            ReadUint::InvalidWidth { status = 6u32; }
-            ReadUint::OutOfBounds { status = 7u32; }
+            .InvalidWidth { status = 6u32; }
+            .OutOfBounds { status = 7u32; }
         }
-        match read_uint['r](copy(view), 1u32, 3u32, ByteOrder::Big) {
-            ReadUint::Value(value) { status = 8u32; }
-            ReadUint::InvalidWidth { status = 9u32; }
-            ReadUint::OutOfBounds {}
+        match read_uint['r](view, 1u32, 3u32, ByteOrder::Big) {
+            .Value(value) { status = 8u32; }
+            .InvalidWidth { status = 9u32; }
+            .OutOfBounds {}
         }
-        match read_uint['r](copy(view), 0u32, 0u32, ByteOrder::Big) {
-            ReadUint::Value(value) { status = 15u32; }
-            ReadUint::InvalidWidth {}
-            ReadUint::OutOfBounds { status = 16u32; }
+        match read_uint['r](view, 0u32, 0u32, ByteOrder::Big) {
+            .Value(value) { status = 15u32; }
+            .InvalidWidth {}
+            .OutOfBounds { status = 16u32; }
         }
     }
     region 'w {
-        match append_uint['w, 'a](borrow_mut['w](buffer), copy(allocator), 72623859790382856u64, 8u32, ByteOrder::Little) {
-            AppendUint::Complete {}
-            AppendUint::InvalidWidth { status = 17u32; }
-            AppendUint::LimitExceeded { status = 17u32; }
-            AppendUint::AllocationFailed { status = 17u32; }
-            AppendUint::ValueOutOfRange { status = 17u32; }
+        match append_uint['w, 'a](borrow_mut['w](buffer), allocator, 72623859790382856u64, 8u32, ByteOrder::Little) {
+            .Complete {}
+            .InvalidWidth { status = 17u32; }
+            .LimitExceeded { status = 17u32; }
+            .AllocationFailed { status = 17u32; }
+            .ValueOutOfRange { status = 17u32; }
         }
     }
     region 'r {
         let view: &'r ByteBuffer = borrow['r](buffer);
-        if eq_u32(byte_at['r](copy(view), 3u32), 8u32) {} else { status = 18u32; }
-        match read_uint['r](copy(view), 3u32, 8u32, ByteOrder::Little) {
-            ReadUint::Value(value) {
-                if eq_u64(copy(value), 72623859790382856u64) {} else { status = 19u32; }
+        if eq_u32(byte_at['r](view, 3u32), 8u32) {} else { status = 18u32; }
+        match read_uint['r](view, 3u32, 8u32, ByteOrder::Little) {
+            .Value(value) {
+                if eq_u64(value, 72623859790382856u64) {} else { status = 19u32; }
             }
-            ReadUint::InvalidWidth { status = 19u32; }
-            ReadUint::OutOfBounds { status = 19u32; }
+            .InvalidWidth { status = 19u32; }
+            .OutOfBounds { status = 19u32; }
         }
     }
     release_byte_buffer(move(buffer));
-    return copy(status);
+    return status;
 }
 
 fn main() -> u32 effects(allocate, foreign, release) {
@@ -304,30 +304,30 @@ fn main() -> u32 effects(allocate, foreign, release) {
     var status: u32 = 0u32;
     region 'append {
         match append_str['append, 'append](borrow_mut['append](buffer), borrow['append](allocator), "é\0fF18446744073709551616z") {
-            AppendBytes::Complete {}
-            AppendBytes::OutOfBounds { status = 10u32; }
-            AppendBytes::LimitExceeded { status = 11u32; }
-            AppendBytes::AllocationFailed { status = 12u32; }
+            .Complete {}
+            .OutOfBounds { status = 10u32; }
+            .LimitExceeded { status = 11u32; }
+            .AllocationFailed { status = 12u32; }
         }
     }
     region 'read {
         let input: &'read ByteBuffer = borrow['read](buffer);
-        if eq_u32(byte_at['read](copy(input), 0u32), 195u32) {} else { status = 13u32; }
-        if eq_u32(byte_at['read](copy(input), 2u32), 0u32) {} else { status = 14u32; }
+        if eq_u32(byte_at['read](input, 0u32), 195u32) {} else { status = 13u32; }
+        if eq_u32(byte_at['read](input, 2u32), 0u32) {} else { status = 14u32; }
         CHECKS
-        if eq_u32(copy(status), 0u32) {
-            status = check_find['read](copy(input));
+        if eq_u32(status, 0u32) {
+            status = check_find['read](input);
         } else {}
     }
     FORMAT_CHECKS
     release_byte_buffer(move(buffer));
-    if eq_u32(copy(status), 0u32) {
+    if eq_u32(status, 0u32) {
         region 'binary {
             status = check_binary['binary](borrow['binary](allocator));
         }
     } else {}
     release_allocator(move(allocator));
-    return copy(status);
+    return status;
 }
 "#;
     let mut checks = String::new();
@@ -348,7 +348,7 @@ fn main() -> u32 effects(allocate, foreign, release) {
         use std::fmt::Write as _;
         writeln!(
             checks,
-            "if eq_u32(result_code(parse_u64['read](copy(input), {offset}u32, {count}u32, {base}u32), {value}u64), {code}u32) {{}} else {{ status = {}u32; }}",
+            "if eq_u32(result_code(parse_u64['read](input, {offset}u32, {count}u32, {base}u32), {value}u64), {code}u32) {{}} else {{ status = {}u32; }}",
             index + 20
         )
         .unwrap();
@@ -374,10 +374,10 @@ fn main() -> u32 effects(allocate, foreign, release) {
             format_checks,
             "region 'w {{
                 match append_u64['w, 'w](borrow_mut['w](buffer), borrow['w](allocator), {value}u64, {base}u32) {{
-                    AppendU64::Complete {{ {complete} }}
-                    AppendU64::InvalidBase {{ {invalid} }}
-                    AppendU64::LimitExceeded {{ status = 42u32; }}
-                    AppendU64::AllocationFailed {{ status = 43u32; }}
+                    .Complete {{ {complete} }}
+                    .InvalidBase {{ {invalid} }}
+                    .LimitExceeded {{ status = 42u32; }}
+                    .AllocationFailed {{ status = 43u32; }}
                 }}
             }}
             region 'r {{
@@ -385,15 +385,15 @@ fn main() -> u32 effects(allocate, foreign, release) {
         )
         .unwrap();
         if let Some(digits) = digits {
-            writeln!(format_checks, "if eq_u32(result_code(parse_u64['r](copy(view), {offset}u32, {}u32, {base}u32), {value}u64), 0u32) {{}} else {{ status = 44u32; }}", digits.len()).unwrap();
+            writeln!(format_checks, "if eq_u32(result_code(parse_u64['r](view, {offset}u32, {}u32, {base}u32), {value}u64), 0u32) {{}} else {{ status = 44u32; }}", digits.len()).unwrap();
             for byte in digits.bytes() {
-                writeln!(format_checks, "if eq_u32(byte_at['r](copy(view), {offset}u32), {byte}u32) {{}} else {{ status = 45u32; }}").unwrap();
+                writeln!(format_checks, "if eq_u32(byte_at['r](view, {offset}u32), {byte}u32) {{}} else {{ status = 45u32; }}").unwrap();
                 offset += 1;
             }
         }
         writeln!(
             format_checks,
-            "if eq_u32(byte_len['r](copy(view)), {offset}u32) {{}} else {{ status = 46u32; }}\n}}"
+            "if eq_u32(byte_len['r](view), {offset}u32) {{}} else {{ status = 46u32; }}\n}}"
         )
         .unwrap();
     }
@@ -467,7 +467,7 @@ fn resolves_standard_imports_and_checks_their_contracts() {
             "C002",
         ),
         (
-            "use std::io::read_byte_from; use std::io::release_stdout; fn main(output: own Stdout) -> u32 effects(block, foreign, io, nondeterministic) { var byte: u32 = 0u32; region 'r { byte = read_byte_from['r](borrow['r](output)); } release_stdout(move(output)); return copy(byte); }",
+            "use std::io::read_byte_from; use std::io::release_stdout; fn main(output: own Stdout) -> u32 effects(block, foreign, io, nondeterministic) { var byte: u32 = 0u32; region 'r { byte = read_byte_from['r](borrow['r](output)); } release_stdout(move(output)); return byte; }",
             "T001",
         ),
         (
@@ -567,20 +567,20 @@ fn check_stdin() -> bool effects(allocate, block, foreign, io, nondeterministic,
     release_allocator(move(allocator));
     region 'inspect {
         let view: &'inspect ByteBuffer = borrow['inspect](buffer);
-        if eq_u32(byte_len['inspect](copy(view)), 4u32) {
-            if eq_u32(byte_at['inspect](copy(view), 0u32), 0u32) {
-                if eq_u32(byte_at['inspect](copy(view), 3u32), 90u32) {
-                    bytes_ok = eq_u32(byte_at['inspect](copy(view), 4u32), 256u32);
+        if eq_u32(byte_len['inspect](view), 4u32) {
+            if eq_u32(byte_at['inspect](view, 0u32), 0u32) {
+                if eq_u32(byte_at['inspect](view, 3u32), 90u32) {
+                    bytes_ok = eq_u32(byte_at['inspect](view, 4u32), 256u32);
                 } else {}
             } else {}
         } else {}
     }
     release_byte_buffer(move(buffer));
-    if copy(appended) {} else { return false; }
-    if copy(rejected) {} else { return false; }
-    if copy(limited) {} else { return false; }
-    if copy(finished) {} else { return false; }
-    return copy(bytes_ok);
+    if appended {} else { return false; }
+    if rejected {} else { return false; }
+    if limited {} else { return false; }
+    if finished {} else { return false; }
+    return bytes_ok;
 }
 
 fn main() -> u32 effects(allocate, block, foreign, io, nondeterministic, release) {
@@ -591,13 +591,13 @@ fn main() -> u32 effects(allocate, block, foreign, io, nondeterministic, release
     if eq_usize(max_usize(wrapping_sub_usize(0usize, 1usize), 1usize), 18446744073709551615usize) {} else { return 5u32; }
     var left: u32 = read_byte();
     var right: u32 = 255u32;
-    if read_is_error(copy(left)) { return 10u32; } else {}
+    if read_is_error(left) { return 10u32; } else {}
     region 'r {
         swap['r, u32](borrow_mut['r](left), borrow_mut['r](right));
     }
-    if eq_u32(copy(left), 255u32) {} else { return 6u32; }
-    if is_ascii_hexdigit(copy(right)) {} else { return 7u32; }
-    if write_byte(to_ascii_uppercase(copy(right))) {} else { return 8u32; }
+    if eq_u32(left, 255u32) {} else { return 6u32; }
+    if is_ascii_hexdigit(right) {} else { return 7u32; }
+    if write_byte(to_ascii_uppercase(right)) {} else { return 8u32; }
     region 'r {
         if eq_u32(replace['r, u32](borrow_mut['r](right), 10u32), 97u32) {} else { return 9u32; }
     }
@@ -605,7 +605,7 @@ fn main() -> u32 effects(allocate, block, foreign, io, nondeterministic, release
     if read_is_eof(read_byte()) {} else { return 11u32; }
     if write_byte(256u32) { return 12u32; } else {}
     if write_u64(18446744073709551615u64) {} else { return 13u32; }
-    if write_byte(copy(right)) {} else { return 14u32; }
+    if write_byte(right) {} else { return 14u32; }
     if flush_stdout() { return 0u32; } else { return 15u32; }
 }
 "#).unwrap();
@@ -671,8 +671,8 @@ fn write_buffer['s](output: &'s Stdout) -> bool effects(allocate, block, foreign
     }
     region 'empty {
         let view: &'empty ByteBuffer = borrow['empty](buffer);
-        if eq_u32(byte_len['empty](copy(view)), 0u32) {} else { ok = false; }
-        if eq_u32(byte_at['empty](copy(view), 0u32), 256u32) {} else { ok = false; }
+        if eq_u32(byte_len['empty](view), 0u32) {} else { ok = false; }
+        if eq_u32(byte_at['empty](view, 0u32), 256u32) {} else { ok = false; }
     }
     region 'second {
         if append_byte['second, 'second](borrow_mut['second](buffer), borrow['second](allocator), 65u32) {} else { ok = false; }
@@ -683,27 +683,27 @@ fn write_buffer['s](output: &'s Stdout) -> bool effects(allocate, block, foreign
     release_allocator(move(allocator));
     region 'write {
         let view: &'write ByteBuffer = borrow['write](buffer);
-        if eq_u32(write_bytes_to['s, 'write](copy(output), copy(view), 4294967295u32, 2u32), 0u32) {} else { ok = false; }
-        if eq_u32(write_bytes_to['s, 'write](copy(output), copy(view), 1u32, 2u32), 0u32) {} else { ok = false; }
-        if eq_u32(write_bytes_to['s, 'write](copy(output), copy(view), 2u32, 0u32), 0u32) {} else { ok = false; }
-        if eq_u32(write_bytes_to['s, 'write](copy(output), copy(view), 1u32, 1u32), 1u32) {} else { ok = false; }
+        if eq_u32(write_bytes_to['s, 'write](output, view, 4294967295u32, 2u32), 0u32) {} else { ok = false; }
+        if eq_u32(write_bytes_to['s, 'write](output, view, 1u32, 2u32), 0u32) {} else { ok = false; }
+        if eq_u32(write_bytes_to['s, 'write](output, view, 2u32, 0u32), 0u32) {} else { ok = false; }
+        if eq_u32(write_bytes_to['s, 'write](output, view, 1u32, 1u32), 1u32) {} else { ok = false; }
     }
     release_byte_buffer(move(buffer));
-    return copy(ok);
+    return ok;
 }
 
 fn main(output: own Stdout) -> u32 effects(allocate, block, foreign, io, nondeterministic, release) {
     var status: u32 = 0u32;
     region 's {
         let stream: &'s Stdout = borrow['s](output);
-        if write_buffer['s](copy(stream)) {
-            if flush_output['s](copy(stream)) {} else { status = 11u32; }
+        if write_buffer['s](stream) {
+            if flush_output['s](stream) {} else { status = 11u32; }
         } else {
             status = 10u32;
         }
     }
     release_stdout(move(output));
-    return copy(status);
+    return status;
 }
 "#).unwrap();
 
@@ -965,49 +965,49 @@ use std::io::release_stdin;
 use std::num::eq_u32;
 
 fn check_input['s](input: &'s Stdin) -> u32 effects(allocate, block, foreign, io, nondeterministic, release) {
-    match read_byte_result['s](copy(input)) {
-        ReadByte::Byte(byte) {
-            if eq_u32(copy(byte), 255u32) {} else { return 11u32; }
+    match read_byte_result['s](input) {
+        .Byte(byte) {
+            if eq_u32(byte, 255u32) {} else { return 11u32; }
         }
-        ReadByte::Eof { return 12u32; }
-        ReadByte::IoError { return 13u32; }
+        .Eof { return 12u32; }
+        .IoError { return 13u32; }
     }
 
     let allocator: own Allocator = system_allocator();
     var buffer: own ByteBuffer = empty_byte_buffer();
     var result: ReadToEnd = ReadToEnd::Complete;
     region 'read {
-        result = read_to_end['s, 'read, 'read](copy(input), borrow_mut['read](buffer), borrow['read](allocator), 1u32);
+        result = read_to_end['s, 'read, 'read](input, borrow_mut['read](buffer), borrow['read](allocator), 1u32);
     }
     release_allocator(move(allocator));
     var status: u32 = 0u32;
-    match copy(result) {
-        ReadToEnd::Complete {}
-        ReadToEnd::IoError {
+    match result {
+        .Complete {}
+        .IoError {
             release_byte_buffer(move(buffer));
             return 21u32;
         }
-        ReadToEnd::LimitExceeded { status = 22u32; }
-        ReadToEnd::AllocationFailed {
+        .LimitExceeded { status = 22u32; }
+        .AllocationFailed {
             release_byte_buffer(move(buffer));
             return 23u32;
         }
     }
     region 'inspect {
         let view: &'inspect ByteBuffer = borrow['inspect](buffer);
-        match get_byte['inspect](copy(view), 0u32) {
-            ByteAt::Byte(byte) {
-                if eq_u32(copy(byte), 0u32) {} else { status = 31u32; }
+        match get_byte['inspect](view, 0u32) {
+            .Byte(byte) {
+                if eq_u32(byte, 0u32) {} else { status = 31u32; }
             }
-            ByteAt::OutOfBounds { status = 32u32; }
+            .OutOfBounds { status = 32u32; }
         }
-        match get_byte['inspect](copy(view), 1u32) {
-            ByteAt::Byte(byte) { status = 33u32; }
-            ByteAt::OutOfBounds {}
+        match get_byte['inspect](view, 1u32) {
+            .Byte(byte) { status = 33u32; }
+            .OutOfBounds {}
         }
     }
     release_byte_buffer(move(buffer));
-    return copy(status);
+    return status;
 }
 
 fn main(input: own Stdin) -> u32 effects(allocate, block, foreign, io, nondeterministic, release) {
@@ -1016,7 +1016,7 @@ fn main(input: own Stdin) -> u32 effects(allocate, block, foreign, io, nondeterm
         status = check_input['read](borrow['read](input));
     }
     release_stdin(move(input));
-    return copy(status);
+    return status;
 }
 "#).unwrap();
 
@@ -1119,112 +1119,112 @@ fn read_source['i, 'a, 's](input: &'i Stdin, allocator: &'a Allocator, source: &
     var file: own File = empty_file();
     var status: u32 = 0u32;
     region 'p {
-        match read_bytes_from['i, 'p, 'a](copy(input), borrow_mut['p](path), copy(allocator), 32u32) {
-            ReadBytes::Eof {}
-            ReadBytes::Complete { status = 21u32; }
-            ReadBytes::IoError { status = 22u32; }
-            ReadBytes::LimitExceeded { status = 23u32; }
-            ReadBytes::AllocationFailed { status = 24u32; }
+        match read_bytes_from['i, 'p, 'a](input, borrow_mut['p](path), allocator, 32u32) {
+            .Eof {}
+            .Complete { status = 21u32; }
+            .IoError { status = 22u32; }
+            .LimitExceeded { status = 23u32; }
+            .AllocationFailed { status = 24u32; }
         }
     }
-    if eq_u32(copy(status), 0u32) {
+    if eq_u32(status, 0u32) {
         region 'f {
             match open_read['f, 'f](borrow_mut['f](file), borrow['f](path)) {
-                OpenFile::Opened {}
-                OpenFile::AlreadyOpen { status = 25u32; }
-                OpenFile::InvalidPath { status = 26u32; }
-                OpenFile::NotFound { status = 27u32; }
-                OpenFile::PermissionDenied { status = 28u32; }
-                OpenFile::AllocationFailed { status = 29u32; }
-                OpenFile::IoError { status = 30u32; }
+                .Opened {}
+                .AlreadyOpen { status = 25u32; }
+                .InvalidPath { status = 26u32; }
+                .NotFound { status = 27u32; }
+                .PermissionDenied { status = 28u32; }
+                .AllocationFailed { status = 29u32; }
+                .IoError { status = 30u32; }
             }
         }
     } else {}
     release_byte_buffer(move(path));
-    if eq_u32(copy(status), 0u32) {
+    if eq_u32(status, 0u32) {
         region 'limit {
-            match read_file_to_end['limit, 's, 'a](borrow_mut['limit](file), move(source), copy(allocator), 2u32) {
-                ReadToEnd::Complete { status = 31u32; }
-                ReadToEnd::IoError { status = 32u32; }
-                ReadToEnd::LimitExceeded {}
-                ReadToEnd::AllocationFailed { status = 33u32; }
+            match read_file_to_end['limit, 's, 'a](borrow_mut['limit](file), move(source), allocator, 2u32) {
+                .Complete { status = 31u32; }
+                .IoError { status = 32u32; }
+                .LimitExceeded {}
+                .AllocationFailed { status = 33u32; }
             }
         }
     } else {
         if close_file(move(file)) {} else { status = 34u32; }
-        return copy(status);
+        return status;
     }
     // Reborrow a fresh buffer to check that the file still starts at the unconsumed byte.
     var tail: own ByteBuffer = empty_byte_buffer();
     region 'tail {
-        match read_file_bytes['tail, 'tail, 'a](borrow_mut['tail](file), borrow_mut['tail](tail), copy(allocator), 3u32) {
-            ReadBytes::Complete {}
-            ReadBytes::Eof { status = 35u32; }
-            ReadBytes::IoError { status = 36u32; }
-            ReadBytes::LimitExceeded { status = 37u32; }
-            ReadBytes::AllocationFailed { status = 38u32; }
+        match read_file_bytes['tail, 'tail, 'a](borrow_mut['tail](file), borrow_mut['tail](tail), allocator, 3u32) {
+            .Complete {}
+            .Eof { status = 35u32; }
+            .IoError { status = 36u32; }
+            .LimitExceeded { status = 37u32; }
+            .AllocationFailed { status = 38u32; }
         }
     }
     region 'find {
         match find_byte['find](borrow['find](tail), 1u32, 2u32, 97u32) {
-            FindByte::Found(offset) {
-                if eq_u32(copy(offset), 2u32) {} else { status = 39u32; }
+            .Found(offset) {
+                if eq_u32(offset, 2u32) {} else { status = 39u32; }
             }
-            FindByte::NotFound { status = 40u32; }
-            FindByte::OutOfBounds { status = 41u32; }
-            FindByte::InvalidByte { status = 42u32; }
+            .NotFound { status = 40u32; }
+            .OutOfBounds { status = 41u32; }
+            .InvalidByte { status = 42u32; }
         }
     }
     release_byte_buffer(move(tail));
     if close_file(move(file)) {} else { status = 43u32; }
-    return copy(status);
+    return status;
 }
 
 fn write_source['o, 'e, 'b, 'a](output: &'o Stdout, error: &'e Stderr, source: &'b ByteBuffer, allocator: &'a Allocator) -> u32 effects(allocate, block, foreign, io, nondeterministic, release) {
     var destination: own ByteBuffer = empty_byte_buffer();
     var status: u32 = 0u32;
     region 'append {
-        match append_bytes['append, 'a, 'b](borrow_mut['append](destination), copy(allocator), copy(source), 0u32, 2u32) {
-            AppendBytes::Complete {}
-            AppendBytes::OutOfBounds { status = 50u32; }
-            AppendBytes::LimitExceeded { status = 51u32; }
-            AppendBytes::AllocationFailed { status = 52u32; }
+        match append_bytes['append, 'a, 'b](borrow_mut['append](destination), allocator, source, 0u32, 2u32) {
+            .Complete {}
+            .OutOfBounds { status = 50u32; }
+            .LimitExceeded { status = 51u32; }
+            .AllocationFailed { status = 52u32; }
         }
     }
     region 'output {
         let buffer: &'output ByteBuffer = borrow['output](destination);
-        match equal_byte_ranges['b, 'output](copy(source), 0u32, copy(buffer), 0u32, 2u32) {
-            ByteRangeComparison::Equal {}
-            ByteRangeComparison::NotEqual { status = 53u32; }
-            ByteRangeComparison::OutOfBounds { status = 54u32; }
+        match equal_byte_ranges['b, 'output](source, 0u32, buffer, 0u32, 2u32) {
+            .Equal {}
+            .NotEqual { status = 53u32; }
+            .OutOfBounds { status = 54u32; }
         }
-        match equal_byte_ranges['b, 'output](copy(source), 4294967295u32, copy(buffer), 0u32, 2u32) {
-            ByteRangeComparison::Equal { status = 55u32; }
-            ByteRangeComparison::NotEqual { status = 56u32; }
-            ByteRangeComparison::OutOfBounds {}
+        match equal_byte_ranges['b, 'output](source, 4294967295u32, buffer, 0u32, 2u32) {
+            .Equal { status = 55u32; }
+            .NotEqual { status = 56u32; }
+            .OutOfBounds {}
         }
-        match write_output_bytes['o, 'output](copy(output), copy(buffer), 2u32, 1u32) {
-            WriteBytes::Complete { status = 57u32; }
-            WriteBytes::ShortWrite(count) { status = 58u32; }
-            WriteBytes::OutOfBounds {}
+        match write_output_bytes['o, 'output](output, buffer, 2u32, 1u32) {
+            .Complete { status = 57u32; }
+            .ShortWrite(count) { status = 58u32; }
+            .OutOfBounds {}
         }
-        match write_output_bytes['o, 'output](copy(output), copy(buffer), 0u32, 2u32) {
-            WriteBytes::Complete {}
-            WriteBytes::ShortWrite(count) { status = 59u32; }
-            WriteBytes::OutOfBounds { status = 60u32; }
+        match write_output_bytes['o, 'output](output, buffer, 0u32, 2u32) {
+            .Complete {}
+            .ShortWrite(count) { status = 59u32; }
+            .OutOfBounds { status = 60u32; }
         }
-        match write_error_bytes['e, 'output](copy(error), copy(buffer), 1u32, 1u32) {
-            WriteBytes::Complete {}
-            WriteBytes::ShortWrite(count) {
-                if eq_u32(copy(count), 0u32) { status = 61u32; } else { status = 62u32; }
+        match write_error_bytes['e, 'output](error, buffer, 1u32, 1u32) {
+            .Complete {}
+            .ShortWrite(count) {
+                if eq_u32(count, 0u32) { status = 61u32; } else { status = 62u32; }
             }
-            WriteBytes::OutOfBounds { status = 63u32; }
+            .OutOfBounds { status = 63u32; }
         }
-        if flush_output['o](copy(output)) {} else { status = 64u32; }
-        if flush_error['e](copy(error)) {} else { status = 65u32; }
+        if flush_output['o](output) {} else { status = 64u32; }
+        if flush_error['e](error) {} else { status = 65u32; }
     }
     release_byte_buffer(move(destination));
-    return copy(status);
+    return status;
 }
 
 fn main(error: own Stderr, input: own Stdin, output: own Stdout) -> u32 effects(allocate, block, foreign, io, nondeterministic, release) {
@@ -1234,7 +1234,7 @@ fn main(error: own Stderr, input: own Stdin, output: own Stdout) -> u32 effects(
     region 'read {
         status = read_source['read, 'read, 'read](borrow['read](input), borrow['read](allocator), borrow_mut['read](source));
     }
-    if eq_u32(copy(status), 0u32) {
+    if eq_u32(status, 0u32) {
         region 'write {
             status = write_source['write, 'write, 'write, 'write](borrow['write](output), borrow['write](error), borrow['write](source), borrow['write](allocator));
         }
@@ -1244,7 +1244,7 @@ fn main(error: own Stderr, input: own Stdin, output: own Stdout) -> u32 effects(
     release_stdin(move(input));
     release_stdout(move(output));
     release_stderr(move(error));
-    return copy(status);
+    return status;
 }
 "#,
     )
@@ -1360,78 +1360,78 @@ fn check_list['a](allocator: &'a Allocator) -> u32 effects(allocate, foreign, re
     region 'r {
         if array_list_pop['r, 'r, u64](borrow_mut['r](list), borrow_mut['r](output)) { status = 1u32; } else {}
     }
-    if eq_u64(copy(output), 42u64) {} else { status = 2u32; }
+    if eq_u64(output, 42u64) {} else { status = 2u32; }
     region 'r {
-        if array_list_reserve['r, 'a, u64](borrow_mut['r](list), copy(allocator), 3u32) {} else { status = 3u32; }
+        if array_list_reserve['r, 'a, u64](borrow_mut['r](list), allocator, 3u32) {} else { status = 3u32; }
     }
     region 'r {
-        if array_list_append['r, 'a, u64](borrow_mut['r](list), copy(allocator), 18446744073709551615u64) {} else { status = 4u32; }
+        if array_list_append['r, 'a, u64](borrow_mut['r](list), allocator, 18446744073709551615u64) {} else { status = 4u32; }
     }
     region 'r {
         let view: &'r ArrayList[u64] = borrow['r](list);
-        if eq_u32(array_list_len['r, u64](copy(view)), 1u32) {} else { status = 5u32; }
-        if array_list_get['r, 'r, u64](copy(view), 0u32, borrow_mut['r](output)) {} else { status = 6u32; }
+        if eq_u32(array_list_len['r, u64](view), 1u32) {} else { status = 5u32; }
+        if array_list_get['r, 'r, u64](view, 0u32, borrow_mut['r](output)) {} else { status = 6u32; }
     }
-    if eq_u64(copy(output), 18446744073709551615u64) {} else { status = 7u32; }
+    if eq_u64(output, 18446744073709551615u64) {} else { status = 7u32; }
     region 'r {
-        if array_list_insert['r, 'a, u64](borrow_mut['r](list), copy(allocator), 2u32, 9u64) { status = 29u32; } else {}
-    }
-    region 'r {
-        if array_list_insert['r, 'a, u64](borrow_mut['r](list), copy(allocator), 0u32, 7u64) {} else { status = 30u32; }
+        if array_list_insert['r, 'a, u64](borrow_mut['r](list), allocator, 2u32, 9u64) { status = 29u32; } else {}
     }
     region 'r {
-        if array_list_insert['r, 'a, u64](borrow_mut['r](list), copy(allocator), 2u32, 9u64) {} else { status = 31u32; }
+        if array_list_insert['r, 'a, u64](borrow_mut['r](list), allocator, 0u32, 7u64) {} else { status = 30u32; }
+    }
+    region 'r {
+        if array_list_insert['r, 'a, u64](borrow_mut['r](list), allocator, 2u32, 9u64) {} else { status = 31u32; }
     }
     region 'r {
         if array_list_ordered_remove['r, 'r, u64](borrow_mut['r](list), 3u32, borrow_mut['r](output)) { status = 32u32; } else {}
     }
-    if eq_u64(copy(output), 18446744073709551615u64) {} else { status = 33u32; }
+    if eq_u64(output, 18446744073709551615u64) {} else { status = 33u32; }
     region 'r {
         if array_list_ordered_remove['r, 'r, u64](borrow_mut['r](list), 1u32, borrow_mut['r](output)) {} else { status = 34u32; }
     }
-    if eq_u64(copy(output), 18446744073709551615u64) {} else { status = 35u32; }
+    if eq_u64(output, 18446744073709551615u64) {} else { status = 35u32; }
     region 'r {
         if array_list_get['r, 'r, u64](borrow['r](list), 0u32, borrow_mut['r](output)) {} else { status = 36u32; }
     }
-    if eq_u64(copy(output), 7u64) {} else { status = 37u32; }
+    if eq_u64(output, 7u64) {} else { status = 37u32; }
     region 'r {
-        if array_list_append['r, 'a, u64](borrow_mut['r](list), copy(allocator), 7u64) {} else { status = 48u32; }
+        if array_list_append['r, 'a, u64](borrow_mut['r](list), allocator, 7u64) {} else { status = 48u32; }
     }
     region 'r {
         array_list_sort['r, u64](borrow_mut['r](list));
     }
     region 'r {
         let view: &'r ArrayList[u64] = borrow['r](list);
-        if eq_u32(array_list_lower_bound['r, u64](copy(view), 7u64), 0u32) {} else { status = 49u32; }
-        if eq_u32(array_list_lower_bound['r, u64](copy(view), 8u64), 2u32) {} else { status = 50u32; }
-        if eq_u32(array_list_lower_bound['r, u64](copy(view), 18446744073709551615u64), 3u32) {} else { status = 51u32; }
+        if eq_u32(array_list_lower_bound['r, u64](view, 7u64), 0u32) {} else { status = 49u32; }
+        if eq_u32(array_list_lower_bound['r, u64](view, 8u64), 2u32) {} else { status = 50u32; }
+        if eq_u32(array_list_lower_bound['r, u64](view, 18446744073709551615u64), 3u32) {} else { status = 51u32; }
     }
     region 'r {
         if array_list_pop['r, 'r, u64](borrow_mut['r](list), borrow_mut['r](output)) {} else { status = 8u32; }
     }
-    if eq_u64(copy(output), 9u64) {} else { status = 38u32; }
+    if eq_u64(output, 9u64) {} else { status = 38u32; }
     region 'r {
         capacity = array_list_capacity['r, u64](borrow['r](list));
-        if less_u32(copy(capacity), 3u32) { status = 43u32; } else {}
+        if less_u32(capacity, 3u32) { status = 43u32; } else {}
     }
     region 'r {
         array_list_clear['r, u64](borrow_mut['r](list));
     }
     region 'r {
         let view: &'r ArrayList[u64] = borrow['r](list);
-        if eq_u32(array_list_len['r, u64](copy(view)), 0u32) {} else { status = 44u32; }
-        if eq_u32(array_list_lower_bound['r, u64](copy(view), 7u64), 0u32) {} else { status = 52u32; }
-        if eq_u32(array_list_capacity['r, u64](copy(view)), copy(capacity)) {} else { status = 45u32; }
+        if eq_u32(array_list_len['r, u64](view), 0u32) {} else { status = 44u32; }
+        if eq_u32(array_list_lower_bound['r, u64](view, 7u64), 0u32) {} else { status = 52u32; }
+        if eq_u32(array_list_capacity['r, u64](view), capacity) {} else { status = 45u32; }
     }
     region 'r {
-        if array_list_append['r, 'a, u64](borrow_mut['r](list), copy(allocator), 99u64) {} else { status = 46u32; }
+        if array_list_append['r, 'a, u64](borrow_mut['r](list), allocator, 99u64) {} else { status = 46u32; }
     }
     region 'r {
         if array_list_get['r, 'r, u64](borrow['r](list), 0u32, borrow_mut['r](output)) {} else { status = 47u32; }
     }
-    if eq_u64(copy(output), 99u64) {} else { status = 48u32; }
+    if eq_u64(output, 99u64) {} else { status = 48u32; }
     release_array_list[u64](move(list));
-    return copy(status);
+    return status;
 }
 
 fn check_map['a](allocator: &'a Allocator) -> u32 effects(allocate, foreign, release) {
@@ -1439,35 +1439,35 @@ fn check_map['a](allocator: &'a Allocator) -> u32 effects(allocate, foreign, rel
     var status: u32 = 0u32;
     var index: u32 = 0u32;
     loop {
-        if less_u32(copy(index), 32u32) {} else { break; }
+        if less_u32(index, 32u32) {} else { break; }
         region 'r {
-            if hash_map_put['r, 'a, u32, bool](borrow_mut['r](map), copy(allocator), copy(index), true) {} else { status = 9u32; }
+            if hash_map_put['r, 'a, u32, bool](borrow_mut['r](map), allocator, index, true) {} else { status = 9u32; }
         }
-        index = add_wrapping_u32(copy(index), 1u32);
+        index = add_wrapping_u32(index, 1u32);
     }
     region 'r {
-        if hash_map_reserve['r, 'a, u32, bool](borrow_mut['r](map), copy(allocator), 200u32) {} else { status = 39u32; }
+        if hash_map_reserve['r, 'a, u32, bool](borrow_mut['r](map), allocator, 200u32) {} else { status = 39u32; }
     }
     region 'r {
-        if hash_map_reserve['r, 'a, u32, bool](borrow_mut['r](map), copy(allocator), 4294967295u32) { status = 40u32; } else {}
+        if hash_map_reserve['r, 'a, u32, bool](borrow_mut['r](map), allocator, 4294967295u32) { status = 40u32; } else {}
     }
     region 'r {
         if hash_map_remove['r, u32, bool](borrow_mut['r](map), 0u32) {} else { status = 10u32; }
     }
     region 'r {
-        if hash_map_put['r, 'a, u32, bool](borrow_mut['r](map), copy(allocator), 1u32, false) {} else { status = 11u32; }
+        if hash_map_put['r, 'a, u32, bool](borrow_mut['r](map), allocator, 1u32, false) {} else { status = 11u32; }
     }
     var value: bool = true;
     region 'r {
         let view: &'r HashMap[u32, bool] = borrow['r](map);
-        if eq_u32(hash_map_len['r, u32, bool](copy(view)), 31u32) {} else { status = 12u32; }
-        if hash_map_get['r, 'r, u32, bool](copy(view), 0u32, borrow_mut['r](value)) { status = 13u32; } else {}
+        if eq_u32(hash_map_len['r, u32, bool](view), 31u32) {} else { status = 12u32; }
+        if hash_map_get['r, 'r, u32, bool](view, 0u32, borrow_mut['r](value)) { status = 13u32; } else {}
     }
-    if copy(value) {} else { status = 14u32; }
+    if value {} else { status = 14u32; }
     region 'r {
         if hash_map_get['r, 'r, u32, bool](borrow['r](map), 1u32, borrow_mut['r](value)) {} else { status = 26u32; }
     }
-    if copy(value) { status = 27u32; } else {}
+    if value { status = 27u32; } else {}
     var cursor: u32 = 0u32;
     var key: u32 = 0u32;
     var count: u32 = 0u32;
@@ -1476,17 +1476,17 @@ fn check_map['a](allocator: &'a Allocator) -> u32 effects(allocate, foreign, rel
         region 'r {
             found = hash_map_next['r, 'r, 'r, 'r, u32, bool](borrow['r](map), borrow_mut['r](cursor), borrow_mut['r](key), borrow_mut['r](value));
         }
-        if copy(found) {} else { break; }
-        if eq_u32(copy(key), 1u32) {
-            if copy(value) { status = 15u32; } else {}
+        if found {} else { break; }
+        if eq_u32(key, 1u32) {
+            if value { status = 15u32; } else {}
         } else {
-            if copy(value) {} else { status = 16u32; }
+            if value {} else { status = 16u32; }
         }
-        count = add_wrapping_u32(copy(count), 1u32);
+        count = add_wrapping_u32(count, 1u32);
     }
-    if eq_u32(copy(count), 31u32) {} else { status = 17u32; }
+    if eq_u32(count, 31u32) {} else { status = 17u32; }
     release_hash_map[u32, bool](move(map));
-    return copy(status);
+    return status;
 }
 
 fn check_strings['a](allocator: &'a Allocator) -> u32 effects(allocate, foreign, release) {
@@ -1494,13 +1494,13 @@ fn check_strings['a](allocator: &'a Allocator) -> u32 effects(allocate, foreign,
     var key: own ByteBuffer = empty_byte_buffer();
     var status: u32 = 0u32;
     region 'r {
-        if append_byte['r, 'a](borrow_mut['r](key), copy(allocator), 0u32) {} else { status = 18u32; }
+        if append_byte['r, 'a](borrow_mut['r](key), allocator, 0u32) {} else { status = 18u32; }
     }
     region 'r {
-        if string_hash_map_put['r, 'a, 'r, u8](borrow_mut['r](map), copy(allocator), borrow['r](key), 255u8) {} else { status = 19u32; }
+        if string_hash_map_put['r, 'a, 'r, u8](borrow_mut['r](map), allocator, borrow['r](key), 255u8) {} else { status = 19u32; }
     }
     region 'r {
-        if string_hash_map_reserve['r, 'a, u8](borrow_mut['r](map), copy(allocator), 200u32) {} else { status = 41u32; }
+        if string_hash_map_reserve['r, 'a, u8](borrow_mut['r](map), allocator, 200u32) {} else { status = 41u32; }
     }
     region 'r {
         clear_bytes['r](borrow_mut['r](key));
@@ -1511,10 +1511,10 @@ fn check_strings['a](allocator: &'a Allocator) -> u32 effects(allocate, foreign,
     }
     var cursor: u32 = 0u32;
     region 'r {
-        match string_hash_map_next['r, 'r, 'r, 'a, 'r, u8](borrow['r](map), borrow_mut['r](cursor), borrow_mut['r](key), copy(allocator), borrow_mut['r](value)) {
-            StringHashMapNext::Entry {}
-            StringHashMapNext::End { status = 21u32; }
-            StringHashMapNext::AllocationFailed { status = 22u32; }
+        match string_hash_map_next['r, 'r, 'r, 'a, 'r, u8](borrow['r](map), borrow_mut['r](cursor), borrow_mut['r](key), allocator, borrow_mut['r](value)) {
+            .Entry {}
+            .End { status = 21u32; }
+            .AllocationFailed { status = 22u32; }
         }
     }
     region 'r {
@@ -1529,7 +1529,7 @@ fn check_strings['a](allocator: &'a Allocator) -> u32 effects(allocate, foreign,
     }
     release_byte_buffer(move(key));
     release_string_hash_map[u8](move(map));
-    return copy(status);
+    return status;
 }
 
 fn main() -> u32 effects(allocate, foreign, release) {
@@ -1537,12 +1537,12 @@ fn main() -> u32 effects(allocate, foreign, release) {
     var status: u32 = 0u32;
     region 'a {
         let view: &'a Allocator = borrow['a](allocator);
-        status = check_list['a](copy(view));
-        if eq_u32(copy(status), 0u32) { status = check_map['a](copy(view)); } else {}
-        if eq_u32(copy(status), 0u32) { status = check_strings['a](copy(view)); } else {}
+        status = check_list['a](view);
+        if eq_u32(status, 0u32) { status = check_map['a](view); } else {}
+        if eq_u32(status, 0u32) { status = check_strings['a](view); } else {}
     }
     release_allocator(move(allocator));
-    return copy(status);
+    return status;
 }
 "#;
     fs::write(directory.join("main.ak"), source).unwrap();
@@ -1598,7 +1598,7 @@ fn spawns_and_joins_native_threads_and_processes() {
     fs::write(
         directory.join("worker.ak"),
         r#"
-pub fn worker(value: u32) -> u32 { return add_wrapping_u32(copy(value), 1u32); }
+pub fn worker(value: u32) -> u32 { return add_wrapping_u32(value, 1u32); }
 "#,
     )
     .unwrap();
@@ -1628,16 +1628,16 @@ fn main() -> u32 effects(allocate, block, foreign, nondeterministic, release, sp
     var background_started: SpawnThread = SpawnThread::Failed(0u32);
     var detached: DetachThread = DetachThread::Empty;
     region 'start {
-        started = spawn['start, 'start](borrow_mut['start](thread), borrow['start](allocator), copy(entry), 4294967294u32);
+        started = spawn['start, 'start](borrow_mut['start](thread), borrow['start](allocator), entry, 4294967294u32);
     }
     region 'retry {
         retry = spawn['retry, 'retry](borrow_mut['retry](thread), borrow['retry](allocator), &worker, 0u32);
     }
     region 'bad {
-        bad_stack = spawn_with_stack['bad, 'bad](borrow_mut['bad](background), borrow['bad](allocator), copy(entry), 1u32, 1usize);
+        bad_stack = spawn_with_stack['bad, 'bad](borrow_mut['bad](background), borrow['bad](allocator), entry, 1u32, 1usize);
     }
     region 'background {
-        background_started = spawn_with_stack['background, 'background](borrow_mut['background](background), borrow['background](allocator), copy(entry), 1u32, 1048576usize);
+        background_started = spawn_with_stack['background, 'background](borrow_mut['background](background), borrow['background](allocator), entry, 1u32, 1048576usize);
     }
     region 'detach {
         detached = detach['detach](borrow_mut['detach](background));
@@ -1645,44 +1645,44 @@ fn main() -> u32 effects(allocate, block, foreign, nondeterministic, release, sp
     release_allocator(move(allocator));
     let result: ThreadExit = join(move(thread));
     let background_result: ThreadExit = join(move(background));
-    match copy(bad_stack) {
-        SpawnThread::Failed(error) {
-            if eq_u32(copy(error), 22u32) {} else { return 8u32; }
+    match bad_stack {
+        .Failed(error) {
+            if eq_u32(error, 22u32) {} else { return 8u32; }
         }
-        SpawnThread::Started { return 9u32; }
-        SpawnThread::AlreadyRunning { return 10u32; }
+        .Started { return 9u32; }
+        .AlreadyRunning { return 10u32; }
     }
-    match copy(background_started) {
-        SpawnThread::Started {}
-        SpawnThread::AlreadyRunning { return 11u32; }
-        SpawnThread::Failed(error) { return 12u32; }
+    match background_started {
+        .Started {}
+        .AlreadyRunning { return 11u32; }
+        .Failed(error) { return 12u32; }
     }
-    match copy(detached) {
-        DetachThread::Detached {}
-        DetachThread::Empty { return 13u32; }
-        DetachThread::Failed(error) { return 14u32; }
+    match detached {
+        .Detached {}
+        .Empty { return 13u32; }
+        .Failed(error) { return 14u32; }
     }
-    match copy(background_result) {
-        ThreadExit::Empty {}
-        ThreadExit::Returned(value) { return 15u32; }
-        ThreadExit::Failed(error) { return 16u32; }
+    match background_result {
+        .Empty {}
+        .Returned(value) { return 15u32; }
+        .Failed(error) { return 16u32; }
     }
-    match copy(started) {
-        SpawnThread::Started {}
-        SpawnThread::AlreadyRunning { return 1u32; }
-        SpawnThread::Failed(error) { return 2u32; }
+    match started {
+        .Started {}
+        .AlreadyRunning { return 1u32; }
+        .Failed(error) { return 2u32; }
     }
-    match copy(retry) {
-        SpawnThread::AlreadyRunning {}
-        SpawnThread::Started { return 3u32; }
-        SpawnThread::Failed(error) { return 4u32; }
+    match retry {
+        .AlreadyRunning {}
+        .Started { return 3u32; }
+        .Failed(error) { return 4u32; }
     }
-    match copy(result) {
-        ThreadExit::Returned(value) {
-            if eq_u32(copy(value), 4294967295u32) { return 0u32; } else { return 5u32; }
+    match result {
+        .Returned(value) {
+            if eq_u32(value, 4294967295u32) { return 0u32; } else { return 5u32; }
         }
-        ThreadExit::Empty { return 6u32; }
-        ThreadExit::Failed(error) { return 7u32; }
+        .Empty { return 6u32; }
+        .Failed(error) { return 7u32; }
     }
 }
 "#).unwrap();
@@ -1740,9 +1740,9 @@ fn main() -> u32 effects(allocate, block, foreign, io, nondeterministic, release
         }
         writeln!(process_source, "region 'arg{index} {{
             match push_arg['arg{index}, 'arg{index}, 'arg{index}](borrow_mut['arg{index}](command), borrow['arg{index}](allocator), borrow['arg{index}](arg{index})) {{
-                CommandArg::Added {{}}
-                CommandArg::ContainsNul {{ args_ok = false; }}
-                CommandArg::AllocationFailed {{ args_ok = false; }}
+                .Added {{}}
+                .ContainsNul {{ args_ok = false; }}
+                .AllocationFailed {{ args_ok = false; }}
             }}
         }}
         release_byte_buffer(move(arg{index}));").unwrap();
@@ -1757,16 +1757,16 @@ fn main() -> u32 effects(allocate, block, foreign, io, nondeterministic, release
     }
     region 'directory {
         match append_str['directory, 'directory](borrow_mut['directory](directory), borrow['directory](allocator), "child-dir") {
-            AppendBytes::Complete {}
-            AppendBytes::OutOfBounds { args_ok = false; }
-            AppendBytes::LimitExceeded { args_ok = false; }
-            AppendBytes::AllocationFailed { args_ok = false; }
+            .Complete {}
+            .OutOfBounds { args_ok = false; }
+            .LimitExceeded { args_ok = false; }
+            .AllocationFailed { args_ok = false; }
         }
         match append_str['directory, 'directory](borrow_mut['directory](wait_directory), borrow['directory](allocator), "wait-dir") {
-            AppendBytes::Complete {}
-            AppendBytes::OutOfBounds { args_ok = false; }
-            AppendBytes::LimitExceeded { args_ok = false; }
-            AppendBytes::AllocationFailed { args_ok = false; }
+            .Complete {}
+            .OutOfBounds { args_ok = false; }
+            .LimitExceeded { args_ok = false; }
+            .AllocationFailed { args_ok = false; }
         }
     }
     release_allocator(move(allocator));
@@ -1781,25 +1781,25 @@ fn main() -> u32 effects(allocate, block, foreign, io, nondeterministic, release
         directory_started = spawn_in['with_directory, 'with_directory, 'with_directory](borrow['with_directory](command), borrow_mut['with_directory](background), borrow['with_directory](directory));
     }
     release_byte_buffer(move(directory));
-    match copy(directory_started) {
-        SpawnChild::Started {}
-        SpawnChild::AlreadyRunning { args_ok = false; }
-        SpawnChild::InvalidProgram { args_ok = false; }
-        SpawnChild::Failed(error) { args_ok = false; }
+    match directory_started {
+        .Started {}
+        .AlreadyRunning { args_ok = false; }
+        .InvalidProgram { args_ok = false; }
+        .Failed(error) { args_ok = false; }
     }
     loop {
         var polled: ChildPoll = ChildPoll::Empty;
         region 'try {
             polled = try_wait['try](borrow_mut['try](background));
         }
-        match copy(polled) {
-            ChildPoll::Running { continue; }
-            ChildPoll::Empty { args_ok = false; }
-            ChildPoll::Exited(code) {
-                if eq_u32(copy(code), 43u32) {} else { args_ok = false; }
+        match polled {
+            .Running { continue; }
+            .Empty { args_ok = false; }
+            .Exited(code) {
+                if eq_u32(code, 43u32) {} else { args_ok = false; }
             }
-            ChildPoll::Signaled(signal) { args_ok = false; }
-            ChildPoll::Failed(error) { args_ok = false; }
+            .Signaled(signal) { args_ok = false; }
+            .Failed(error) { args_ok = false; }
         }
         break;
     }
@@ -1818,55 +1818,55 @@ fn main() -> u32 effects(allocate, block, foreign, io, nondeterministic, release
         killed = kill['kill](borrow_mut['kill](background));
     }
     let after_kill: ChildExit = wait(move(background));
-    if copy(args_ok) {} else { return 8u32; }
-    match copy(invalid_directory) {
-        SpawnChild::Failed(error) {
-            if eq_u32(copy(error), 22u32) {} else { return 9u32; }
+    if args_ok {} else { return 8u32; }
+    match invalid_directory {
+        .Failed(error) {
+            if eq_u32(error, 22u32) {} else { return 9u32; }
         }
-        SpawnChild::Started { return 10u32; }
-        SpawnChild::AlreadyRunning { return 11u32; }
-        SpawnChild::InvalidProgram { return 12u32; }
+        .Started { return 10u32; }
+        .AlreadyRunning { return 11u32; }
+        .InvalidProgram { return 12u32; }
     }
-    match copy(background_started) {
-        SpawnChild::Started {}
-        SpawnChild::AlreadyRunning { return 13u32; }
-        SpawnChild::InvalidProgram { return 14u32; }
-        SpawnChild::Failed(error) { return 15u32; }
+    match background_started {
+        .Started {}
+        .AlreadyRunning { return 13u32; }
+        .InvalidProgram { return 14u32; }
+        .Failed(error) { return 15u32; }
     }
-    match copy(running) {
-        ChildPoll::Running {}
-        ChildPoll::Empty { return 16u32; }
-        ChildPoll::Exited(code) { return 17u32; }
-        ChildPoll::Signaled(signal) { return 18u32; }
-        ChildPoll::Failed(error) { return 19u32; }
+    match running {
+        .Running {}
+        .Empty { return 16u32; }
+        .Exited(code) { return 17u32; }
+        .Signaled(signal) { return 18u32; }
+        .Failed(error) { return 19u32; }
     }
-    match copy(killed) {
-        ChildExit::Signaled(signal) {
-            if eq_u32(copy(signal), 9u32) {} else { return 20u32; }
+    match killed {
+        .Signaled(signal) {
+            if eq_u32(signal, 9u32) {} else { return 20u32; }
         }
-        ChildExit::Empty { return 21u32; }
-        ChildExit::Exited(code) { return 22u32; }
-        ChildExit::Failed(error) { return 23u32; }
+        .Empty { return 21u32; }
+        .Exited(code) { return 22u32; }
+        .Failed(error) { return 23u32; }
     }
-    match copy(after_kill) {
-        ChildExit::Empty {}
-        ChildExit::Exited(code) { return 24u32; }
-        ChildExit::Signaled(signal) { return 25u32; }
-        ChildExit::Failed(error) { return 26u32; }
+    match after_kill {
+        .Empty {}
+        .Exited(code) { return 24u32; }
+        .Signaled(signal) { return 25u32; }
+        .Failed(error) { return 26u32; }
     }
-    match copy(started) {
-        SpawnChild::Started {}
-        SpawnChild::AlreadyRunning { return 1u32; }
-        SpawnChild::InvalidProgram { return 2u32; }
-        SpawnChild::Failed(error) { return 3u32; }
+    match started {
+        .Started {}
+        .AlreadyRunning { return 1u32; }
+        .InvalidProgram { return 2u32; }
+        .Failed(error) { return 3u32; }
     }
-    match copy(result) {
-        ChildExit::Exited(code) {
-            if eq_u32(copy(code), 42u32) { return 0u32; } else { return 4u32; }
+    match result {
+        .Exited(code) {
+            if eq_u32(code, 42u32) { return 0u32; } else { return 4u32; }
         }
-        ChildExit::Empty { return 5u32; }
-        ChildExit::Signaled(signal) { return 6u32; }
-        ChildExit::Failed(error) { return 7u32; }
+        .Empty { return 5u32; }
+        .Signaled(signal) { return 6u32; }
+        .Failed(error) { return 7u32; }
     }
 }
 "#,
@@ -1892,7 +1892,7 @@ fn main() -> u32 effects(allocate, block, foreign, io, nondeterministic, release
     fs::write(
         directory.join("invalid.ak"),
         r#"
-fn worker(input: u32) -> u32 effects(io) { return copy(input); }
+fn worker(input: u32) -> u32 effects(io) { return input; }
 fn entry() -> ThreadEntry { return &worker; }
 "#,
     )

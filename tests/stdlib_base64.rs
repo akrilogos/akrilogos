@@ -39,16 +39,16 @@ use std::num::eq_u32;
 use std::num::wrapping_sub_u32;
 
 fn transform['d, 'a, 's](destination: &'d mut ByteBuffer, allocator: &'a Allocator, source: &'s ByteBuffer) -> Base64Result effects(allocate, foreign) {
-    let length: u32 = byte_len['s](copy(source));
-    let operation: u32 = byte_at['s](copy(source), 0u32);
-    let count: u32 = wrapping_sub_u32(copy(length), 2u32);
-    if eq_u32(copy(operation), 45u32) {
-        return decode['d, 'a, 's](move(destination), copy(allocator), copy(source), 1u32, copy(count));
+    let length: u32 = byte_len['s](source);
+    let operation: u32 = byte_at['s](source, 0u32);
+    let count: u32 = wrapping_sub_u32(length, 2u32);
+    if eq_u32(operation, 45u32) {
+        return decode['d, 'a, 's](move(destination), allocator, source, 1u32, count);
     } else {}
-    if eq_u32(copy(operation), 33u32) {
-        return encode['d, 'a, 's](move(destination), copy(allocator), copy(source), 1u32, copy(length));
+    if eq_u32(operation, 33u32) {
+        return encode['d, 'a, 's](move(destination), allocator, source, 1u32, length);
     } else {
-        return encode['d, 'a, 's](move(destination), copy(allocator), copy(source), 1u32, copy(count));
+        return encode['d, 'a, 's](move(destination), allocator, source, 1u32, count);
     }
 }
 
@@ -59,34 +59,34 @@ fn main(input: own Stdin, output: own Stdout) -> u32 effects(allocate, block, fo
     var status: u32 = 0u32;
     region 'load {
         match read_to_end['load, 'load, 'load](borrow['load](input), borrow_mut['load](source), borrow['load](allocator), 8192u32) {
-            ReadToEnd::Complete {}
-            ReadToEnd::IoError { status = 10u32; }
-            ReadToEnd::AllocationFailed { status = 11u32; }
-            ReadToEnd::LimitExceeded { status = 12u32; }
+            .Complete {}
+            .IoError { status = 10u32; }
+            .AllocationFailed { status = 11u32; }
+            .LimitExceeded { status = 12u32; }
         }
     }
     region 'prefix {
         if append_byte['prefix, 'prefix](borrow_mut['prefix](destination), borrow['prefix](allocator), 58u32) {} else { status = 13u32; }
     }
-    if eq_u32(copy(status), 0u32) {
+    if eq_u32(status, 0u32) {
         region 'transform {
             match transform['transform, 'transform, 'transform](borrow_mut['transform](destination), borrow['transform](allocator), borrow['transform](source)) {
-                Base64Result::Complete {}
-                Base64Result::OutOfBounds { status = 1u32; }
-                Base64Result::InvalidEncoding { status = 2u32; }
-                Base64Result::LimitExceeded { status = 3u32; }
-                Base64Result::AllocationFailed { status = 4u32; }
+                .Complete {}
+                .OutOfBounds { status = 1u32; }
+                .InvalidEncoding { status = 2u32; }
+                .LimitExceeded { status = 3u32; }
+                .AllocationFailed { status = 4u32; }
             }
         }
         region 'write {
             let buffer: &'write ByteBuffer = borrow['write](destination);
             let stream: &'write Stdout = borrow['write](output);
-            match write_output_bytes['write, 'write](copy(stream), copy(buffer), 0u32, byte_len['write](copy(buffer))) {
-                WriteBytes::Complete {}
-                WriteBytes::ShortWrite(count) { status = 14u32; }
-                WriteBytes::OutOfBounds { status = 15u32; }
+            match write_output_bytes['write, 'write](stream, buffer, 0u32, byte_len['write](buffer)) {
+                .Complete {}
+                .ShortWrite(count) { status = 14u32; }
+                .OutOfBounds { status = 15u32; }
             }
-            if flush_output['write](copy(stream)) {} else { status = 16u32; }
+            if flush_output['write](stream) {} else { status = 16u32; }
         }
     } else {}
     release_stdin(move(input));
@@ -94,7 +94,7 @@ fn main(input: own Stdin, output: own Stdout) -> u32 effects(allocate, block, fo
     release_byte_buffer(move(source));
     release_byte_buffer(move(destination));
     release_allocator(move(allocator));
-    return copy(status);
+    return status;
 }
 "#,
     )

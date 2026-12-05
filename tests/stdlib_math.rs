@@ -60,10 +60,10 @@ fn float_math_uses_typed_literals_and_links_libm() {
             functions,
             "fn check_{ty}() -> bool effects(foreign) {{
     let zero: {ty} = -0.0{ty};
-    if signbit_{ty}(copy(zero)) {{}} else {{ return false; }}
-    if signbit_{ty}(abs_{ty}(copy(zero))) {{ return false; }} else {{}}
+    if signbit_{ty}(zero) {{}} else {{ return false; }}
+    if signbit_{ty}(abs_{ty}(zero)) {{ return false; }} else {{}}
     if signbit_{ty}(trunc_{ty}(-0.8{ty})) {{}} else {{ return false; }}
-    if eq_{ty}(copy(zero), 0.0{ty}) {{}} else {{ return false; }}
+    if eq_{ty}(zero, 0.0{ty}) {{}} else {{ return false; }}
     if is_inf_{ty}(ln_{ty}(0.0{ty})) {{}} else {{ return false; }}
     if is_nan_{ty}(ln_{ty}(-1.0{ty})) {{}} else {{ return false; }}
     if is_nan_{ty}(log_{ty}(1.0{ty}, 2.0{ty})) {{}} else {{ return false; }}
@@ -83,18 +83,18 @@ fn float_math_uses_typed_literals_and_links_libm() {
             let (lower, upper) = (expected - tolerance, expected + tolerance);
             writeln!(
                 main,
-                "    let case_{case_number}: {ty} = {operation}_{ty}({arguments});\n    if lt_{ty}({lower:e}{ty}, copy(case_{case_number})) {{}} else {{ return {case_number}u32; }}\n    if lt_{ty}(copy(case_{case_number}), {upper:e}{ty}) {{}} else {{ return {case_number}u32; }}"
+                "    let case_{case_number}: {ty} = {operation}_{ty}({arguments});\n    if lt_{ty}({lower:e}{ty}, case_{case_number}) {{}} else {{ return {case_number}u32; }}\n    if lt_{ty}(case_{case_number}, {upper:e}{ty}) {{}} else {{ return {case_number}u32; }}"
             )
             .unwrap();
         }
     }
     functions.push_str(
         "enum Number { Value(f32) }
-fn constant(comptime value: f32) -> f32 { return copy(value); }
-fn identity[T: Copy](value: T) -> T { return copy(value); }
+fn constant(comptime value: f32) -> f32 { return value; }
+fn identity[T: Copy](value: T) -> T { return value; }
 fn float_payload() -> bool effects(foreign) {
     match Number::Value(identity[f32](constant(comptime -0.0f32))) {
-        Number::Value(value) { return signbit_f32(copy(value)); }
+        .Value(value) { return signbit_f32(value); }
     }
 }\n",
     );
@@ -113,19 +113,15 @@ fn math_handles_unsigned_boundaries_in_native_builds() {
     let mut imports = String::new();
     let mut body = String::from("fn main() -> u32 {\n");
     let mut failure = 0;
-    for (ty, suffix, maximum) in [
-        ("u8", "U8", u8::MAX as u64),
-        ("u16", "U16", u16::MAX as u64),
-        ("u32", "U32", u32::MAX as u64),
-        ("u64", "U64", u64::MAX),
-        ("usize", "Usize", usize::MAX as u64),
+    for (ty, maximum) in [
+        ("u8", u8::MAX as u64),
+        ("u16", u16::MAX as u64),
+        ("u32", u32::MAX as u64),
+        ("u64", u64::MAX),
+        ("usize", usize::MAX as u64),
     ] {
-        let checked = format!("Checked{suffix}");
-        let division = format!("Division{suffix}");
         let highest_power = maximum / 2 + 1;
         let max_root = maximum.isqrt();
-        writeln!(imports, "use std::math::{checked};").unwrap();
-        writeln!(imports, "use std::math::{division};").unwrap();
         writeln!(imports, "use std::num::eq_{ty};").unwrap();
 
         for (operation, cases) in [
@@ -246,12 +242,12 @@ fn math_handles_unsigned_boundaries_in_native_builds() {
                 };
                 let (value, overflow) = match expected {
                     Some(expected) => (
-                        format!("if eq_{ty}(copy(value), {expected}{ty}) {{}} else {{ return {failure}u32; }}"),
+                        format!("if eq_{ty}(value, {expected}{ty}) {{}} else {{ return {failure}u32; }}"),
                         format!("return {failure}u32;"),
                     ),
                     None => (format!("return {failure}u32;"), String::new()),
                 };
-                writeln!(body, "    match {operation}_{ty}({arguments}) {{\n        {checked}::Value(value) {{ {value} }}\n        {checked}::Overflow {{ {overflow} }}\n    }}").unwrap();
+                writeln!(body, "    match {operation}_{ty}({arguments}) {{\n        .Value(value) {{ {value} }}\n        .Overflow {{ {overflow} }}\n    }}").unwrap();
             }
         }
 
@@ -267,14 +263,14 @@ fn math_handles_unsigned_boundaries_in_native_builds() {
                 let fail = format!("return {failure}u32;");
                 let value = result.map_or_else(
                     || fail.clone(),
-                    |v| format!("if eq_{ty}(copy(value), {v}{ty}) {{}} else {{ {fail} }}"),
+                    |v| format!("if eq_{ty}(value, {v}{ty}) {{}} else {{ {fail} }}"),
                 );
                 let zero = if b == 0 { "" } else { &fail };
-                writeln!(body, "    match {operation}_{ty}({a}{ty}, {b}{ty}) {{\n        {division}::Value(value) {{ {value} }}\n        {division}::DivisionByZero {{ {zero} }}\n        {division}::UnexpectedRemainder {{ {fail} }}\n    }}").unwrap();
+                writeln!(body, "    match {operation}_{ty}({a}{ty}, {b}{ty}) {{\n        .Value(value) {{ {value} }}\n        .DivisionByZero {{ {zero} }}\n        .UnexpectedRemainder {{ {fail} }}\n    }}").unwrap();
             }
         }
         failure += 1;
-        writeln!(body, "    match div_exact_{ty}(5{ty}, 2{ty}) {{\n        {division}::Value(value) {{ return {failure}u32; }}\n        {division}::DivisionByZero {{ return {failure}u32; }}\n        {division}::UnexpectedRemainder {{}}\n    }}").unwrap();
+        writeln!(body, "    match div_exact_{ty}(5{ty}, 2{ty}) {{\n        .Value(value) {{ return {failure}u32; }}\n        .DivisionByZero {{ return {failure}u32; }}\n        .UnexpectedRemainder {{}}\n    }}").unwrap();
     }
     assert!(failure < 256);
     body.push_str("    return 0u32;\n}\n");

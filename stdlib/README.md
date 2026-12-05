@@ -40,8 +40,8 @@ use std::math::powi_u32;
 
 fn main() -> u32 {
     match powi_u32(2u32, 5u32) {
-        CheckedU32::Value(result) { return copy(result); }
-        CheckedU32::Overflow { return 1u32; }
+        .Value(result) { return result; }
+        .Overflow { return 1u32; }
     }
 }
 ```

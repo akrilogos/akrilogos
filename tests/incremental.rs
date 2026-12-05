@@ -106,7 +106,7 @@ fn primitive() -> u32 { return 1u32; }
 
     project.write(
         "helper.ak",
-        &helper.replace("return primitive();", "return copy(value);"),
+        &helper.replace("return primitive();", "return value;"),
     );
     let (edited, cache) = project.compile(CompileMode::Executable);
     assert_eq!(cache.stats(), &stats(2, 4, 3));
@@ -130,9 +130,9 @@ use helper::Result;
 fn main() -> u32 {
     $padding
     let result: Result = get();
-    match copy(result) {
-        Result::A(value) { return copy(value); }
-        Result::B { return 0u32; }
+    match result {
+        .A(value) { return value; }
+        .B { return 0u32; }
     }
 }
 fn unrelated() -> u32 { return 3u32; }
@@ -222,9 +222,9 @@ fn shifted_module_function_and_enum_indices_keep_cached_tasks() {
     let main = "mod helper;\nuse helper::answer;\nfn main() -> u32 { return answer(); }";
     let helper = format!(
         "pub fn answer() -> u32 {{ {} let choice: Choice = Choice::Yes(12u32); \
-         match copy(choice) {{ Choice::Yes(value) {{ return primitive(copy(value)); }} }} }}\n\
+         match choice {{ .Yes(value) {{ return primitive(value); }} }} }}\n\
          enum Choice {{ Yes(u32) }}\n\
-         fn primitive(value: u32) -> u32 {{ return copy(value); }}",
+         fn primitive(value: u32) -> u32 {{ return value; }}",
         heavy_body()
     );
     project.write("main.ak", main);

@@ -37,11 +37,11 @@ use std::num::eq_u32;
 
 fn status(result: CryptoResult) -> u32 {
     match result {
-        CryptoResult::Complete { return 0u32; }
-        CryptoResult::OutOfBounds { return 1u32; }
-        CryptoResult::LimitExceeded { return 2u32; }
-        CryptoResult::AllocationFailed { return 3u32; }
-        CryptoResult::BackendError { return 4u32; }
+        .Complete { return 0u32; }
+        .OutOfBounds { return 1u32; }
+        .LimitExceeded { return 2u32; }
+        .AllocationFailed { return 3u32; }
+        .BackendError { return 4u32; }
     }
 }
 
@@ -51,10 +51,10 @@ fn run['a, 'o](allocator: &'a Allocator, output: &'o Stdout) -> u32 effects(allo
     var result = 0u32;
     region 'r {
         match append_str['r, 'a](borrow_mut['r](input), allocator, "[abc]key") {
-            AppendBytes::Complete {}
-            AppendBytes::OutOfBounds { result = 1u32; }
-            AppendBytes::LimitExceeded { result = 2u32; }
-            AppendBytes::AllocationFailed { result = 3u32; }
+            .Complete {}
+            .OutOfBounds { result = 1u32; }
+            .LimitExceeded { result = 2u32; }
+            .AllocationFailed { result = 3u32; }
         }
     }
     region 'r {
@@ -86,29 +86,29 @@ fn run['a, 'o](allocator: &'a Allocator, output: &'o Stdout) -> u32 effects(allo
         let bytes = borrow['r](buffer);
         let source = borrow['r](input);
         match timing_safe_equal['r, 'r](bytes, 0u32, bytes, 0u32, 32u32) {
-            ByteRangeComparison::Equal {}
-            ByteRangeComparison::NotEqual { result = 11u32; }
-            ByteRangeComparison::OutOfBounds { result = 12u32; }
+            .Equal {}
+            .NotEqual { result = 11u32; }
+            .OutOfBounds { result = 12u32; }
         }
         match timing_safe_equal['r, 'r](bytes, 0u32, source, 1u32, 3u32) {
-            ByteRangeComparison::Equal { result = 13u32; }
-            ByteRangeComparison::NotEqual {}
-            ByteRangeComparison::OutOfBounds { result = 14u32; }
+            .Equal { result = 13u32; }
+            .NotEqual {}
+            .OutOfBounds { result = 14u32; }
         }
         match timing_safe_equal['r, 'r](source, 9u32, bytes, 0u32, 0u32) {
-            ByteRangeComparison::Equal { result = 15u32; }
-            ByteRangeComparison::NotEqual { result = 16u32; }
-            ByteRangeComparison::OutOfBounds {}
+            .Equal { result = 15u32; }
+            .NotEqual { result = 16u32; }
+            .OutOfBounds {}
         }
         match write_output_bytes['o, 'r](output, bytes, 0u32, byte_len['r](bytes)) {
-            WriteBytes::Complete {}
-            WriteBytes::ShortWrite(count) { result = 17u32; }
-            WriteBytes::OutOfBounds { result = 18u32; }
+            .Complete {}
+            .ShortWrite(count) { result = 17u32; }
+            .OutOfBounds { result = 18u32; }
         }
     }
     release_byte_buffer(move(buffer));
     release_byte_buffer(move(input));
-    return copy(result);
+    return result;
 }
 
 fn main(output: own Stdout) -> u32 effects(allocate, block, foreign, io, nondeterministic, release) {
@@ -119,7 +119,7 @@ fn main(output: own Stdout) -> u32 effects(allocate, block, foreign, io, nondete
     }
     release_allocator(move(allocator));
     release_stdout(move(output));
-    return copy(result);
+    return result;
 }
 "#,
     )

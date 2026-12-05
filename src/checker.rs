@@ -797,6 +797,7 @@ impl FunctionCheck<'_> {
         reachable: bool,
     ) -> Flow {
         let decl = self.functions.enums[id];
+        let ty = &decl.name;
         let mut seen = BTreeSet::new();
         let mut flow = Flow::default();
         for arm in arms {
@@ -804,22 +805,6 @@ impl FunctionCheck<'_> {
             let mut branch = env.clone();
             for pattern in &arm.patterns {
                 let pattern_span = if grouped { pattern.span } else { arm.span };
-                let ty = match &pattern.qualifier {
-                    MatchQualifier::Inferred => &decl.name,
-                    MatchQualifier::Explicit(ty)
-                        if self.functions.find_enum(self.function.span.file, ty) == Some(id) =>
-                    {
-                        ty
-                    }
-                    _ => {
-                        self.error(
-                            pattern_span,
-                            "T004",
-                            format!("expected a variant of `{}`", decl.name),
-                        );
-                        continue;
-                    }
-                };
                 let Some(variant) = decl
                     .variants
                     .iter()
@@ -926,12 +911,8 @@ impl FunctionCheck<'_> {
                 self.error(arm.span, "T004", "split arms require a single pattern");
                 continue;
             };
-            match (
-                &pattern.qualifier,
-                pattern.variant.as_str(),
-                pattern.bindings.as_deref(),
-            ) {
-                (MatchQualifier::Bare, "Split", Some([left, right])) if left != right => {
+            match (pattern.variant.as_str(), pattern.bindings.as_deref()) {
+                ("Split", Some([left, right])) if left != right => {
                     if let Some(source) = &source {
                         // The split consumes one permission and partitions it. Both
                         // children keep the root loan, including when a range is empty.
@@ -957,12 +938,12 @@ impl FunctionCheck<'_> {
                         branch.depth -= 1;
                     }
                 }
-                (MatchQualifier::Bare, "OutOfBounds", None) => {}
+                ("OutOfBounds", None) => {}
                 _ => {
                     self.error(
                         arm.span,
                         "T004",
-                        "expected `Split(left, right)` or `OutOfBounds`",
+                        "expected `.Split(left, right)` or `.OutOfBounds`",
                     );
                     continue;
                 }

@@ -21,10 +21,10 @@ pub fn write_three['r](first: &'r mut [u8], second: &'r mut [u8], third: &'r mut
         return false;
     }
     match load_byte(third, 0u32) {
-        ByteLoad::Byte(value) {
-            return eq_u8(copy(value), 33u8);
+        .Byte(value) {
+            return eq_u8(value, 33u8);
         }
-        ByteLoad::OutOfBounds {
+        .OutOfBounds {
             return false;
         }
     }
@@ -38,10 +38,10 @@ pub fn empty['r](view: &'r mut [u8]) -> bool {
         return false;
     } else {}
     match load_byte(view, 0u32) {
-        ByteLoad::Byte(value) {
+        .Byte(value) {
             return false;
         }
-        ByteLoad::OutOfBounds {
+        .OutOfBounds {
             return true;
         }
     }
@@ -53,7 +53,7 @@ fn index['r](flag: &'r mut u32) -> u32 {
 }
 
 fn value['r](flag: &'r mut u32) -> u8 {
-    if eq_u32(copy(*flag), 1u32) {
+    if eq_u32(*flag, 1u32) {
         *flag = 2u32;
     } else {
         *flag = 3u32;
@@ -68,14 +68,14 @@ pub fn check_bounds['r](view: &'r mut [u8]) -> bool {
             return false;
         } else {}
     }
-    if eq_u32(copy(flag), 2u32) {} else {
+    if eq_u32(flag, 2u32) {} else {
         return false;
     }
     match load_byte(view, view_len(view)) {
-        ByteLoad::Byte(byte) {
+        .Byte(byte) {
             return false;
         }
-        ByteLoad::OutOfBounds {
+        .OutOfBounds {
             return true;
         }
     }

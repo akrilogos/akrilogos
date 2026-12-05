@@ -36,11 +36,11 @@ fn write_first_bytes['r](left: &'r mut [u8], right: &'r mut [u8]) -> bool {
 }
 
 fn write_split['r](view: &'r mut [u8], at: u32) -> bool {
-    match split_bytes_mut(move(view), copy(at)) {
-        Split(left, right) {
+    match split_bytes_mut(move(view), at) {
+        .Split(left, right) {
             return write_first_bytes['r](move(left), move(right));
         }
-        OutOfBounds {
+        .OutOfBounds {
             return false;
         }
     }
@@ -50,9 +50,9 @@ fn write_and_release(input: own ByteBuffer, at: u32) -> bool effects(foreign, re
     var buffer: own ByteBuffer = move(input);
     region 'bytes {
         let view: &'bytes mut [u8] = view_bytes_mut['bytes](borrow_mut['bytes](buffer));
-        let written: bool = write_split['bytes](move(view), copy(at));
+        let written: bool = write_split['bytes](move(view), at);
         release_byte_buffer(move(buffer));
-        return copy(written);
+        return written;
     }
 }
 ```

@@ -5,10 +5,10 @@ use std::num::wrapping_add_u32;
 // The benchmark adapter calls the first emitted function as @ak.0.
 fn add_halves['r](view: &'r mut [u8], at: u32) -> bool {
     match split_bytes_mut(move(view), at) {
-        OutOfBounds {
+        .OutOfBounds {
             return false;
         }
-        Split(left, right) {
+        .Split(left, right) {
             let length = view_len(left);
             if eq_u32(length, view_len(right)) {} else {
                 return false;

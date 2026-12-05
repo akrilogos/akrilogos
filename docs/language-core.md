@@ -6,7 +6,7 @@ Functions, types, value bindings, and lifetimes resolve in their respective name
 
 An expression's type must match the type of its declaration, assignment target, parameter, or return value, as applicable. Literals carry their own types. All local declarations specify a type. Function parameters and `let` bindings cannot be reassigned, while `var` bindings can. Arguments are evaluated from left to right. Assignment evaluates the right-hand side before writing to the left-hand side. Every path that can exit a function must explicitly return a value matching its signature. Static type or control flow mismatches cause rejection. [Core syntax](syntax.md) · [Rule IDs](verification.md#diagnostic-contract)
 
-Plain types include `unit`, `bool`, unsigned integers, and the IEEE 754 floating-point types `f32` and `f64`. The compilation environment can supply fixed versions of primitives and named types. Library interfaces declare resource types and their consumption contracts. Plain scalars, other copyable values, and shared references can be read by name or with `copy(place)`. A copied reference preserves its permissions and lifetime. Named operations implement arithmetic, conversions, and comparisons. Each operation defines its inputs, outputs, and failure semantics.
+Plain types include `unit`, `bool`, unsigned integers, and the IEEE 754 floating-point types `f32` and `f64`. The compilation environment can supply fixed versions of primitives and named types. Library interfaces declare resource types and their consumption contracts. Plain scalars, other copyable values, and shared references can be read by name. A copied reference preserves its permissions and lifetime. Named operations implement arithmetic, conversions, and comparisons. Each operation defines its inputs, outputs, and failure semantics.
 
 A string literal has type `Str` and refers to immutable UTF-8 bytes stored for the lifetime of the program. Evaluating it requires no effects or runtime allocation. A `Str` value can be bound, copied, borrowed, passed to a function, or returned. Its length counts bytes, including any embedded NUL bytes.
 
@@ -57,7 +57,7 @@ fn replace_buffer(old: own Buffer, replacement: own Buffer) -> own Buffer effect
 `&'r T` is a read-only borrow, and `&'r mut T` is an exclusive mutable borrow. `region 'r { … }` introduces an explicit lexical lifetime. Use `borrow['r](binding)` or `borrow_mut['r](binding)` to create a borrow. The `binding` must be initialized when borrowed, must be declared before entering the region, and must have storage that spans the entire region. Plain values and the payloads of owned resources can be borrowed. The reference type specifies the lifetime and target type. Mutable borrowing requires the source binding to be declared with `var`. Reborrowing from reference parameters or other references is an extension.
 
 - An object can have multiple simultaneous shared borrows or at most one exclusive borrow. While a shared borrow is active, shared permissions allow reads. Overwriting, moving, or releasing the object through another path is forbidden. While an exclusive borrow is active, only the exclusive reference can access the target. Conflicts trigger `B002`.
-- `copy(*ref)` explicitly reads the borrowed target, and `*ref = expr` explicitly writes it. Both operations require a plain, copyable target type. Writing also requires exclusive permission. `*ref` cannot transfer a resource payload. An exclusive reference can be transferred within the same lifetime with `move(ref)`, which clears the original binding. Using the cleared exclusive reference again triggers `B002`. In the initial version, an exclusive reference binding is initialized only once.
+- `*ref` explicitly reads the borrowed target, and `*ref = expr` explicitly writes it. Both operations require a plain, copyable target type. Writing also requires exclusive permission. `*ref` cannot transfer a resource payload. An exclusive reference can be transferred within the same lifetime with `move(ref)`, which clears the original binding. Using the cleared exclusive reference again triggers `B002`. In the initial version, an exclusive reference binding is initialized only once.
 - A reference created in a local region can only be stored in a binding declared in that region or passed to a function that accepts the same lifetime argument. References with a parameter lifetime can be stored in bindings local to the current call. Reference origins and lifetimes must be verifiable. Missing lifetimes, references that outlive their scope, and unsupported escapes trigger `B001`.
 - A borrow starts when the creation operation runs. The region bounds its lifetime, and its permissions end earlier when no remaining control flow path may use a reference to that borrow. Copies, moves, and references returned through `from` carry the borrow with them. Reference arguments remain in use through the call, including while subsequent arguments are evaluated. The checker merges possible origins at joins and accounts for later loop iterations. Each reentry into a region inside a loop has independent borrow state. Borrowing across concurrency boundaries is an extension.
 
@@ -65,13 +65,13 @@ Every reference in a function signature specifies a declared lifetime parameter.
 
 ```ak
 fn retain['r](value: &'r u32) -> &'r u32 from(value) {
-    return copy(value);
+    return value;
 }
 
 fn read_retained(value: u32) -> u32 {
     region 'read {
         let view: &'read u32 = retain['read](borrow['read](value));
-        return copy(*view);
+        return *view;
     }
 }
 ```

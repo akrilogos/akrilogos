@@ -1,5 +1,5 @@
 fn identity[T: Copy](value: T) -> T {
-    return copy(value);
+    return value;
 }
 
 fn main() -> u32 {

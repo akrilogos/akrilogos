@@ -41,90 +41,90 @@ use std::unicode::utf8_next;
 use std::unicode::utf8_validate;
 
 fn inspect['b](buffer: &'b ByteBuffer) -> u32 effects(foreign) {
-    let len: u32 = byte_len['b](copy(buffer));
-    match utf8_validate['b](copy(buffer), copy(len), 0u32) {
-        ValidateUtf8::Valid {}
-        ValidateUtf8::InvalidUtf8(index) { return 200u32; }
-        ValidateUtf8::OutOfBounds { return 201u32; }
+    let len: u32 = byte_len['b](buffer);
+    match utf8_validate['b](buffer, len, 0u32) {
+        .Valid {}
+        .InvalidUtf8(index) { return 200u32; }
+        .OutOfBounds { return 201u32; }
     }
-    match utf8_count['b](copy(buffer), copy(len), 1u32) {
-        CountUtf8::OutOfBounds {}
-        CountUtf8::Count(size) { return 202u32; }
-        CountUtf8::InvalidUtf8(index) { return 203u32; }
+    match utf8_count['b](buffer, len, 1u32) {
+        .OutOfBounds {}
+        .Count(size) { return 202u32; }
+        .InvalidUtf8(index) { return 203u32; }
     }
-    let count: u32 = wrapping_sub_u32(copy(len), 1u32);
-    match utf8_count['b](copy(buffer), 1u32, copy(count)) {
-        CountUtf8::Count(size) {
-            match utf8_validate['b](copy(buffer), 1u32, copy(count)) {
-                ValidateUtf8::Valid { return copy(size); }
-                ValidateUtf8::InvalidUtf8(index) { return 204u32; }
-                ValidateUtf8::OutOfBounds { return 205u32; }
+    let count: u32 = wrapping_sub_u32(len, 1u32);
+    match utf8_count['b](buffer, 1u32, count) {
+        .Count(size) {
+            match utf8_validate['b](buffer, 1u32, count) {
+                .Valid { return size; }
+                .InvalidUtf8(index) { return 204u32; }
+                .OutOfBounds { return 205u32; }
             }
         }
-        CountUtf8::InvalidUtf8(index) {
-            match utf8_validate['b](copy(buffer), 1u32, copy(count)) {
-                ValidateUtf8::Valid { return 206u32; }
-                ValidateUtf8::InvalidUtf8(other) {
-                    if eq_u32(copy(index), copy(other)) {
-                        return wrapping_add_u32(copy(index), 100u32);
+        .InvalidUtf8(index) {
+            match utf8_validate['b](buffer, 1u32, count) {
+                .Valid { return 206u32; }
+                .InvalidUtf8(other) {
+                    if eq_u32(index, other) {
+                        return wrapping_add_u32(index, 100u32);
                     } else { return 207u32; }
                 }
-                ValidateUtf8::OutOfBounds { return 208u32; }
+                .OutOfBounds { return 208u32; }
             }
         }
-        CountUtf8::OutOfBounds { return 209u32; }
+        .OutOfBounds { return 209u32; }
     }
 }
 
 fn inspect_next['b](buffer: &'b ByteBuffer) -> u32 effects(foreign) {
-    let end: u32 = byte_len['b](copy(buffer));
+    let end: u32 = byte_len['b](buffer);
     var cursor: u32 = 1u32;
     var count: u32 = 0u32;
     loop {
-        let previous: u32 = copy(cursor);
+        let previous: u32 = cursor;
         var step: NextUtf8 = NextUtf8::End;
         region 'step {
-            step = utf8_next['b, 'step](copy(buffer), borrow_mut['step](cursor), copy(end));
+            step = utf8_next['b, 'step](buffer, borrow_mut['step](cursor), end);
         }
-        match copy(step) {
-            NextUtf8::Codepoint(value) {}
-            NextUtf8::End {
-                if eq_u32(copy(cursor), copy(previous)) { return copy(count); } else { return 237u32; }
+        match step {
+            .Codepoint(value) {}
+            .End {
+                if eq_u32(cursor, previous) { return count; } else { return 237u32; }
             }
-            NextUtf8::InvalidUtf8(index) {
-                if eq_u32(copy(index), copy(previous)) {} else { return 220u32; }
-                if eq_u32(copy(cursor), copy(previous)) {
-                    return wrapping_add_u32(copy(index), 100u32);
+            .InvalidUtf8(index) {
+                if eq_u32(index, previous) {} else { return 220u32; }
+                if eq_u32(cursor, previous) {
+                    return wrapping_add_u32(index, 100u32);
                 } else { return 238u32; }
             }
-            NextUtf8::OutOfBounds { return 221u32; }
+            .OutOfBounds { return 221u32; }
         }
-        count = wrapping_add_u32(copy(count), 1u32);
-        if eq_u32(copy(cursor), copy(previous)) { return 222u32; } else {}
+        count = wrapping_add_u32(count, 1u32);
+        if eq_u32(cursor, previous) { return 222u32; } else {}
     }
 }
 
 fn check_decoded['b](buffer: &'b ByteBuffer) -> u32 effects(foreign) {
-    let end: u32 = byte_len['b](copy(buffer));
+    let end: u32 = byte_len['b](buffer);
     var cursor: u32 = 0u32;
     DECODE
     region 'end {
-        match utf8_next['b, 'end](copy(buffer), borrow_mut['end](cursor), copy(end)) {
-            NextUtf8::Codepoint(value) { return 224u32; }
-            NextUtf8::End {}
-            NextUtf8::InvalidUtf8(index) { return 225u32; }
-            NextUtf8::OutOfBounds { return 226u32; }
+        match utf8_next['b, 'end](buffer, borrow_mut['end](cursor), end) {
+            .Codepoint(value) { return 224u32; }
+            .End {}
+            .InvalidUtf8(index) { return 225u32; }
+            .OutOfBounds { return 226u32; }
         }
     }
     region 'bounds {
-        match utf8_next['b, 'bounds](copy(buffer), borrow_mut['bounds](cursor), 4294967295u32) {
-            NextUtf8::Codepoint(value) { return 227u32; }
-            NextUtf8::End { return 228u32; }
-            NextUtf8::InvalidUtf8(index) { return 229u32; }
-            NextUtf8::OutOfBounds {}
+        match utf8_next['b, 'bounds](buffer, borrow_mut['bounds](cursor), 4294967295u32) {
+            .Codepoint(value) { return 227u32; }
+            .End { return 228u32; }
+            .InvalidUtf8(index) { return 229u32; }
+            .OutOfBounds {}
         }
     }
-    if eq_u32(copy(cursor), copy(end)) { return 0u32; } else { return 230u32; }
+    if eq_u32(cursor, end) { return 0u32; } else { return 230u32; }
 }
 
 fn main(input: own Stdin, output: own Stdout) -> u32 effects(allocate, block, foreign, io, nondeterministic, release) {
@@ -133,41 +133,41 @@ fn main(input: own Stdin, output: own Stdout) -> u32 effects(allocate, block, fo
     var status: u32 = 0u32;
     region 'read {
         match read_to_end['read, 'read, 'read](borrow['read](input), borrow_mut['read](buffer), borrow['read](allocator), 100u32) {
-            ReadToEnd::Complete {}
-            ReadToEnd::IoError { status = 210u32; }
-            ReadToEnd::LimitExceeded { status = 211u32; }
-            ReadToEnd::AllocationFailed { status = 212u32; }
+            .Complete {}
+            .IoError { status = 210u32; }
+            .LimitExceeded { status = 211u32; }
+            .AllocationFailed { status = 212u32; }
         }
     }
-    if eq_u32(copy(status), 0u32) {
+    if eq_u32(status, 0u32) {
         region 'r {
             let bytes: &'r ByteBuffer = borrow['r](buffer);
-            status = inspect['r](copy(bytes));
-            if eq_u32(inspect_next['r](copy(bytes)), copy(status)) {} else { status = 231u32; }
+            status = inspect['r](bytes);
+            if eq_u32(inspect_next['r](bytes), status) {} else { status = 231u32; }
         }
     } else {}
     var encoded: own ByteBuffer = empty_byte_buffer();
     ENCODE
     region 'decode {
         let decoded: u32 = check_decoded['decode](borrow['decode](encoded));
-        if eq_u32(copy(decoded), 0u32) {} else { status = copy(decoded); }
+        if eq_u32(decoded, 0u32) {} else { status = decoded; }
     }
     region 'write {
         let bytes: &'write ByteBuffer = borrow['write](encoded);
         let out: &'write Stdout = borrow['write](output);
-        match write_output_bytes['write, 'write](copy(out), copy(bytes), 0u32, byte_len['write](copy(bytes))) {
-            WriteBytes::Complete {}
-            WriteBytes::ShortWrite(count) { status = 217u32; }
-            WriteBytes::OutOfBounds { status = 218u32; }
+        match write_output_bytes['write, 'write](out, bytes, 0u32, byte_len['write](bytes)) {
+            .Complete {}
+            .ShortWrite(count) { status = 217u32; }
+            .OutOfBounds { status = 218u32; }
         }
-        if flush_output['write](copy(out)) {} else { status = 219u32; }
+        if flush_output['write](out) {} else { status = 219u32; }
     }
     release_byte_buffer(move(buffer));
     release_byte_buffer(move(encoded));
     release_allocator(move(allocator));
     release_stdin(move(input));
     release_stdout(move(output));
-    return copy(status);
+    return status;
 }
 "#;
     let points = [
@@ -201,10 +201,10 @@ fn main(input: own Stdin, output: own Stdout) -> u32 effects(allocate, block, fo
             encode,
             "region 'encode {{
                 match append_utf8['encode, 'encode](borrow_mut['encode](encoded), borrow['encode](allocator), {point}u32) {{
-                    AppendUtf8::Complete {{ {complete} }}
-                    AppendUtf8::InvalidCodepoint {{ {invalid} }}
-                    AppendUtf8::LimitExceeded {{ status = 215u32; }}
-                    AppendUtf8::AllocationFailed {{ status = 216u32; }}
+                    .Complete {{ {complete} }}
+                    .InvalidCodepoint {{ {invalid} }}
+                    .LimitExceeded {{ status = 215u32; }}
+                    .AllocationFailed {{ status = 216u32; }}
                 }}
             }}"
         )
@@ -219,16 +219,16 @@ fn main(input: own Stdin, output: own Stdout) -> u32 effects(allocate, block, fo
         writeln!(
             decode,
             "region 'step {{
-                match utf8_next['b, 'step](copy(buffer), borrow_mut['step](cursor), copy(end)) {{
-                    NextUtf8::Codepoint(value) {{
-                        if eq_u32(copy(value), {point}u32) {{}} else {{ return 232u32; }}
+                match utf8_next['b, 'step](buffer, borrow_mut['step](cursor), end) {{
+                    .Codepoint(value) {{
+                        if eq_u32(value, {point}u32) {{}} else {{ return 232u32; }}
                     }}
-                    NextUtf8::End {{ return 233u32; }}
-                    NextUtf8::InvalidUtf8(index) {{ return 234u32; }}
-                    NextUtf8::OutOfBounds {{ return 235u32; }}
+                    .End {{ return 233u32; }}
+                    .InvalidUtf8(index) {{ return 234u32; }}
+                    .OutOfBounds {{ return 235u32; }}
                 }}
             }}
-            if eq_u32(copy(cursor), {offset}u32) {{}} else {{ return 236u32; }}"
+            if eq_u32(cursor, {offset}u32) {{}} else {{ return 236u32; }}"
         )
         .unwrap();
     }

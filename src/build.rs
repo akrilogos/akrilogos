@@ -653,8 +653,8 @@ mod tests {
 fn main() -> u32 {
     var counter: u32 = 0u32;
     loop {
-        counter = add_wrapping_u32(copy(counter), 1u32);
-        if less_u32(copy(counter), 5u32) {
+        counter = add_wrapping_u32(counter, 1u32);
+        if less_u32(counter, 5u32) {
             continue;
         } else {
             break;
@@ -663,10 +663,10 @@ fn main() -> u32 {
     var previous: u32 = 0u32;
     region 'write {
         let view: &'write mut u32 = borrow_mut['write](counter);
-        previous = add_wrapping_u32(copy(*view), replace['write](move(view)));
+        previous = add_wrapping_u32(*view, replace['write](move(view)));
     }
     region 'read {
-        return add_wrapping_u32(copy(previous), read['read, u32](borrow['read](counter)));
+        return add_wrapping_u32(previous, read['read, u32](borrow['read](counter)));
     }
 }
 
@@ -676,15 +676,15 @@ fn replace['r](view: &'r mut u32) -> u32 {
 }
 
 fn step(comptime recurse: bool, comptime value: u32) -> u32 {
-    if copy(recurse) {
-        return step(comptime false, comptime copy(value));
+    if recurse {
+        return step(comptime false, comptime value);
     } else {
-        return add_wrapping_u32(copy(value), 4294967295u32);
+        return add_wrapping_u32(value, 4294967295u32);
     }
 }
 
 fn read['r, T: Copy](view: &'r T) -> T {
-    return copy(*view);
+    return *view;
 }
 "#;
 
@@ -785,7 +785,7 @@ fn mark['r](count: &'r mut u32) -> bool {
 
 fn score(tag: Tag) -> u32 {
     match tag {
-        .First, Tag::Second { return 20u32; }
+        .First, .Second { return 20u32; }
         .Other(value) { return value; }
     }
 }
@@ -935,13 +935,13 @@ fn main(output: own Stdout, error: own Stderr) -> u32 effects(block, foreign, io
     var reported: bool = false;
     region 'r {
         let borrowed: &'r Str = borrow['r](text);
-        printed = println_to['r](borrow['r](output), copy(*borrowed));
-        reported = println_error['r](borrow['r](error), copy(*borrowed));
+        printed = println_to['r](borrow['r](output), *borrowed);
+        reported = println_error['r](borrow['r](error), *borrowed);
     }
     release_stdout(move(output));
     release_stderr(move(error));
-    if copy(printed) {} else { return 1u32; }
-    if copy(reported) {} else { return 4u32; }
+    if printed {} else { return 1u32; }
+    if reported {} else { return 4u32; }
     if println("") {} else { return 2u32; }
     if println("c") {} else { return 3u32; }
     return 0u32;
@@ -990,7 +990,7 @@ fn main(output: own Stdout, error: own Stderr) -> u32 effects(block, foreign, io
         );
 
         let input = dir.0.join("source.ak");
-        let keywords = "pub extern unsafe fn enum mod use crate from effects comptime own mut unit let var if match else loop while break continue return region copy move borrow borrow_mut true false";
+        let keywords = "pub extern unsafe fn enum mod use crate from effects comptime own mut unit let var if match else loop while break continue return region move borrow borrow_mut true false";
         let lifetime_keywords = keywords
             .split_whitespace()
             .map(|word| format!("'{word} "))
@@ -1000,7 +1000,7 @@ fn main(output: own Stdout, error: own Stderr) -> u32 effects(block, foreign, io
             "0b1010_0101u8 0o755u16 0xDeAd_BeEfu32 9_999usize 0_0u8 0b102u8 0o9u8 ",
             "0xu8 0x_ffu8 0xff_u8 10__00u32 12_u32 -0xffu8 0Xffu8 1_0.5f32 ",
             "0f32 -0.0f64 1.25f64 -0.03e+2f32 12e-3f64 1E5f32 1.f64 1e-f32 -5u32 3f32x ",
-            "3usizeusize _ _r Upper9 borrow_mu borrow_mutated 'borrow_other 'ok '0 ",
+            "3usizeusize _ _r Upper9 copy 'copy borrow_mu borrow_mutated 'borrow_other 'ok '0 ",
             "( ) { } [ ] : ; , . .Byte = & * ! and or -> - > :: ::: \"c\" \"C\" / + \0 \x0b \x0c é 零 🦀\u{feff}",
         );
         let across_buffer_growth = format!("//{}\nnext 42u32", "🦀".repeat(3_000));
@@ -1133,7 +1133,7 @@ fn main(output: own Stdout, error: own Stderr) -> u32 effects(block, foreign, io
         .unwrap();
         fs::write(
             &root,
-            "mod child; use child::Status; use child::make; fn take(result: Status) -> u32 { match copy(result) { Status::Empty { return 1u32; } Status::Value(value) { return 0u32; } } } fn main() -> u32 { return take(make()); }",
+            "mod child; use child::Status; use child::make; fn take(result: Status) -> u32 { match result { .Empty { return 1u32; } .Value(value) { return 0u32; } } } fn main() -> u32 { return take(make()); }",
         )
         .unwrap();
         let project = akrilogos::Project::load(&root).unwrap();
@@ -1246,8 +1246,8 @@ fn main(output: own Stdout, error: own Stderr) -> u32 effects(block, foreign, io
         let root = dir.0.join("main.ak");
         let math = dir.0.join("math.ak");
         let caller = dir.0.join("caller.ak");
-        let math_source = "pub fn perform(value: u32) -> unit effects(io) { return unit; } pub fn forward['r](value: &'r u8) -> &'r u8 from(value) { return copy(value); } pub extern \"c\" fn native_status() -> u32 effects(foreign);";
-        let caller_source = "// 模块\nuse crate::math::perform; use crate::math::forward; fn run() -> unit { return perform(true); } fn invalid['r](left: &'r u8, right: &'r u8) -> &'r u8 from(left) { return forward['r](copy(right)); } fn incomplete() -> unit {} use crate::math::native_status; fn status() -> u32 effects(foreign) { return native_status(); }";
+        let math_source = "pub fn perform(value: u32) -> unit effects(io) { return unit; } pub fn forward['r](value: &'r u8) -> &'r u8 from(value) { return value; } pub extern \"c\" fn native_status() -> u32 effects(foreign);";
+        let caller_source = "// 模块\nuse crate::math::perform; use crate::math::forward; fn run() -> unit { return perform(true); } fn invalid['r](left: &'r u8, right: &'r u8) -> &'r u8 from(left) { return forward['r](right); } fn incomplete() -> unit {} use crate::math::native_status; fn status() -> u32 effects(foreign) { return native_status(); }";
         fs::write(
             &root,
             "mod math; mod caller; fn main() -> unit { return unit; }",
@@ -1272,7 +1272,7 @@ fn main(output: own Stdout, error: own Stderr) -> u32 effects(block, foreign, io
         for (code, primary) in [
             ("E001", "perform(true)"),
             ("T001", "true"),
-            ("B001", "forward['r](copy(right))"),
+            ("B001", "forward['r](right)"),
             ("T003", "}"),
             ("C003", "native_status()"),
         ] {

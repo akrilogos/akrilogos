@@ -251,10 +251,6 @@ fn keyword['src](source: &'src ByteBuffer, start: u32, end: u32) -> bool effects
     if eq_u32(code, 38293579u32) {
         return true;
     }
-    // copy
-    if eq_u32(code, 848921u32) {
-        return true;
-    }
     // move
     if eq_u32(code, 3470725u32) {
         return true;
