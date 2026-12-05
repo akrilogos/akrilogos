@@ -521,7 +521,9 @@ fn float_integer_type(ty: IrType) -> Option<IrType> {
 fn collect_borrowed_names<'a>(block: &'a Block, names: &mut BTreeSet<&'a str>) {
     fn visit_expr<'a>(expr: &'a Expr, names: &mut BTreeSet<&'a str>) {
         match &expr.kind {
-            ExprKind::Unsafe(value) | ExprKind::Not(value) => visit_expr(value, names),
+            ExprKind::Unsafe(value) | ExprKind::Not(value) | ExprKind::IsVariant { value, .. } => {
+                visit_expr(value, names)
+            }
             ExprKind::Conditional {
                 condition, yes, no, ..
             } => {
@@ -529,7 +531,7 @@ fn collect_borrowed_names<'a>(block: &'a Block, names: &mut BTreeSet<&'a str>) {
                 visit_expr(yes, names);
                 visit_expr(no, names);
             }
-            ExprKind::Borrow { name, .. } => {
+            ExprKind::Borrow { name, .. } | ExprKind::TemporaryBorrow { name, .. } => {
                 names.insert(name);
             }
             ExprKind::Call { args, .. } => {
@@ -988,15 +990,7 @@ impl<'a, 'm> FunctionIr<'a, 'm> {
             unreachable!("checked match requires an enum")
         };
         let decl = self.module.functions.enums[id];
-        let tag = if value.ty == TAGGED_VALUE {
-            self.instruction(
-                "i32",
-                format_args!("extractvalue {TAGGED_VALUE} {}, 0", value.operand),
-            )
-            .operand
-        } else {
-            value.operand.clone()
-        };
+        let tag = self.enum_tag(&value);
         let invalid = self.fresh_label();
         let join = self.fresh_label();
         writeln!(self.body, "  switch i32 {tag}, label %bb{invalid} [").unwrap();
@@ -1035,6 +1029,18 @@ impl<'a, 'm> FunctionIr<'a, 'm> {
             self.label(join);
         }
         falls_through
+    }
+
+    fn enum_tag(&mut self, value: &Value) -> String {
+        if value.ty == TAGGED_VALUE {
+            self.instruction(
+                "i32",
+                format_args!("extractvalue {TAGGED_VALUE} {}, 0", value.operand),
+            )
+            .operand
+        } else {
+            value.operand.clone()
+        }
     }
 
     fn split_match(&mut self, args: &'a [Expr], arms: &'a [MatchArm]) -> bool {
@@ -1145,6 +1151,15 @@ impl<'a, 'm> FunctionIr<'a, 'm> {
                 let value = self.expr(value);
                 self.instruction("i1", format_args!("xor i1 {}, true", value.operand))
             }
+            ExprKind::IsVariant { value, variant, .. } => {
+                let value = self.expr(value);
+                let ValueKind::Enum(id) = value.kind else {
+                    unreachable!("checked variant test requires an enum")
+                };
+                let index = variant_index(self.module.functions.enums[id], variant);
+                let tag = self.enum_tag(&value);
+                self.instruction("i1", format_args!("icmp eq i32 {tag}, {index}"))
+            }
             ExprKind::Conditional {
                 condition, yes, no, ..
             } => {
@@ -1195,7 +1210,7 @@ impl<'a, 'm> FunctionIr<'a, 'm> {
             }
             ExprKind::Copy(Place { name, .. }) | ExprKind::Move(name) => self.read_local(name),
             ExprKind::ViewPlace(_) => unreachable!("view places are lowered by their operation"),
-            ExprKind::Borrow { name, .. } => {
+            ExprKind::Borrow { name, .. } | ExprKind::TemporaryBorrow { name, .. } => {
                 let local = self.binding(name);
                 Value::new("ptr", local.storage.address().to_owned())
                     .with_kind(ValueKind::Reference(local.ty))

@@ -350,6 +350,25 @@ fn checks_enum_construction_and_match_flow() {
 }
 
 #[test]
+fn checks_enum_variant_tests_and_formats_them() {
+    let enums = "enum Status { Empty, Value(u32) }";
+    accept(&format!(
+        "{enums} fn f(is: Status) -> bool {{ return !(is is .Empty) and is is .Value; }}"
+    ));
+    reject(
+        &format!("{enums} fn f(status: Status) -> bool {{ return status is .Missing; }}"),
+        "T004",
+        ".Missing",
+    );
+    reject("fn f() -> bool { return 1u32 is .Empty; }", "T004", "1u32");
+    let source = "fn f(x:Status)->bool{return !(x is.Value) or x is.Empty;}";
+    assert_eq!(
+        format_source(source).unwrap(),
+        "fn f(x: Status) -> bool {\n    return !(x is .Value) or x is .Empty;\n}\n",
+    );
+}
+
+#[test]
 fn infers_call_arguments_and_checks_conflicts() {
     accept(
         "fn id['r, T: Copy](value: &'r T) -> &'r T from(value) { return value; }
@@ -524,6 +543,57 @@ fn first(a: u8, b: u8) -> u8 { return a; }
     reject(&format!("{helpers} fn f() -> u8 {{ var x: u8 = 1u8; region 'r {{ let alias: &'r u8 = id['r](borrow['r](x)); x = 2u8; return *alias; }} }}"), "B002", "x");
     reject(&format!("{helpers} fn f() -> u8 {{ var x: u8 = 1u8; region 'r {{ return pair['r](id['r](borrow['r](x)), borrow_mut['r](x)); }} }}"), "B002", "borrow_mut['r](x)");
     accept(&format!("{helpers} fn f() -> u8 {{ var x: u8 = 1u8; region 'r {{ return first(read['r](borrow['r](x)), write['r](borrow_mut['r](x))); }} }}"));
+}
+
+#[test]
+fn bounds_temporary_borrows_to_the_receiving_call() {
+    let helpers = "
+fn read['r, T: Copy](value: &'r T) -> T { return *value; }
+fn write['r](value: &'r mut u8) -> u8 { *value = 2u8; return *value; }
+fn pair['r](a: &'r u8, b: &'r mut u8) -> u8 { *b = 2u8; return *a; }
+fn first(a: u8, b: u8) -> u8 { return a; }
+fn with_value['r](a: &'r u8, b: u8) -> u8 { return *a; }
+fn retain['r](value: &'r u8) -> &'r u8 from(value) { return value; }
+";
+    accept(&format!(
+        "{helpers} fn f() -> u8 {{
+            let a = 1u8;
+            var b = 0u8;
+            let n = pair(borrow(a), borrow_mut(b));
+            return first(read(borrow(b)), write(borrow_mut(b)));
+        }}"
+    ));
+    reject(
+        &format!(
+            "{helpers} fn f() -> u8 {{ var x = 1u8; return pair(borrow(x), borrow_mut(x)); }}"
+        ),
+        "B002",
+        "borrow_mut(x)",
+    );
+    reject(
+        &format!("{helpers} fn f() -> u8 {{ var x = 1u8; return with_value(borrow(x), write(borrow_mut(x))); }}"),
+        "B002",
+        "borrow_mut(x)",
+    );
+    reject(
+        &format!("{helpers} fn f() -> u8 {{ let x = 1u8; let invalid = borrow(x); return x; }}"),
+        "B001",
+        "borrow(x)",
+    );
+    reject(
+        &format!(
+            "{helpers} fn f() -> u8 {{ let x = 1u8; let invalid = retain(borrow(x)); return x; }}"
+        ),
+        "B001",
+        "retain(borrow(x))",
+    );
+    reject(
+        &format!(
+            "{helpers} fn f['a](a: &'a u8) -> u8 {{ var b = 1u8; return pair(a, borrow_mut(b)); }}"
+        ),
+        "B001",
+        "a",
+    );
 }
 
 #[test]

@@ -254,6 +254,15 @@ pub enum ExprKind {
         yes: Box<Expr>,
         no: Box<Expr>,
     },
+    TemporaryBorrow {
+        mutable: bool,
+        name: String,
+    },
+    IsVariant {
+        value: Box<Expr>,
+        variant: String,
+        variant_span: Span,
+    },
 }
 
 type FloatTypeName = &'static str;

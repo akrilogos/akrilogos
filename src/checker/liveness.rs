@@ -149,7 +149,9 @@ impl<'a> Liveness<'a> {
 
     fn expr(&mut self, expr: &'a Expr, live: &mut LiveBindings<'a>) {
         match &expr.kind {
-            ExprKind::Unsafe(value) | ExprKind::Not(value) => self.expr(value, live),
+            ExprKind::Unsafe(value) | ExprKind::Not(value) | ExprKind::IsVariant { value, .. } => {
+                self.expr(value, live)
+            }
             ExprKind::Conditional {
                 condition, yes, no, ..
             } => {
@@ -163,7 +165,10 @@ impl<'a> Liveness<'a> {
                 live.insert(&place.name, place.span);
                 self.record(place.span, live);
             }
-            ExprKind::Move(name) | ExprKind::Borrow { name, .. } | ExprKind::ViewPlace(name) => {
+            ExprKind::Move(name)
+            | ExprKind::Borrow { name, .. }
+            | ExprKind::TemporaryBorrow { name, .. }
+            | ExprKind::ViewPlace(name) => {
                 live.insert(name, expr.span);
                 self.record(expr.span, live);
             }

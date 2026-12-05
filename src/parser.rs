@@ -639,7 +639,7 @@ impl<'a> Parser<'a> {
         let start = self.span();
         let operand = |parser: &mut Self| {
             if conjunction {
-                parser.primary_expr()
+                parser.variant_test()
             } else {
                 parser.logical_expr(true)
             }
@@ -670,6 +670,26 @@ impl<'a> Parser<'a> {
             };
         }
         Some(left)
+    }
+
+    fn variant_test(&mut self) -> Option<Expr> {
+        let start = self.span();
+        let value = self.primary_expr()?;
+        if !matches!(self.peek(), TokenKind::Ident(name) if name == "is") {
+            return Some(value);
+        }
+        self.bump();
+        let variant_start = self.span();
+        self.symbol('.')?;
+        let variant = self.ident()?;
+        Some(Expr {
+            kind: ExprKind::IsVariant {
+                value: Box::new(value),
+                variant,
+                variant_span: self.since(variant_start),
+            },
+            span: self.since(start),
+        })
     }
 
     fn primary_expr(&mut self) -> Option<Expr> {
@@ -723,16 +743,23 @@ impl<'a> Parser<'a> {
             }
             TokenKind::Keyword("borrow" | "borrow_mut") => {
                 let mutable = *self.bump() == TokenKind::Keyword("borrow_mut");
-                self.symbol('[')?;
-                let lifetime = self.lifetime()?;
-                self.symbol(']')?;
+                let lifetime = if self.eat(TokenKind::Symbol('[')) {
+                    let lifetime = self.lifetime()?;
+                    self.symbol(']')?;
+                    Some(lifetime)
+                } else {
+                    None
+                };
                 self.symbol('(')?;
                 let name = self.ident()?;
                 self.symbol(')')?;
-                ExprKind::Borrow {
-                    mutable,
-                    lifetime,
-                    name,
+                match lifetime {
+                    Some(lifetime) => ExprKind::Borrow {
+                        mutable,
+                        lifetime,
+                        name,
+                    },
+                    None => ExprKind::TemporaryBorrow { mutable, name },
                 }
             }
             TokenKind::Ident(_) => {

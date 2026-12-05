@@ -25,7 +25,6 @@ fn seeks_buffered_files_and_rejects_pipe_seeks() {
     fs::write(
         directory.join("main.ak"),
         r#"
-use std::bytes::AppendBytes;
 use std::bytes::append_str;
 use std::bytes::byte_at;
 use std::bytes::clear_bytes;
@@ -34,9 +33,6 @@ use std::bytes::release_allocator;
 use std::bytes::release_byte_buffer;
 use std::bytes::system_allocator;
 use std::fs::FilePosition;
-use std::fs::OpenFile;
-use std::fs::SeekFile;
-use std::fs::WriteFileBytes;
 use std::fs::close_file;
 use std::fs::empty_file;
 use std::fs::file_position;
@@ -46,7 +42,6 @@ use std::fs::read_file_bytes;
 use std::fs::seek_file_from_end;
 use std::fs::seek_file_to;
 use std::fs::write_file_bytes;
-use std::io::ReadBytes;
 use std::num::eq_u32;
 use std::num::eq_u64;
 
@@ -60,67 +55,18 @@ fn positioned_at(result: FilePosition, offset: u64) -> bool {
     }
 }
 
-fn seek_status(result: SeekFile) -> u32 {
-    match result {
-        .Complete { return 0u32; }
-        .NotOpen { return 1u32; }
-        .NotSeekable { return 2u32; }
-        .OutOfRange { return 3u32; }
-        .IoError { return 4u32; }
-    }
-}
-
-fn file_opened(result: OpenFile) -> bool {
-    match result {
-        .Opened { return true; }
-        .AlreadyOpen { return false; }
-        .InvalidPath { return false; }
-        .NotFound { return false; }
-        .PermissionDenied { return false; }
-        .AllocationFailed { return false; }
-        .IoError { return false; }
-    }
-}
-
-fn write_complete(result: WriteFileBytes) -> bool {
-    match result {
-        .Complete { return true; }
-        .ShortWrite(count) { return false; }
-        .OutOfBounds { return false; }
-        .NotWritable { return false; }
-    }
-}
-
-fn read_status(result: ReadBytes) -> u32 {
-    match result {
-        .Complete { return 0u32; }
-        .Eof { return 1u32; }
-        .IoError { return 2u32; }
-        .LimitExceeded { return 3u32; }
-        .AllocationFailed { return 4u32; }
-    }
-}
-
 fn check_write['p, 'b](path: &'p ByteBuffer, data: &'b ByteBuffer) -> u32 effects(allocate, block, foreign, io, nondeterministic, release) {
     var file: own File = empty_file();
     var status: u32 = 0u32;
-    region 'f {
-        match file_position['f](borrow_mut['f](file)) {
-            .NotOpen {}
-            .Offset(offset) { status = 10u32; }
-            .NotSeekable { status = 10u32; }
-            .OutOfRange { status = 10u32; }
-            .IoError { status = 10u32; }
-        }
-    }
-    region 'f { if eq_u32(seek_status(seek_file_to['f](borrow_mut['f](file), 0u64)), 1u32) {} else { status = 11u32; } }
-    region 'f { if file_opened(open_write['f, 'p](borrow_mut['f](file), path)) {} else { status = 12u32; } }
-    region 'f { if write_complete(write_file_bytes['f, 'b](borrow_mut['f](file), data, 0u32, 4u32)) {} else { status = 13u32; } }
-    region 'f { if positioned_at(file_position['f](borrow_mut['f](file)), 4u64) {} else { status = 14u32; } }
-    region 'f { if eq_u32(seek_status(seek_file_to['f](borrow_mut['f](file), 1u64)), 0u32) {} else { status = 15u32; } }
-    region 'f { if write_complete(write_file_bytes['f, 'b](borrow_mut['f](file), data, 4u32, 1u32)) {} else { status = 16u32; } }
-    region 'f { if positioned_at(file_position['f](borrow_mut['f](file)), 2u64) {} else { status = 17u32; } }
-    if close_file(move(file)) {} else { status = 18u32; }
+    if !(file_position(borrow_mut(file)) is .NotOpen) { status = 10u32; }
+    if !(seek_file_to(borrow_mut(file), 0u64) is .NotOpen) { status = 11u32; }
+    if !(open_write(borrow_mut(file), path) is .Opened) { status = 12u32; }
+    if !(write_file_bytes(borrow_mut(file), data, 0u32, 4u32) is .Complete) { status = 13u32; }
+    if !positioned_at(file_position(borrow_mut(file)), 4u64) { status = 14u32; }
+    if !(seek_file_to(borrow_mut(file), 1u64) is .Complete) { status = 15u32; }
+    if !(write_file_bytes(borrow_mut(file), data, 4u32, 1u32) is .Complete) { status = 16u32; }
+    if !positioned_at(file_position(borrow_mut(file)), 2u64) { status = 17u32; }
+    if !close_file(move(file)) { status = 18u32; }
     return status;
 }
 
@@ -128,49 +74,32 @@ fn check_read['p, 'a](path: &'p ByteBuffer, allocator: &'a Allocator) -> u32 eff
     var file: own File = empty_file();
     var data: own ByteBuffer = empty_byte_buffer();
     var status: u32 = 0u32;
-    region 'f { if file_opened(open_read['f, 'p](borrow_mut['f](file), path)) {} else { status = 20u32; } }
-    region 'f { if eq_u32(read_status(read_file_bytes['f, 'f, 'a](borrow_mut['f](file), borrow_mut['f](data), allocator, 7u32)), 1u32) {} else { status = 21u32; } }
-    region 'f { if positioned_at(file_position['f](borrow_mut['f](file)), 4u64) {} else { status = 22u32; } }
-    region 'f { if eq_u32(seek_status(seek_file_to['f](borrow_mut['f](file), 4294967300u64)), 0u32) {} else { status = 23u32; } }
-    region 'f { if positioned_at(file_position['f](borrow_mut['f](file)), 4294967300u64) {} else { status = 24u32; } }
-    region 'f { if eq_u32(seek_status(seek_file_from_end['f](borrow_mut['f](file), 3u64)), 0u32) {} else { status = 25u32; } }
-    region 'f { if eq_u32(seek_status(seek_file_to['f](borrow_mut['f](file), 18446744073709551615u64)), 3u32) {} else { status = 26u32; } }
-    region 'f { if eq_u32(seek_status(seek_file_from_end['f](borrow_mut['f](file), 5u64)), 3u32) {} else { status = 27u32; } }
-    region 'f { if positioned_at(file_position['f](borrow_mut['f](file)), 1u64) {} else { status = 28u32; } }
-    region 'f { clear_bytes['f](borrow_mut['f](data)); }
-    region 'f { if eq_u32(read_status(read_file_bytes['f, 'f, 'a](borrow_mut['f](file), borrow_mut['f](data), allocator, 1u32)), 0u32) {} else { status = 29u32; } }
-    region 'f { if eq_u32(byte_at['f](borrow['f](data), 0u32), 88u32) {} else { status = 30u32; } }
-    region 'f { if positioned_at(file_position['f](borrow_mut['f](file)), 2u64) {} else { status = 31u32; } }
+    if !(open_read(borrow_mut(file), path) is .Opened) { status = 20u32; }
+    if !(read_file_bytes(borrow_mut(file), borrow_mut(data), allocator, 7u32) is .Eof) { status = 21u32; }
+    if !positioned_at(file_position(borrow_mut(file)), 4u64) { status = 22u32; }
+    if !(seek_file_to(borrow_mut(file), 4294967300u64) is .Complete) { status = 23u32; }
+    if !positioned_at(file_position(borrow_mut(file)), 4294967300u64) { status = 24u32; }
+    if !(seek_file_from_end(borrow_mut(file), 3u64) is .Complete) { status = 25u32; }
+    if !(seek_file_to(borrow_mut(file), 18446744073709551615u64) is .OutOfRange) { status = 26u32; }
+    if !(seek_file_from_end(borrow_mut(file), 5u64) is .OutOfRange) { status = 27u32; }
+    if !positioned_at(file_position(borrow_mut(file)), 1u64) { status = 28u32; }
+    clear_bytes(borrow_mut(data));
+    if !(read_file_bytes(borrow_mut(file), borrow_mut(data), allocator, 1u32) is .Complete) { status = 29u32; }
+    if !eq_u32(byte_at(borrow(data), 0u32), 88u32) { status = 30u32; }
+    if !positioned_at(file_position(borrow_mut(file)), 2u64) { status = 31u32; }
     release_byte_buffer(move(data));
-    if close_file(move(file)) {} else { status = 32u32; }
+    if !close_file(move(file)) { status = 32u32; }
     return status;
 }
 
 fn check_pipe['p](path: &'p ByteBuffer) -> u32 effects(allocate, block, foreign, io, nondeterministic, release) {
     var pipe: own File = empty_file();
     var status: u32 = 0u32;
-    region 'f { if file_opened(open_read['f, 'p](borrow_mut['f](pipe), path)) {} else { status = 40u32; } }
-    region 'f { if eq_u32(seek_status(seek_file_to['f](borrow_mut['f](pipe), 0u64)), 2u32) {} else { status = 41u32; } }
-    region 'f {
-        match file_position['f](borrow_mut['f](pipe)) {
-            .NotSeekable {}
-            .Offset(offset) { status = 42u32; }
-            .NotOpen { status = 42u32; }
-            .OutOfRange { status = 42u32; }
-            .IoError { status = 42u32; }
-        }
-    }
-    if close_file(move(pipe)) {} else { status = 43u32; }
+    if !(open_read(borrow_mut(pipe), path) is .Opened) { status = 40u32; }
+    if !(seek_file_to(borrow_mut(pipe), 0u64) is .NotSeekable) { status = 41u32; }
+    if !(file_position(borrow_mut(pipe)) is .NotSeekable) { status = 42u32; }
+    if !close_file(move(pipe)) { status = 43u32; }
     return status;
-}
-
-fn append['b, 'a](buffer: &'b mut ByteBuffer, allocator: &'a Allocator, text: Str) -> bool effects(allocate, foreign) {
-    match append_str['b, 'a](move(buffer), allocator, text) {
-        .Complete { return true; }
-        .OutOfBounds { return false; }
-        .LimitExceeded { return false; }
-        .AllocationFailed { return false; }
-    }
 }
 
 fn main() -> u32 effects(allocate, block, foreign, io, nondeterministic, release) {
@@ -178,23 +107,15 @@ fn main() -> u32 effects(allocate, block, foreign, io, nondeterministic, release
     var path: own ByteBuffer = empty_byte_buffer();
     var data: own ByteBuffer = empty_byte_buffer();
     var status: u32 = 0u32;
-    region 'b {
-        if append['b, 'b](borrow_mut['b](path), borrow['b](allocator), "data") {} else { status = 1u32; }
-        if append['b, 'b](borrow_mut['b](data), borrow['b](allocator), "abcdX") {} else { status = 2u32; }
+    if !(append_str(borrow_mut(path), borrow(allocator), "data") is .Complete) { status = 1u32; }
+    if !(append_str(borrow_mut(data), borrow(allocator), "abcdX") is .Complete) { status = 2u32; }
+    if eq_u32(status, 0u32) { status = check_write(borrow(path), borrow(data)); }
+    if eq_u32(status, 0u32) { status = check_read(borrow(path), borrow(allocator)); }
+    clear_bytes(borrow_mut(path));
+    if eq_u32(status, 0u32) and !(append_str(borrow_mut(path), borrow(allocator), "pipe") is .Complete) {
+        status = 3u32;
     }
-    region 'b {
-        if eq_u32(status, 0u32) { status = check_write['b, 'b](borrow['b](path), borrow['b](data)); } else {}
-        if eq_u32(status, 0u32) { status = check_read['b, 'b](borrow['b](path), borrow['b](allocator)); } else {}
-    }
-    region 'b { clear_bytes['b](borrow_mut['b](path)); }
-    region 'b {
-        if eq_u32(status, 0u32) {
-            if append['b, 'b](borrow_mut['b](path), borrow['b](allocator), "pipe") {} else { status = 3u32; }
-        } else {}
-    }
-    region 'b {
-        if eq_u32(status, 0u32) { status = check_pipe['b](borrow['b](path)); } else {}
-    }
+    if eq_u32(status, 0u32) { status = check_pipe(borrow(path)); }
     release_byte_buffer(move(data));
     release_byte_buffer(move(path));
     release_allocator(move(allocator));

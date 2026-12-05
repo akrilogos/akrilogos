@@ -49,12 +49,13 @@ if_stmt     = "if" expr block [ "else" ( block | if_stmt ) ] ;
 match_arm   = match_pattern block ;
 match_pattern = "." ident [ "(" ident { "," ident } [ "," ] ")" ] ;
 expr        = conjunction { "or" conjunction } ;
-conjunction = unary { "and" unary } ;
+conjunction = variant_test { "and" variant_test } ;
+variant_test = unary [ "is" "." ident ] ;
 unary       = "!" unary | primary ;
 primary     = "(" expr ")" | if_expr
             | place | "move" "(" ident ")"
             | "unsafe" "{" expr "}"
-            | ( "borrow" | "borrow_mut" ) "[" lifetime "]" "(" ident ")"
+            | ( "borrow" | "borrow_mut" ) [ "[" lifetime "]" ] "(" ident ")"
             | "&" ident
             | ident [ actuals ] "(" [ args ] ")"
             | "view_len" "(" ident [ "," ] ")" | "load_byte" "(" ident "," expr [ "," ] ")"
@@ -77,7 +78,11 @@ An `if` condition has type `bool`. Omitting `else` is equivalent to writing `els
 
 In value position, `if small { 64usize } else { 256usize }` evaluates the `bool` condition once and yields the result of the selected branch. An `else` branch is required, and both branches must produce the same type from `bool`, the unsigned integers, `f32`, and `f64`. Each branch contains one expression. A statement that begins with `if` uses the statement grammar.
 
-The Boolean operators bind in the order `!`, `and`, then `or`, from tightest to loosest. Use parentheses to group expressions. `and` and `or` associate to the left and evaluate their left operand first. `and` evaluates the right operand only when the left operand is true, and `or` evaluates it only when the left operand is false. Both operands must have type `bool`. The words `and` and `or` remain available as identifiers outside the operator position. The compiler checks the effects and tracks the ownership and borrows of each possible path. These forms also support compile-time evaluation when their operands are compile-time values.
+The expression `result is .Complete` evaluates `result` once and returns a `bool` indicating whether the enum value has that variant. A variant can carry a payload. Use `match` to bind the payload. Variant tests are runtime expressions. The word `is` remains available as an identifier outside the operator position.
+
+The operators bind in the order `!`, `is`, `and`, then `or`, from tightest to loosest. Use parentheses to group expressions, as in `!(result is .Complete)`. `and` and `or` associate to the left and evaluate their left operand first. `and` evaluates the right operand only when the left operand is true, and `or` evaluates it only when the left operand is false. Both operands must have type `bool`. The words `and` and `or` remain available as identifiers outside the operator position. The compiler checks the effects and tracks the ownership and borrows of each possible path. The Boolean operators also support compile-time evaluation when their operands are compile-time values.
+
+Use `borrow(binding)` or `borrow_mut(binding)` as a direct argument to a function with an inferred reference lifetime. The receiving call bounds the borrow. [Borrowing and lifetimes](language-core.md#borrowing-and-lifetimes)
 
 A `loop` starts by executing its body. A `while` evaluates its `bool` condition before each iteration, including the first. `while cond { ... }` is equivalent to `loop { if cond { ... } else { break; } }`. `break` exits the innermost loop. Both `continue` and reaching the end of the body start the next iteration, which rechecks the condition in a `while`.
 

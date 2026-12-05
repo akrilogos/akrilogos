@@ -112,6 +112,11 @@ enum StatementFlow {
     Branch(Flow),
 }
 
+enum BorrowLifetime<'a> {
+    Named(&'a str),
+    Temporary(&'a str),
+}
+
 fn plain(name: &str) -> Type {
     Type::Plain(name.into())
 }
@@ -1224,6 +1229,27 @@ impl FunctionCheck<'_> {
                         ..Value::new(plain("bool"))
                     })
             }
+            ExprKind::IsVariant {
+                value,
+                variant,
+                variant_span,
+            } => {
+                let info = self.expr(env, value, reachable)?;
+                let Type::Enum { id, .. } = info.ty else {
+                    self.error(value.span, "T004", "`is` requires an enum value");
+                    return None;
+                };
+                let decl = self.functions.enums[id];
+                if !decl.variants.iter().any(|item| item.name == *variant) {
+                    self.error(
+                        *variant_span,
+                        "T004",
+                        format!("unknown variant `{}::{variant}`", decl.name),
+                    );
+                    return None;
+                }
+                Some(Value::new(plain("bool")))
+            }
             ExprKind::Conditional {
                 logical,
                 condition,
@@ -1415,59 +1441,21 @@ impl FunctionCheck<'_> {
                 mutable,
                 lifetime,
                 name,
-            } => {
-                let binding = self.binding(env, name, span)?;
-                if !env
-                    .regions
-                    .get(lifetime)
-                    .is_some_and(|depth| binding.depth < *depth)
-                {
-                    self.error(
-                        span,
-                        "B001",
-                        "borrow requires a local region entered after the binding was declared",
-                    );
-                    return None;
-                }
-                let target = match &binding.ty {
-                    Type::Plain(name) if name == "ThreadEntry" => {
-                        self.error(span, "T001", "borrowing thread entries is unsupported");
-                        return None;
-                    }
-                    Type::Plain(name) => TypeName {
-                        name: name.clone(),
-                        args: Vec::new(),
-                    },
-                    Type::Own(name) => name.clone(),
-                    Type::Enum { .. } => {
-                        self.error(span, "T001", "borrowing enum values is unsupported");
-                        return None;
-                    }
-                    Type::Ref { .. } | Type::ByteView { .. } => {
-                        self.error(span, "B001", "reborrowing is unsupported");
-                        return None;
-                    }
-                };
-                if *mutable && !binding.mutable {
-                    self.error(span, "T001", "mutable borrow requires a `var` binding");
-                    return None;
-                }
-                if !self.access(env, &binding, name, span, *mutable, reachable) {
-                    return None;
-                }
-                let ty = Type::Ref {
-                    lifetime: lifetime.clone(),
-                    mutable: *mutable,
-                    target,
-                };
-                Some(Value {
-                    origins: BTreeSet::from([Origin::Local {
-                        loan: LoanId(span),
-                        binding: name.clone(),
-                        mutable: *mutable,
-                    }]),
-                    ..Value::new(ty)
-                })
+            } => self.borrow(
+                env,
+                name,
+                *mutable,
+                BorrowLifetime::Named(lifetime),
+                span,
+                reachable,
+            ),
+            ExprKind::TemporaryBorrow { .. } => {
+                self.error(
+                    span,
+                    "B001",
+                    "temporary borrow requires a call argument with an inferred lifetime",
+                );
+                None
             }
             ExprKind::Call { .. } => self.call(env, expr, reachable),
             ExprKind::ViewPlace(_) => unreachable!("view places are checked by their operation"),
@@ -1511,6 +1499,73 @@ impl FunctionCheck<'_> {
         }
     }
 
+    fn borrow(
+        &mut self,
+        env: &Env,
+        name: &str,
+        mutable: bool,
+        lifetime: BorrowLifetime<'_>,
+        span: Span,
+        reachable: bool,
+    ) -> Option<Value> {
+        let binding = self.binding(env, name, span)?;
+        let lifetime = match lifetime {
+            BorrowLifetime::Named(lifetime)
+                if !env
+                    .regions
+                    .get(lifetime)
+                    .is_some_and(|depth| binding.depth < *depth) =>
+            {
+                self.error(
+                    span,
+                    "B001",
+                    "borrow requires a local region entered after the binding was declared",
+                );
+                return None;
+            }
+            BorrowLifetime::Named(lifetime) | BorrowLifetime::Temporary(lifetime) => lifetime,
+        };
+        let target = match &binding.ty {
+            Type::Plain(name) if name == "ThreadEntry" => {
+                self.error(span, "T001", "borrowing thread entries is unsupported");
+                return None;
+            }
+            Type::Plain(name) => TypeName {
+                name: name.clone(),
+                args: Vec::new(),
+            },
+            Type::Own(name) => name.clone(),
+            Type::Enum { .. } => {
+                self.error(span, "T001", "borrowing enum values is unsupported");
+                return None;
+            }
+            Type::Ref { .. } | Type::ByteView { .. } => {
+                self.error(span, "B001", "reborrowing is unsupported");
+                return None;
+            }
+        };
+        if mutable && !binding.mutable {
+            self.error(span, "T001", "mutable borrow requires a `var` binding");
+            return None;
+        }
+        if !self.access(env, &binding, name, span, mutable, reachable) {
+            return None;
+        }
+        let ty = Type::Ref {
+            lifetime: lifetime.into(),
+            mutable,
+            target,
+        };
+        Some(Value {
+            origins: BTreeSet::from([Origin::Local {
+                loan: LoanId(span),
+                binding: name.into(),
+                mutable,
+            }]),
+            ..Value::new(ty)
+        })
+    }
+
     fn call(&mut self, env: &mut Env, expr: &Expr, reachable: bool) -> Option<Value> {
         let ExprKind::Call {
             name,
@@ -1538,6 +1593,7 @@ impl FunctionCheck<'_> {
         // Earlier argument values remain in use while later arguments evaluate.
         let enclosing_origins = env.operand_origins.clone();
         let mut values = Vec::with_capacity(args.len());
+        let mut temporary_lifetimes = BTreeMap::new();
         for (index, arg) in args.iter().enumerate() {
             let expected = if let (Some(conversion), [Actual::Type(ty)]) =
                 (conversion.as_ref(), actuals.as_slice())
@@ -1566,7 +1622,29 @@ impl FunctionCheck<'_> {
                     Some(plain(actual.unwrap_or(name)))
                 })
             };
-            let value = self.expr_expected(env, arg, reachable, expected.as_ref());
+            let value = if let ExprKind::TemporaryBorrow { mutable, name } = &arg.kind {
+                match callee.and_then(|callee| callee.params.get(index)) {
+                    Some(Param {
+                        ty: Type::Ref { lifetime, .. },
+                        ..
+                    }) if actuals.is_empty() => {
+                        let temporary = temporary_lifetimes
+                            .entry(lifetime.as_str())
+                            .or_insert_with(|| format!("@{token_offset}:{lifetime}"));
+                        self.borrow(
+                            env,
+                            name,
+                            *mutable,
+                            BorrowLifetime::Temporary(temporary),
+                            arg.span,
+                            reachable,
+                        )
+                    }
+                    _ => self.expr_expected(env, arg, reachable, expected.as_ref()),
+                }
+            } else {
+                self.expr_expected(env, arg, reachable, expected.as_ref())
+            };
             if let Some(value) = &value {
                 env.operand_origins.extend(
                     value
@@ -1649,7 +1727,11 @@ impl FunctionCheck<'_> {
             return None;
         }
         let mut types = BTreeMap::new();
-        let mut lifetimes = BTreeMap::new();
+        // A named reference cannot supply the lifetime of a temporary argument.
+        let mut lifetimes: BTreeMap<_, _> = temporary_lifetimes
+            .iter()
+            .map(|(&formal, lifetime)| (formal, lifetime.as_str()))
+            .collect();
         let inferring = actuals.is_empty() && !callee.formals.is_empty();
         if inferring {
             if values.iter().any(Option::is_none) {
@@ -1676,9 +1758,10 @@ impl FunctionCheck<'_> {
                     ),
                     Formal::Lifetime(name) => (
                         name.as_str(),
-                        lifetimes
-                            .get(name.as_str())
-                            .is_some_and(|lifetime| self.visible_lifetime(env, lifetime)),
+                        lifetimes.get(name.as_str()).is_some_and(|lifetime| {
+                            temporary_lifetimes.contains_key(name.as_str())
+                                || self.visible_lifetime(env, lifetime)
+                        }),
                     ),
                 };
                 if !inferred {
@@ -1705,6 +1788,18 @@ impl FunctionCheck<'_> {
                 }
             }
         }
+        if callee
+            .result
+            .lifetime()
+            .is_some_and(|name| temporary_lifetimes.contains_key(name))
+        {
+            self.error(
+                span,
+                "B001",
+                "a call cannot return a temporary borrow; use a named region",
+            );
+            return None;
+        }
         let mut valid = true;
         let mut origins = BTreeSet::new();
         for ((param, arg), value) in callee.params.iter().zip(args).zip(&values) {
@@ -1717,15 +1812,23 @@ impl FunctionCheck<'_> {
                 valid = false;
             }
             if let Some(info) = value {
-                valid &= self.require(
-                    info,
-                    &substitute(
-                        &self.functions.resolve_type(callee.span.file, &param.ty),
-                        &types,
-                        &lifetimes,
-                    ),
-                    arg.span,
+                let expected = substitute(
+                    &self.functions.resolve_type(callee.span.file, &param.ty),
+                    &types,
+                    &lifetimes,
                 );
+                if param
+                    .ty
+                    .lifetime()
+                    .is_some_and(|name| temporary_lifetimes.contains_key(name))
+                    && info.ty.lifetime() != expected.lifetime()
+                    && info.ty.lifetime().is_some()
+                {
+                    self.error(arg.span, "B001", "arguments sharing a lifetime with a temporary borrow must also be temporary borrows");
+                    valid = false;
+                } else {
+                    valid &= self.require(info, &expected, arg.span);
+                }
                 if callee.origins.contains(&param.name) {
                     origins.extend(info.origins.iter().cloned());
                 }
