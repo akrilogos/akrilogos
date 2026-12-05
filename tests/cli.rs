@@ -1140,14 +1140,14 @@ static uint64_t now(const struct ak_task_clock *clock) {
     (void)clock;
     return ticks;
 }
-static void wait(const struct ak_task_clock *clock, uint64_t deadline) {
+static void test_clock_wait(const struct ak_task_clock *clock, uint64_t deadline) {
     (void)clock;
     assert(deadline == 5000001);
     ++waits;
     ticks = deadline;
 }
 const struct ak_task_clock *ak_task_runtime_entry_clock(void) {
-    static const struct ak_task_clock clock = {now, wait};
+    static const struct ak_task_clock clock = {now, test_clock_wait};
     return &clock;
 }
 uint32_t test_counts(void) {
