@@ -104,7 +104,7 @@ jobs:
   release:
     name: Publish GitHub prerelease
     if: github.ref_type == 'tag'
-    needs: linux
+    needs: [macos, linux, linux-arm64]
     runs-on: ubuntu-26.04
     permissions:
       contents: write
@@ -121,6 +121,5 @@ jobs:
           cd dist
           sha256sum -c -- *.tar.gz.sha256
           gh release create "$GITHUB_REF_NAME" --repo "$GITHUB_REPOSITORY" \
-            --verify-tag --prerelease --latest=false --generate-notes \
-            --notes 'The compiler archive targets Linux x86-64 (GNU/glibc). Building Akrilogos executables requires Clang 15 or later on PATH and system linking tools.' \
+            --verify-tag --prerelease --latest=false --notes-from-tag \
             -- *.tar.gz *.tar.gz.sha256

@@ -17,6 +17,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/wait.h>
+#ifdef __APPLE__
+#include <xlocale.h>
+#endif
 
 FILE *ak_std_entry_stdin(void) {
     return stdin;
@@ -2986,7 +2989,7 @@ static uint32_t read_delimited(FILE *stream, ByteBuffer **slot, const Allocator 
         return IO_LIMIT;
     }
     for (;;) {
-        int byte = fgetc_unlocked(stream);
+        int byte = getc_unlocked(stream);
         if (byte == EOF) {
             return input_status(stream);
         }
