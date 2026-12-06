@@ -441,6 +441,28 @@ fn resolves_standard_imports_and_checks_their_contracts() {
             "use std::io::read_byte; fn main() -> u32 { return read_byte(); }",
             "E001",
         ),
+        (
+            r#"
+use std::crypto::MlKemAlgorithm;
+use std::crypto::PqcResult;
+use std::crypto::ml_kem_public_key;
+fn derive['d, 'a, 's](out: &'d mut ByteBuffer, allocator: &'a Allocator, seed: &'s ByteBuffer) -> PqcResult effects(allocate, foreign) {
+    return ml_kem_public_key(move(out), allocator, seed, 0, MlKemAlgorithm::MlKem768);
+}
+"#,
+            "effects of `ml_kem_public_key` exceed the caller's declared effects",
+        ),
+        (
+            r#"
+use std::crypto::MlKemAlgorithm;
+use std::crypto::PqcResult;
+use std::crypto::ml_kem_decapsulate;
+fn decapsulate['d, 'a, 'c, 's](out: &'d mut ByteBuffer, allocator: &'a Allocator, ciphertext: &'c ByteBuffer, seed: &'s ByteBuffer) -> PqcResult effects(allocate, foreign) {
+    return ml_kem_decapsulate(move(out), allocator, ciphertext, 0, seed, 0, MlKemAlgorithm::MlKem768);
+}
+"#,
+            "effects of `ml_kem_decapsulate` exceed the caller's declared effects",
+        ),
         ("use std::io::ak_std_read_byte;", "is private"),
         (
             "use std::missing::read_byte;",

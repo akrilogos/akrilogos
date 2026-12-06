@@ -294,6 +294,38 @@ Use `append_random` to generate a fresh 32-byte Ed25519 seed or X25519 private k
 
 These functions declare `effects(allocate, foreign)`. The functions with a destination return `CryptoResult` and preserve the destination's length and bytes on failure.
 
+### Post-quantum key encapsulation and signatures
+
+The post-quantum functions use an OpenSSL provider with the selected algorithm. The default provider in OpenSSL 3.5 and newer supplies all six parameter sets. An unavailable implementation returns `Unsupported`. [OpenSSL ML-KEM keys](https://docs.openssl.org/3.5/man7/EVP_PKEY-ML-KEM/) · [OpenSSL ML-DSA keys](https://docs.openssl.org/3.5/man7/EVP_PKEY-ML-DSA/)
+
+| Algorithm variant | Private seed bytes | Raw public key bytes | Raw ciphertext or signature bytes |
+| --- | ---: | ---: | ---: |
+| `MlKemAlgorithm::MlKem512` | 64 | 800 | 768 |
+| `MlKemAlgorithm::MlKem768` | 64 | 1184 | 1088 |
+| `MlKemAlgorithm::MlKem1024` | 64 | 1568 | 1568 |
+| `MlDsaAlgorithm::MlDsa44` | 32 | 1312 | 2420 |
+| `MlDsaAlgorithm::MlDsa65` | 32 | 1952 | 3309 |
+| `MlDsaAlgorithm::MlDsa87` | 32 | 2592 | 4627 |
+
+| Function | Output on success |
+| --- | --- |
+| `ml_kem_keygen(public_key, seed, allocator, algorithm)` | Appends a fresh private seed and its corresponding public key to the two buffers |
+| `ml_kem_public_key(destination, allocator, seed, seed_offset, algorithm)` | Appends the public key derived from the seed |
+| `ml_kem_encapsulate(ciphertext, secret, allocator, public_key, key_offset, algorithm)` | Appends a fresh ciphertext and its 32-byte shared secret to the two buffers |
+| `ml_kem_decapsulate(destination, allocator, ciphertext, ciphertext_offset, seed, seed_offset, algorithm)` | Appends a 32-byte shared secret |
+| `ml_dsa_keygen(public_key, seed, allocator, algorithm)` | Appends a fresh private seed and its corresponding public key to the two buffers |
+| `ml_dsa_public_key(destination, allocator, seed, seed_offset, algorithm)` | Appends the public key derived from the seed |
+| `ml_dsa_sign(destination, allocator, source, offset, count, seed, seed_offset, context, context_offset, context_count, algorithm)` | Signs the message range and appends the raw signature |
+| `ml_dsa_verify(source, offset, count, public_key, key_offset, signature, signature_offset, context, context_offset, context_count, algorithm)` | Returns `PqcVerifyResult::Valid` or `InvalidSignature` after checking the signature, or reports an input or backend error |
+
+Keys, ciphertexts, and signatures occupy fixed-size ranges starting at the supplied offsets. The ML-KEM seed contains the 32-byte `d` followed by the 32-byte `z` from FIPS 203. Keep seeds and shared secrets private. Pass the shared secret to the key derivation specified by your protocol. ML-KEM uses implicit rejection. A full-length ciphertext that fails the internal check yields a different shared secret and can return `Complete`. The protocol authenticates the peer or confirms agreement as required. [NIST FIPS 203](https://csrc.nist.gov/pubs/fips/203/final)
+
+ML-DSA signs the original message bytes in pure mode and accepts empty messages. Pass the same context byte range to signing and verification. A zero-length range selects the empty context, and the maximum context length is 255 bytes. [NIST FIPS 204](https://csrc.nist.gov/pubs/fips/204/final)
+
+The functions that append return `PqcResult`. An error preserves the initialized bytes and lengths of all output buffers. `OutOfBounds` covers invalid ranges and contexts longer than 255 bytes. `LimitExceeded` covers a resulting length beyond `u32`, `AllocationFailed` covers allocator failures, and `BackendError` covers OpenSSL operation failures. Verification also returns `OutOfBounds`, `BackendError`, or `Unsupported` when applicable.
+
+All ML-KEM functions and the ML-DSA key generation and signing functions declare `effects(allocate, block, foreign, io, nondeterministic)`. OpenSSL can use randomness for a consistency check when ML-KEM public key derivation and decapsulation import the seed. ML-DSA public key derivation and verification declare `effects(allocate, foreign)`.
+
 ## `std::unicode`
 
 `utf8_validate(buffer, offset, count) -> ValidateUtf8` returns `Valid`, `InvalidUtf8(u32)`, or `OutOfBounds`. `utf8_count(buffer, offset, count) -> CountUtf8` returns `Count(u32)` on success and has the same failure variants. `InvalidUtf8` carries the absolute offset where the malformed or incomplete sequence starts. A valid empty range has zero code points. Both declare `foreign`.
@@ -385,7 +417,19 @@ Native builds using this API link libcurl and require its development headers at
 
 The client verifies the peer certificate and hostname. It returns the final response, including HTTP error statuses, and omits informational headers and trailers. The 16 KiB head limit applies to the textual header representation emitted by libcurl. `append_head_bytes` returns that representation, and `append_reason` returns `NotFound` for HTTP/2 and HTTP/3. Response bodies retain their content encoding.
 
-To test both protocols against local fixtures, use a libcurl with both features, the OpenSSL CLI, and Python with `h2` and `aioquic` installed. Run `cargo test --locked --test stdlib_http_client -- --ignored`. Set `AK_HTTP_TEST_PYTHON` to the Python executable if the packages are installed in a virtual environment.
+The client uses the TLS group policy of the linked libcurl backend. With a backend that offers `X25519MLKEM768` by default and a peer that selects it, the connection uses hybrid X25519 and ML-KEM-768 key exchange. OpenSSL 3.5 offers this group by default. The HTTP/3 QUIC backend must also support the hybrid group for HTTP/3 connections. Peers can still negotiate classical groups. Hybrid key exchange protects the establishment of the session key, and certificate authentication follows the backend's separate signature policy. [OpenSSL 3.5 release notes](https://openssl-library.org/news/openssl-3.5-notes/index.html)
+
+Run the multiplexing test with a libcurl build that supports both protocols, the OpenSSL CLI, and Python with `h2` and `aioquic` installed. Set `AK_HTTP_TEST_PYTHON` to the Python executable if the packages are installed in a virtual environment.
+
+```sh
+cargo test --locked --test stdlib_http_client multiplexes_http2_and_http3_on_a_single_connection -- --ignored
+```
+
+Run the handshake test with the OpenSSL CLI, Go 1.26 or newer, and a libcurl build with hybrid key exchange enabled for both HTTP/2 and HTTP/3. The test checks the actual group reported by each local TLS server and verifies compatibility with peers that only offer X25519.
+
+```sh
+cargo test --locked --test stdlib_http_client negotiates_hybrid_tls_and_connects_to_classical_only_peers -- --ignored
+```
 
 ## `std::fs`
 

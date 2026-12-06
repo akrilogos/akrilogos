@@ -3,7 +3,88 @@
     any(target_arch = "x86_64", target_arch = "aarch64")
 ))]
 
-use std::{fs, process::Command};
+use std::{fs, path::Path, process::Command};
+
+#[test]
+fn pqc_matches_nist_vectors_and_round_trips() {
+    if let Err(error) = Command::new("clang").arg("--version").output() {
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+        return;
+    }
+    let directory = std::env::temp_dir().join(format!("akrilogos-pqc-{}", std::process::id()));
+    fs::create_dir(&directory).unwrap();
+    fs::write(
+        directory.join("main.ak"),
+        include_str!("stdlib_crypto/pqc.ak"),
+    )
+    .unwrap();
+    let built = Command::new(env!("CARGO_BIN_EXE_ak"))
+        .current_dir(&directory)
+        .args(["build", "--release", "main.ak", "-o", "program"])
+        .output()
+        .unwrap();
+    let result = built
+        .status
+        .success()
+        .then(|| Command::new(directory.join("program")).status().unwrap());
+    let config = directory.join("base-provider.cnf");
+    fs::write(
+        &config,
+        "openssl_conf = init\n[init]\nproviders = providers\n[providers]\nbase = base\n[base]\nactivate = 1\n",
+    )
+    .unwrap();
+    let base_only = built.status.success().then(|| {
+        Command::new(directory.join("program"))
+            .env("OPENSSL_CONF", &config)
+            .status()
+            .unwrap()
+    });
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let alloc_check = directory.join("check-alloc");
+    let alloc_built = Command::new("clang")
+        .args(["-std=c11", "-I"])
+        .arg(root.join("stdlib"))
+        .arg(root.join("tests/stdlib_crypto/pqc_alloc.c"))
+        .args(["-lcrypto", "-o"])
+        .arg(&alloc_check)
+        .output()
+        .unwrap();
+    let allocation = alloc_built
+        .status
+        .success()
+        .then(|| Command::new(&alloc_check).output().unwrap());
+    fs::remove_dir_all(directory).unwrap();
+    assert!(
+        built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    assert!(
+        alloc_built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&alloc_built.stderr)
+    );
+    let result = result.unwrap();
+    let allocation = allocation.unwrap();
+    assert_eq!(
+        base_only.unwrap().code(),
+        Some(77),
+        "key generation must report Unsupported for both algorithms with only the base provider"
+    );
+    if result.code() == Some(77)
+        && allocation.status.code() == Some(77)
+        && std::env::var_os("AK_TEST_REQUIRE_PQC").is_none()
+    {
+        // The fixture verified Unsupported and preserved buffers on a system without PQC.
+        return;
+    }
+    assert!(result.success(), "PQC fixture returned {result}");
+    assert!(
+        allocation.status.success(),
+        "{}",
+        String::from_utf8_lossy(&allocation.stderr)
+    );
+}
 
 #[test]
 fn aead_signatures_and_key_agreement_match_known_answers() {

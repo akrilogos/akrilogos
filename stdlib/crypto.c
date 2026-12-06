@@ -1,8 +1,11 @@
 #include <openssl/crypto.h>
+#include <openssl/core_names.h>
 #include <openssl/evp.h>
+#include <openssl/params.h>
 #include <openssl/rand.h>
 #include <limits.h>
 #include <stdint.h>
+#include <string.h>
 
 typedef struct ByteBuffer ByteBuffer;
 typedef struct Allocator Allocator;
@@ -11,13 +14,16 @@ uint32_t ak_std_byte_len(ByteBuffer *const *slot);
 const uint8_t *ak_std_byte_data(ByteBuffer *const *slot);
 uint32_t ak_std_append_raw(ByteBuffer **slot, const Allocator *const *allocator,
                            const uint8_t *bytes, size_t count);
+uint8_t *ak_std_reserve_byte_tail(ByteBuffer **slot, const Allocator *const *allocator,
+                                 uint32_t count);
+void ak_std_commit_byte_tail(ByteBuffer **slot, uint32_t count);
 void *ak_std_alloc_native(const Allocator *const *allocator, size_t size,
                           void (**release)(void *));
 
 // The append helper returns the same codes for success, overflow and allocation failure.
 enum Result {
     COMPLETE, OUT_OF_BOUNDS, LIMIT_EXCEEDED, ALLOCATION_FAILED, BACKEND_ERROR,
-    AUTHENTICATION_FAILED
+    AUTHENTICATION_FAILED, UNSUPPORTED
 };
 
 enum { AEAD_NONCE_SIZE = 12, AEAD_TAG_SIZE = 16, CURVE_KEY_SIZE = 32, ED25519_SIGNATURE_SIZE = 64 };
@@ -311,6 +317,294 @@ uint32_t ak_std_crypto_x25519_derive(ByteBuffer **destination, const Allocator *
     OPENSSL_cleanse(secret, sizeof(secret));
     EVP_PKEY_CTX_free(context);
     EVP_PKEY_free(peer);
+    EVP_PKEY_free(key);
+    return result;
+}
+
+enum {
+    ML_KEM_SEED_SIZE = 64,
+    ML_DSA_SEED_SIZE = 32,
+    ML_KEM_SECRET_SIZE = 32,
+    ML_KEM_MAX_CIPHERTEXT_SIZE = 1568,
+    ML_DSA_MAX_PUBLIC_KEY_SIZE = 2592,
+    ML_DSA_MAX_SIGNATURE_SIZE = 4627
+};
+
+typedef struct {
+    const char *name;
+    uint32_t seed_size;
+    uint32_t public_key_size;
+    uint32_t output_size;
+} PqcAlgorithm;
+
+static const PqcAlgorithm ml_kem[] = {
+    {"ML-KEM-512", ML_KEM_SEED_SIZE, 800, 768},
+    {"ML-KEM-768", ML_KEM_SEED_SIZE, 1184, 1088},
+    {"ML-KEM-1024", ML_KEM_SEED_SIZE, 1568, ML_KEM_MAX_CIPHERTEXT_SIZE}
+};
+
+static const PqcAlgorithm ml_dsa[] = {
+    {"ML-DSA-44", ML_DSA_SEED_SIZE, 1312, 2420},
+    {"ML-DSA-65", ML_DSA_SEED_SIZE, 1952, 3309},
+    {"ML-DSA-87", ML_DSA_SEED_SIZE, ML_DSA_MAX_PUBLIC_KEY_SIZE, ML_DSA_MAX_SIGNATURE_SIZE}
+};
+
+static enum Result pqc_import(const PqcAlgorithm *algorithm, int selection, const char *name,
+                              const uint8_t *bytes, uint32_t length, EVP_PKEY **key) {
+    EVP_PKEY_CTX *context = EVP_PKEY_CTX_new_from_name(NULL, algorithm->name, NULL);
+    if (context == NULL) {
+        return UNSUPPORTED;
+    }
+    OSSL_PARAM params[] = {
+        OSSL_PARAM_construct_octet_string(name, (void *)bytes, length),
+        OSSL_PARAM_construct_end()
+    };
+    int imported = EVP_PKEY_fromdata_init(context) == 1 &&
+                   EVP_PKEY_fromdata(context, key, selection, params) == 1;
+    EVP_PKEY_CTX_free(context);
+    return imported ? COMPLETE : BACKEND_ERROR;
+}
+
+static enum Result pqc_import_seed(const PqcAlgorithm *algorithm, const uint8_t *seed,
+                                   EVP_PKEY **key) {
+    // The provider parameter is available with OpenSSL 3.5 even when using older headers.
+    return pqc_import(algorithm, EVP_PKEY_KEYPAIR, "seed", seed, algorithm->seed_size, key);
+}
+
+static enum Result pqc_derive_public(const PqcAlgorithm *algorithm, const uint8_t *seed,
+                                     uint8_t *public_key) {
+    EVP_PKEY *key = NULL;
+    enum Result result = pqc_import_seed(algorithm, seed, &key);
+    if (result == COMPLETE) {
+        size_t length;
+        if (EVP_PKEY_get_octet_string_param(key, OSSL_PKEY_PARAM_PUB_KEY, public_key,
+                                            algorithm->public_key_size, &length) != 1 ||
+            length != algorithm->public_key_size) {
+            result = BACKEND_ERROR;
+        }
+    }
+    EVP_PKEY_free(key);
+    return result;
+}
+
+static enum Result append_pair(const Allocator *const *allocator,
+                               ByteBuffer **first, const uint8_t *first_bytes, uint32_t first_count,
+                               ByteBuffer **second, const uint8_t *second_bytes, uint32_t second_count) {
+    if (first_count > UINT32_MAX - ak_std_byte_len(first) ||
+        second_count > UINT32_MAX - ak_std_byte_len(second)) {
+        return LIMIT_EXCEEDED;
+    }
+    // Reserve both tails before copying or publishing either output.
+    uint8_t *first_tail = ak_std_reserve_byte_tail(first, allocator, first_count);
+    if (first_tail == NULL) {
+        return ALLOCATION_FAILED;
+    }
+    uint8_t *second_tail = ak_std_reserve_byte_tail(second, allocator, second_count);
+    if (second_tail == NULL) {
+        return ALLOCATION_FAILED;
+    }
+    memcpy(first_tail, first_bytes, first_count);
+    memcpy(second_tail, second_bytes, second_count);
+    ak_std_commit_byte_tail(first, first_count);
+    ak_std_commit_byte_tail(second, second_count);
+    return COMPLETE;
+}
+
+static enum Result pqc_keygen(ByteBuffer **public_key, ByteBuffer **seed,
+                              const Allocator *const *allocator, const PqcAlgorithm *algorithm) {
+    // Check availability before requesting entropy, which can also be unavailable.
+    EVP_KEYMGMT *keymgmt = EVP_KEYMGMT_fetch(NULL, algorithm->name, NULL);
+    if (keymgmt == NULL) {
+        return UNSUPPORTED;
+    }
+    EVP_KEYMGMT_free(keymgmt);
+
+    uint8_t seed_bytes[ML_KEM_SEED_SIZE];
+    uint8_t public_bytes[ML_DSA_MAX_PUBLIC_KEY_SIZE];
+    enum Result result = BACKEND_ERROR;
+    if (RAND_priv_bytes_ex(NULL, seed_bytes, algorithm->seed_size, 0) == 1) {
+        result = pqc_derive_public(algorithm, seed_bytes, public_bytes);
+        if (result == COMPLETE) {
+            result = append_pair(allocator, public_key, public_bytes, algorithm->public_key_size,
+                                 seed, seed_bytes, algorithm->seed_size);
+        }
+    }
+    OPENSSL_cleanse(seed_bytes, sizeof(seed_bytes));
+    return result;
+}
+
+static enum Result pqc_public_key(ByteBuffer **destination, const Allocator *const *allocator,
+                                  ByteBuffer *const *seed, uint32_t seed_offset,
+                                  const PqcAlgorithm *algorithm) {
+    const uint8_t *seed_bytes = read_range(seed, seed_offset, algorithm->seed_size);
+    if (seed_bytes == NULL) {
+        return OUT_OF_BOUNDS;
+    }
+    uint8_t public_bytes[ML_DSA_MAX_PUBLIC_KEY_SIZE];
+    enum Result result = pqc_derive_public(algorithm, seed_bytes, public_bytes);
+    if (result == COMPLETE) {
+        result = ak_std_append_raw(destination, allocator, public_bytes, algorithm->public_key_size);
+    }
+    return result;
+}
+
+uint32_t ak_std_crypto_ml_kem_keygen(ByteBuffer **public_key, ByteBuffer **seed,
+                                    const Allocator *const *allocator, uint32_t algorithm) {
+    return pqc_keygen(public_key, seed, allocator, &ml_kem[algorithm]);
+}
+
+uint32_t ak_std_crypto_ml_kem_public_key(ByteBuffer **destination, const Allocator *const *allocator,
+                                        ByteBuffer *const *seed, uint32_t seed_offset,
+                                        uint32_t algorithm) {
+    return pqc_public_key(destination, allocator, seed, seed_offset, &ml_kem[algorithm]);
+}
+
+uint32_t ak_std_crypto_ml_kem_encapsulate(ByteBuffer **ciphertext, ByteBuffer **secret,
+                                          const Allocator *const *allocator,
+                                          ByteBuffer *const *public_key, uint32_t key_offset,
+                                          uint32_t index) {
+    const PqcAlgorithm *algorithm = &ml_kem[index];
+    const uint8_t *public_bytes = read_range(public_key, key_offset, algorithm->public_key_size);
+    if (public_bytes == NULL) {
+        return OUT_OF_BOUNDS;
+    }
+    EVP_PKEY *key = NULL;
+    enum Result result = pqc_import(algorithm, EVP_PKEY_PUBLIC_KEY, OSSL_PKEY_PARAM_PUB_KEY,
+                                    public_bytes, algorithm->public_key_size, &key);
+    if (result != COMPLETE) {
+        return result;
+    }
+    EVP_PKEY_CTX *context = EVP_PKEY_CTX_new_from_pkey(NULL, key, NULL);
+    uint8_t ciphertext_bytes[ML_KEM_MAX_CIPHERTEXT_SIZE];
+    uint8_t secret_bytes[ML_KEM_SECRET_SIZE];
+    size_t ciphertext_length = algorithm->output_size;
+    size_t secret_length = sizeof(secret_bytes);
+    result = BACKEND_ERROR;
+    if (context != NULL && EVP_PKEY_encapsulate_init(context, NULL) == 1 &&
+        EVP_PKEY_encapsulate(context, ciphertext_bytes, &ciphertext_length,
+                             secret_bytes, &secret_length) == 1 &&
+        ciphertext_length == algorithm->output_size && secret_length == sizeof(secret_bytes)) {
+        result = append_pair(allocator, ciphertext, ciphertext_bytes, algorithm->output_size,
+                             secret, secret_bytes, sizeof(secret_bytes));
+    }
+    OPENSSL_cleanse(secret_bytes, sizeof(secret_bytes));
+    EVP_PKEY_CTX_free(context);
+    EVP_PKEY_free(key);
+    return result;
+}
+
+uint32_t ak_std_crypto_ml_kem_decapsulate(ByteBuffer **destination, const Allocator *const *allocator,
+                                          ByteBuffer *const *ciphertext, uint32_t ciphertext_offset,
+                                          ByteBuffer *const *seed, uint32_t seed_offset,
+                                          uint32_t index) {
+    const PqcAlgorithm *algorithm = &ml_kem[index];
+    const uint8_t *ciphertext_bytes = read_range(ciphertext, ciphertext_offset, algorithm->output_size);
+    const uint8_t *seed_bytes = read_range(seed, seed_offset, algorithm->seed_size);
+    if (ciphertext_bytes == NULL || seed_bytes == NULL) {
+        return OUT_OF_BOUNDS;
+    }
+    EVP_PKEY *key = NULL;
+    enum Result result = pqc_import_seed(algorithm, seed_bytes, &key);
+    if (result != COMPLETE) {
+        return result;
+    }
+    EVP_PKEY_CTX *context = EVP_PKEY_CTX_new_from_pkey(NULL, key, NULL);
+    uint8_t secret[ML_KEM_SECRET_SIZE];
+    size_t length = sizeof(secret);
+    result = BACKEND_ERROR;
+    if (context != NULL && EVP_PKEY_decapsulate_init(context, NULL) == 1 &&
+        EVP_PKEY_decapsulate(context, secret, &length, ciphertext_bytes, algorithm->output_size) == 1 &&
+        length == sizeof(secret)) {
+        result = ak_std_append_raw(destination, allocator, secret, length);
+    }
+    OPENSSL_cleanse(secret, sizeof(secret));
+    EVP_PKEY_CTX_free(context);
+    EVP_PKEY_free(key);
+    return result;
+}
+
+uint32_t ak_std_crypto_ml_dsa_keygen(ByteBuffer **public_key, ByteBuffer **seed,
+                                    const Allocator *const *allocator, uint32_t algorithm) {
+    return pqc_keygen(public_key, seed, allocator, &ml_dsa[algorithm]);
+}
+
+uint32_t ak_std_crypto_ml_dsa_public_key(ByteBuffer **destination, const Allocator *const *allocator,
+                                        ByteBuffer *const *seed, uint32_t seed_offset,
+                                        uint32_t algorithm) {
+    return pqc_public_key(destination, allocator, seed, seed_offset, &ml_dsa[algorithm]);
+}
+
+uint32_t ak_std_crypto_ml_dsa_sign(ByteBuffer **destination, const Allocator *const *allocator,
+                                    ByteBuffer *const *source, uint32_t offset, uint32_t count,
+                                    ByteBuffer *const *seed, uint32_t seed_offset,
+                                    ByteBuffer *const *domain, uint32_t domain_offset,
+                                    uint32_t domain_count, uint32_t index) {
+    const PqcAlgorithm *algorithm = &ml_dsa[index];
+    const uint8_t *input = read_range(source, offset, count);
+    const uint8_t *seed_bytes = read_range(seed, seed_offset, algorithm->seed_size);
+    const uint8_t *domain_bytes = read_range(domain, domain_offset, domain_count);
+    if (input == NULL || seed_bytes == NULL || domain_bytes == NULL || domain_count > UINT8_MAX) {
+        return OUT_OF_BOUNDS;
+    }
+    EVP_PKEY *key = NULL;
+    enum Result result = pqc_import_seed(algorithm, seed_bytes, &key);
+    if (result != COMPLETE) {
+        return result;
+    }
+    OSSL_PARAM params[] = {
+        OSSL_PARAM_construct_octet_string("context-string", (void *)domain_bytes, domain_count),
+        OSSL_PARAM_construct_end()
+    };
+    EVP_MD_CTX *context = EVP_MD_CTX_new();
+    uint8_t signature[ML_DSA_MAX_SIGNATURE_SIZE];
+    size_t length = algorithm->output_size;
+    result = BACKEND_ERROR;
+    if (context != NULL &&
+        EVP_DigestSignInit_ex(context, NULL, NULL, NULL, NULL, key, params) == 1 &&
+        EVP_DigestSign(context, signature, &length, input, count) == 1 &&
+        length == algorithm->output_size) {
+        result = ak_std_append_raw(destination, allocator, signature, length);
+    }
+    EVP_MD_CTX_free(context);
+    EVP_PKEY_free(key);
+    return result;
+}
+
+uint32_t ak_std_crypto_ml_dsa_verify(ByteBuffer *const *source, uint32_t offset, uint32_t count,
+                                      ByteBuffer *const *public_key, uint32_t key_offset,
+                                      ByteBuffer *const *signature, uint32_t signature_offset,
+                                      ByteBuffer *const *domain, uint32_t domain_offset,
+                                      uint32_t domain_count, uint32_t index) {
+    const PqcAlgorithm *algorithm = &ml_dsa[index];
+    const uint8_t *input = read_range(source, offset, count);
+    const uint8_t *public_bytes = read_range(public_key, key_offset, algorithm->public_key_size);
+    const uint8_t *signature_bytes = read_range(signature, signature_offset, algorithm->output_size);
+    const uint8_t *domain_bytes = read_range(domain, domain_offset, domain_count);
+    if (input == NULL || public_bytes == NULL || signature_bytes == NULL ||
+        domain_bytes == NULL || domain_count > UINT8_MAX) {
+        return OUT_OF_BOUNDS;
+    }
+    EVP_PKEY *key = NULL;
+    enum Result result = pqc_import(algorithm, EVP_PKEY_PUBLIC_KEY, OSSL_PKEY_PARAM_PUB_KEY,
+                                    public_bytes, algorithm->public_key_size, &key);
+    if (result != COMPLETE) {
+        return result;
+    }
+    OSSL_PARAM params[] = {
+        OSSL_PARAM_construct_octet_string("context-string", (void *)domain_bytes, domain_count),
+        OSSL_PARAM_construct_end()
+    };
+    EVP_MD_CTX *context = EVP_MD_CTX_new();
+    result = BACKEND_ERROR;
+    if (context != NULL && EVP_DigestVerifyInit_ex(context, NULL, NULL, NULL, NULL, key, params) == 1) {
+        int verified = EVP_DigestVerify(context, signature_bytes, algorithm->output_size, input, count);
+        if (verified == 1) {
+            result = COMPLETE;
+        } else if (verified == 0) {
+            result = AUTHENTICATION_FAILED;
+        }
+    }
+    EVP_MD_CTX_free(context);
     EVP_PKEY_free(key);
     return result;
 }
