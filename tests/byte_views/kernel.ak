@@ -63,3 +63,7 @@ pub fn check_bounds['r](view: &'r mut [u8]) -> bool {
     }
     return load_byte(view, view_len(view)) is .OutOfBounds;
 }
+
+pub fn forward_buffer['r](buffer: &'r mut ByteBuffer) -> &'r mut ByteBuffer from(buffer) {
+    return move(buffer);
+}

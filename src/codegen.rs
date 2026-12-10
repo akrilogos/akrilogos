@@ -516,6 +516,7 @@ const BYTE_VIEW: IrType = "{ ptr, i32 }";
 enum ValueType {
     Simple(IrType),
     EnumPayload(usize),
+    OwnedEnumPayload { scalars: usize, resources: usize },
     TaskStep { item: IrType, output: TaskOutput },
 }
 
@@ -530,6 +531,12 @@ impl fmt::Display for ValueType {
         match self {
             Self::Simple(ty) => formatter.write_str(ty),
             Self::EnumPayload(count) => write!(formatter, "{{ i32, [{count} x i64] }}"),
+            Self::OwnedEnumPayload { scalars, resources } => {
+                write!(
+                    formatter,
+                    "{{ i32, [{scalars} x i64], [{resources} x ptr] }}"
+                )
+            }
             Self::TaskStep { item, output } => write!(formatter, "{{ i32, {item}, {output} }}"),
         }
     }
@@ -611,7 +618,22 @@ fn max_enum_fields(decl: &EnumDecl) -> usize {
 }
 
 fn enum_type(decl: &EnumDecl) -> ValueType {
-    enum_layout(max_enum_fields(decl))
+    if decl.owns_resources() {
+        let mut scalars = 0;
+        let mut resources = 0;
+        for variant in &decl.variants {
+            let owned = variant
+                .payload
+                .iter()
+                .filter(|ty| matches!(ty, Type::Own(_)))
+                .count();
+            scalars = scalars.max(variant.payload.len() - owned);
+            resources = resources.max(owned);
+        }
+        ValueType::OwnedEnumPayload { scalars, resources }
+    } else {
+        enum_layout(max_enum_fields(decl))
+    }
 }
 
 fn enum_layout(fields: usize) -> ValueType {
@@ -622,11 +644,26 @@ fn enum_layout(fields: usize) -> ValueType {
     }
 }
 
-fn enum_field_index(ty: ValueType, index: usize) -> String {
-    match ty {
-        ValueType::EnumPayload(_) => format!("1, {index}"),
-        _ => "1".into(),
-    }
+fn enum_field_indices(ty: ValueType, fields: &[Type]) -> impl Iterator<Item = String> + '_ {
+    let mut scalar_index = 0;
+    let mut resource_index = 0;
+    fields.iter().map(move |field| {
+        let owned = matches!(field, Type::Own(_));
+        let index = if owned {
+            &mut resource_index
+        } else {
+            &mut scalar_index
+        };
+        let field = match ty {
+            ValueType::OwnedEnumPayload { .. } if owned => format!("2, {index}"),
+            ValueType::EnumPayload(_) | ValueType::OwnedEnumPayload { .. } => {
+                format!("1, {index}")
+            }
+            _ => "1".into(),
+        };
+        *index += 1;
+        field
+    })
 }
 
 fn scalar_type(name: &str) -> IrType {
@@ -655,7 +692,9 @@ fn resolve_type<'a>(types: &BTreeMap<&'a str, &'a str>, name: &'a str) -> &'a st
 
 fn ir_type(types: &BTreeMap<&str, &str>, ty: &Type) -> IrType {
     match ty {
-        Type::Plain(name) if name == "ThreadEntry" || task_capability(name) => "ptr",
+        Type::Plain(name) if crate::checker::thread_entry_type(name) || task_capability(name) => {
+            "ptr"
+        }
         Type::Plain(name) => scalar_type(resolve_type(types, name)),
         Type::Ref { .. } | Type::Own(_) | Type::Task { .. } => "ptr",
         Type::ByteView { .. } => BYTE_VIEW,
@@ -692,8 +731,8 @@ fn foreign_result(ty: &Type) -> IrType {
 
 fn type_arguments(function: &Function) -> impl Iterator<Item = &str> {
     function.formals.iter().filter_map(|formal| match formal {
-        Formal::Type { name, .. } => Some(name.as_str()),
-        Formal::Lifetime(_) => None,
+        Formal::Type { name, bound } if bound == "Copy" => Some(name.as_str()),
+        _ => None,
     })
 }
 
@@ -1158,7 +1197,7 @@ finished:
                 {
                     ValueKind::Reference(scalar_type(name).into())
                 } else {
-                    ValueKind::Plain
+                    ValueKind::Reference("ptr".into())
                 }
             }
             _ => ValueKind::Plain,
@@ -1431,7 +1470,7 @@ finished:
                                 .iter()
                                 .position(|variant| *variant == name)
                                 .unwrap(),
-                            &[] as &[String],
+                            &[] as &[Type],
                         )
                     });
                 }
@@ -1528,11 +1567,11 @@ finished:
         true
     }
 
-    fn match_arms<'p, T: AsRef<str> + 'p>(
+    fn match_arms<'p>(
         &mut self,
         value: Value,
         arms: &'a [MatchArm],
-        variant: impl Fn(&str) -> (usize, &'p [T]),
+        variant: impl Fn(&str) -> (usize, &'p [Type]),
     ) -> bool {
         let tag = self.enum_tag(&value);
         let invalid = self.fresh_label();
@@ -1557,13 +1596,18 @@ finished:
                     let field = self.task_payload(&value, variant);
                     self.bind_local(&bindings[0], field, false);
                 } else {
-                    for (index, (binding, ty)) in bindings.iter().zip(payload).enumerate() {
-                        let field = enum_field_index(value.ty, index);
+                    let fields = enum_field_indices(value.ty, payload);
+                    for ((binding, ty), field) in bindings.iter().zip(payload).zip(fields) {
+                        let owned = matches!(ty, Type::Own(_));
                         let payload = self.instruction(
-                            "i64",
+                            if owned { "ptr" } else { "i64" },
                             format_args!("extractvalue {} {}, {field}", value.ty, value.operand),
                         );
-                        let payload = self.unpack_scalar(payload, scalar_type(ty.as_ref()));
+                        let payload = match ty {
+                            Type::Plain(name) => self.unpack_scalar(payload, scalar_type(name)),
+                            Type::Own(_) => payload,
+                            _ => unreachable!("checked enum payload type"),
+                        };
                         self.bind_local(binding, payload, false);
                     }
                 }
@@ -2094,6 +2138,11 @@ finished:
             }
             ExprKind::Copy(Place { name, .. }) | ExprKind::Move(name) => self.read_local(name),
             ExprKind::ViewPlace(_) => unreachable!("view places are lowered by their operation"),
+            ExprKind::TemporaryBorrow { name, .. }
+                if matches!(self.binding(name).kind, ValueKind::Reference(_)) =>
+            {
+                self.read_local(name)
+            }
             ExprKind::Borrow { name, .. } | ExprKind::TemporaryBorrow { name, .. } => {
                 let local = self.binding(name);
                 Value::new("ptr", local.storage.address().to_owned())
@@ -2122,20 +2171,29 @@ finished:
                     ValueType::EnumPayload(count) => {
                         format!("{{ i32 {index}, [{count} x i64] zeroinitializer }}")
                     }
+                    ValueType::OwnedEnumPayload { scalars, resources } => {
+                        format!("{{ i32 {index}, [{scalars} x i64] zeroinitializer, [{resources} x ptr] zeroinitializer }}")
+                    }
                     _ => unreachable!("checked enum layout"),
                 };
                 let mut value = Value::new(ty, operand);
-                for (index, expr) in payload.iter().enumerate() {
-                    let field = enum_field_index(ty, index);
+                let fields = &decl.variants[index].payload;
+                let indices = enum_field_indices(ty, fields);
+                for ((expr, field_type), field) in payload.iter().zip(fields).zip(indices) {
+                    let owned = matches!(field_type, Type::Own(_));
                     let saved = self.spill_before_suspend(&value, std::slice::from_ref(expr));
                     let payload = self.expr(expr);
                     value = self.reload_spill(value, saved);
-                    let payload = self.pack_scalar(payload);
+                    let payload = if owned {
+                        payload
+                    } else {
+                        self.pack_scalar(payload)
+                    };
                     value = self.instruction(
                         ty,
                         format_args!(
-                            "insertvalue {ty} {}, i64 {}, {field}",
-                            value.operand, payload.operand
+                            "insertvalue {ty} {}, {} {}, {field}",
+                            value.operand, payload.ty, payload.operand
                         ),
                     );
                 }
@@ -2285,23 +2343,30 @@ finished:
             .find(self.function.span.file, name)
             .unwrap();
         let callee = self.module.functions.definitions[index];
-        let inferred = self.inferred_types.calls.get(&token_offset);
-        let types: Vec<_> = if let Some(inferred) = inferred {
-            inferred
-                .iter()
-                .map(String::as_str)
-                .map(|ty| instance_type(resolve_type(&self.types, ty)))
-                .collect()
-        } else {
-            actuals
-                .iter()
-                .filter_map(|actual| match actual {
-                    Actual::Type(ty) => Some(instance_type(resolve_type(&self.types, ty))),
-                    Actual::Lifetime(_) => None,
-                })
-                .collect()
-        };
-        let type_map = type_arguments(callee).zip(types.iter().copied()).collect();
+        let arguments = self
+            .inferred_types
+            .calls
+            .get(&token_offset)
+            .map(Vec::as_slice)
+            .unwrap_or_default();
+        let type_map: BTreeMap<_, _> = callee
+            .formals
+            .iter()
+            .filter_map(|formal| match formal {
+                Formal::Type { name, .. } => Some(name.as_str()),
+                Formal::Lifetime(_) => None,
+            })
+            .zip(
+                arguments
+                    .iter()
+                    .map(|ty| resolve_type(&self.types, &ty.name)),
+            )
+            .collect();
+        // Sharing bounds erase from instances, but returned references still
+        // need their concrete target type at each call site.
+        let types = type_arguments(callee)
+            .map(|name| instance_type(type_map[name]))
+            .collect();
         let result = function_type(
             self.module.functions,
             callee.span.file,

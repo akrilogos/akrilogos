@@ -526,14 +526,31 @@ On Linux x86-64, programs can start child processes by path. The first argument 
 
 ## `std::thread`
 
-On Linux x86-64, use `&worker` to turn an effect-free Akrilogos function into a thread entry point. It takes one `u32` by value and returns one `u32`. A caller can start multiple threads with independent handles before the first join.
+On native Linux and macOS targets, use `&worker` to turn an effect-free Akrilogos function into a thread entry point. It takes one `u32` by value and returns one `u32`. A caller can start multiple threads with independent handles before the first join.
 
 | Interface | Result |
 | --- | --- |
 | `empty_thread()` | Returns an empty `own Thread` |
 | `spawn(thread, allocator, entry, input)` | Takes an exclusive borrow of the thread handle and a shared borrow of the allocator. Passes the `ThreadEntry` and input by value. Returns `Started`, `AlreadyRunning`, or `Failed(u32)` with a POSIX error code. On failure, the original handle is preserved |
 | `spawn_with_stack(thread, allocator, entry, input, stack_size)` | Like `spawn`, with a stack size in bytes as a `usize`. Zero selects the platform default. An invalid size returns `Failed(u32)` with the POSIX error code |
+| `status(thread)` | Takes a shared borrow and returns `Empty`, `Running`, or `Finished` without blocking or consuming the handle. `Finished` means the entry function returned and the result is ready. The native thread may still be exiting |
 | `join(move(thread))` | Consumes the handle and waits for the thread to finish. Returns `Empty`, `Returned(u32)`, or `Failed(u32)` with a POSIX error code |
-| `detach(thread)` | Takes an exclusive borrow. Returns `Detached` and clears the handle on success. The detached thread releases its resources on completion. An empty handle returns `Empty`. A failure returns `Failed(u32)` and preserves the handle |
+| `detach(thread)` | Takes an exclusive borrow. Returns `Detached` and clears the handle on success. The last owner releases the thread record and any unclaimed buffer. An empty handle returns `Empty`. A failure returns `Failed(u32)` and preserves the handle |
 
-`spawn` and `spawn_with_stack` require `effects(allocate, foreign, nondeterministic, spawn)`. `join` requires `effects(block, foreign, nondeterministic, release, sync)`. `detach` requires `effects(foreign, nondeterministic, release)`. `AlreadyRunning` means the handle still holds a previously started thread. Call `join` to get its result or `detach` to let it finish independently. A cleared thread handle can be reused.
+`spawn` and `spawn_with_stack` require `effects(allocate, foreign, nondeterministic, spawn)`. `status` requires `effects(foreign, nondeterministic, sync)`. `join` requires `effects(block, foreign, nondeterministic, release, sync)`. `detach` requires `effects(foreign, nondeterministic, release)`. `AlreadyRunning` means the handle still holds a previously started thread, including when its entry function has finished. Call `join` to get its result or `detach` to let it finish independently. A cleared thread handle can be reused. See the [native concurrency specification](../docs/native-concurrency.md) for synchronization guarantees, failed joins, and release responsibilities.
+
+### Owned buffers
+
+`empty_buffer_thread()` creates an `own BufferThread`. Pass a `BufferThreadEntry` and an exclusive borrow of a buffer slot to `spawn_buffer` or `spawn_buffer_with_stack`. A successful start transfers ownership of the buffer to the worker and empties the slot. A failed start or `AlreadyRunning` preserves the input.
+
+`join_buffer(move(thread), output)` takes an exclusive borrow of the output slot. On `Returned` it releases the previous buffer in that slot and stores the worker's result there. On `Empty` or `Failed(u32)` the output stays intact. `buffer_status` observes completion without consuming the handle. `detach_buffer` clears the handle on success and the runtime releases the worker's returned buffer.
+
+### Scoped calls and shared state
+
+`parallel_u32(entry, left, right)` passes separate exclusive `u32` borrows to a scoped entry. One invocation runs on a native worker and the other runs on the caller's thread. It returns `Completed` after both return, or `Failed(u32)` if the worker could not be started. No entry is invoked if creation fails.
+
+`parallel_atomic_u32(entry, atomic)` runs both invocations with a shared borrow of the same `AtomicU32` and uses the same completion rules. Create the handle with `new_atomic_u32(allocator, initial)` and consume it with `release_atomic_u32`. `atomic_u32_load` returns the current value. `atomic_u32_fetch_add` adds with unsigned wraparound and returns the previous value. Both operations use sequentially consistent ordering and return `Empty` if allocation failed.
+
+`parallel_mutex_u32(entry, mutex)` shares a `MutexU32` between the two invocations. Use `new_mutex_u32(allocator, initial)` and `release_mutex_u32` to manage the handle. `mutex_u32_with(mutex, entry)` runs a `ScopedThreadEntry` while it holds the lock. The entry takes an exclusive borrow of the protected value and returns `unit`. `mutex_u32_load` reads the value under the same lock. Operations on an unavailable handle return `Failed(ENOMEM)`.
+
+`parallel_channel_u32(left, right, channel)` runs two independently selected callbacks with shared access to one channel. `new_channel_u32(allocator)` creates a single-slot channel. `channel_u32_try_send` returns `Sent` or `Full`. `channel_u32_try_receive` removes a value and returns `Received(u32)`, or returns `Empty` when there is no message. Both operations use sequentially consistent atomic operations and return `Unavailable` if allocation failed. `release_channel_u32` consumes the handle.

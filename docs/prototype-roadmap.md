@@ -27,7 +27,18 @@ For each platform claimed to support the C performance goal, pin a versioned ben
 
 ## Phase 4 Language Extensions for Bootstrapping
 
-The prototype already supports enums with scalar payloads and exhaustive branching. The standard library uses them to express byte access and read results. Continue extending the user-defined types and standard library interfaces needed to write the frontend. Each extension defines canonical syntax, static rules, interface and cache impacts, diagnostics, and acceptance cases. Use those cases to verify the Rust frontend before bootstrapping.
+The prototype supports enums with scalar or concrete owned resource payloads and exhaustive branching. The standard library uses them to express byte access and read results. Continue extending the user-defined types and standard library interfaces needed to write the frontend. Each extension defines canonical syntax, static rules, interface and cache impacts, diagnostics, and acceptance cases. Use those cases to verify the Rust frontend before bootstrapping.
+
+### Ownership of fields and array elements
+
+Extend places from bindings to field and index projections. Distinct fields of a struct and distinct proven in-bounds array indices denote disjoint storage. An access to an entire aggregate overlaps its projections. When the checker cannot prove that two indices differ, treat those accesses as overlapping. Specify bounds failure before transferring ownership of an element.
+
+Track initialization at the same granularity. A move clears the subplace it reads. Unaffected initialized fields remain available, while an operation that reads or transfers the whole value requires all of its fields to be initialized. Reinitialization restores the moved subplace. A write to an initialized owned field requires its previous value to be consumed. Branches and loops must agree at joins on which subplaces still carry ownership obligations. Check those obligations on return, break, continue, and ordinary scope exit. For task cancellation, record which subplaces were initialized at the suspension point and release each of them exactly once through its declared cleanup operation.
+
+### References in aggregates
+
+Carry loan origins through fields and array elements. Check every origin when an aggregate escapes its current scope. Define a signature bound such as `'a: 'b` to mean that `'a` outlives `'b`. A call must prove each bound using the caller's visible region nesting and bounds before shortening a loan. For named reborrows, keep the source reference restricted for the lifetime of the derived loan, including when that loan is returned or stored in an aggregate.
+
 
 ## Phase 5 Bootstrapping and a Self-Implemented Backend
 
@@ -47,6 +58,14 @@ Demonstrate the capability on one documented target with two programs written in
 
 - Implement an arena allocator over caller-supplied storage. Verify object layout, allocation alignment, and exhaustion, and check that the allocator only uses the supplied region for allocation.
 - Implement a minimal memory-mapped I/O driver. Exercise it on hardware or an emulator and inspect the optimized machine code for the specified access width and ordering, including any required barriers.
+
+## Native Thread Safety
+
+The native thread interface passes a `u32` or a system-allocated `ByteBuffer` in each direction. Scoped calls support disjoint mutable `u32` borrows and shared atomic, mutex, or channel handles. The compiler checks each entry signature and effect set. Ownership and borrowing govern access to handles and scoped arguments. [Thread interface](../stdlib/README.md#stdthread)
+
+1. Generalize ownership transfer to typed entries and results. Check transfer eligibility through nested types and specify where native resources may be released.
+2. Generalize shared access, mutex payloads, and channel messages. Define separate endpoint ownership and channel closure.
+3. Generalize scoped calls to captured borrows and multiple workers. Check shared and exclusive captures against the parent and other live workers, including across early exits.
 
 ## Async Tasks and Coroutines
 

@@ -1,6 +1,6 @@
 # Core Syntax
 
-This document defines the prototype's core syntax, including enums with scalar payloads and exhaustive branching. The examples use ordinary function call syntax for built-in arithmetic operations and library interfaces.
+This document defines the prototype's core syntax, including enums with scalar and owned resource payloads and exhaustive branching. The examples use ordinary function call syntax for built-in arithmetic operations and library interfaces.
 
 ## Lexical Rules
 
@@ -23,7 +23,8 @@ Quotation marks denote literal symbols, square brackets denote optional items, b
 ```ebnf
 program     = { module | import | enum_decl | function | foreign_fn } ;
 enum_decl   = [ "pub" ] "enum" ident "{" variant { "," variant } [ "," ] "}" ;
-variant     = ident [ "(" plain_type { "," plain_type } [ "," ] ")" ] ;
+variant     = ident [ "(" payload_type { "," payload_type } [ "," ] ")" ] ;
+payload_type = plain_type | "own" ident [ type_args ] ;
 module      = [ "pub" ] "mod" ident ";" ;
 import      = "use" ( "crate" | ident ) "::" ident { "::" ident } ";" ;
 function    = [ "pub" ] (
@@ -205,9 +206,9 @@ The standard library's generic containers retain type arguments in owned and bor
 
 ### Enums and Exhaustive Branching
 
-An enum has at least one variant, and variant names are unique within the enum. A variant may carry any number of fields of type `bool`, an unsigned integer type, `f32`, or `f64`. Write `Type::Variant` for a variant with no fields or `Type::Variant(first, second)` to supply fields in declaration order. The compiler checks the number and type of the arguments and evaluates them left to right. Enum identity comes from its declaration, even when two modules define identical enums. Import a public enum explicitly to name it outside its defining module.
+An enum has at least one variant, and variant names are unique within the enum. A variant may carry any number of fields of type `bool`, an unsigned integer type, `f32`, `f64`, or a concrete resource type such as `own ByteBuffer`. Write `Type::Variant` for a variant with no fields or `Type::Variant(first, second)` to supply fields in declaration order. The compiler checks the number and type of the arguments and evaluates them left to right. Enum identity comes from its declaration, even when two modules define identical enums. Import a public enum explicitly to name it outside its defining module.
 
-`match` evaluates the expression once and executes one block based on the variant. Each variant must appear in its own arm exactly once. Write `.Variant` without parentheses for a variant with no fields. Write `.Variant(first, second)` to bind each field in declaration order. Each binding is immutable and scoped to its arm. Every arm is subject to the usual control flow, borrowing, and resource checks. Enums can be passed and copied by value.
+`match` evaluates the expression once and executes one block based on the variant. Each variant must appear in its own arm exactly once. Write `.Variant` without parentheses for a variant with no fields. Write `.Variant(first, second)` to bind each field in declaration order. Each binding is immutable and scoped to its arm. Every arm is subject to the usual control flow, borrowing, and resource checks. An enum is copyable when all of its variants have scalar payloads or no payloads. If any variant owns a resource, move the enum out of its binding when passing, returning, or matching it. For example, `match move(slot)` transfers ownership to the bindings of the selected arm. Each owned payload binding must be consumed on every reachable exit from that arm. The same move rule applies to a value currently holding a payload-free variant. A tag test on a named binding preserves ownership. Task signatures and task step types accept copyable enums.
 
 A `match split_bytes_mut(move(view), at)` has one `.Split(left, right)` arm and one `.OutOfBounds` arm in either order. `view_len`, `load_byte`, and `store_byte` take a binding name as their first argument. `view_bytes_mut['r]` uses ordinary call syntax. [Mutable byte views](mutable-byte-views.md)
 
@@ -287,7 +288,7 @@ A coroutine can declare a scalar resume input using `resumes Type` after its yie
 - `is_complete(task)` reports whether the task has completed or been cancelled. `cancel(task)` terminates the task and releases its constructed child frames. Cancelling a completed or already cancelled task is allowed. Polling or resuming a completed or cancelled task returns `.Terminated`. Scope exit releases frames created in that scope, including unstarted tasks.
 - A named task must be advanced or cancelled on every reachable ordinary exit from its scope. A single `poll` satisfies the obligation on the path where it runs, including when it returns `.Pending`. `let _ = start_task(allocator, work(), return failure);` evaluates the arguments and releases the resulting frame immediately without starting its body.
 - Direct `.await`, `join`, `race`, and `timeout` require tasks with no prior advancement or cancellation on any incoming path. In an async function, `.await` can appear inside arguments, conditions, short-circuit expressions and enum payloads. Evaluation proceeds left to right. Short-circuit expressions skip the unselected operand.
-- Task parameters and results support scalars, `unit`, ordinary enums and type parameters with a `Copy` bound. Task parameters can also carry `TaskAllocator` and `TaskClock`. Coroutine yield and resume types are concrete scalars or `unit`. Task handles are local to the scope that creates them.
+- Task parameters and results support scalars, `unit`, copyable enums and type parameters with a `Copy` bound. Task parameters can also carry `TaskAllocator` and `TaskClock`. Coroutine yield and resume types are concrete scalars or `unit`. Task handles are local to the scope that creates them.
 - Task effects are checked when advancing the task. Argument evaluation follows the ordinary effect rules. A suspension point requires all owned resources to have been consumed. References and byte views may stay live across suspension under the ordinary borrowing and region rules.
 - `sleep_ms(clock, duration).await` takes a `TaskClock` and a `u64` duration in milliseconds and requires the `nondeterministic` effect. The standard provider uses the system monotonic clock. Manual `poll` returns `.Pending` before the deadline and the caller decides when to poll again.
 - `join(left, right).await` advances two `unit` futures and waits for both to finish. `race(left, right).await` accepts two futures with the same output type, returns the first available result and cancels the other future. Both poll from left to right. These operations accept bindings or `start_task` expressions and are available when their names do not resolve to functions in scope.

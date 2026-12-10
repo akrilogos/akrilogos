@@ -37,6 +37,10 @@ jobs:
           openssl_prefix=$(brew --prefix openssl@3)
           echo "CPATH=$openssl_prefix/include" >> "$GITHUB_ENV"
           echo "LIBRARY_PATH=$openssl_prefix/lib" >> "$GITHUB_ENV"
+      - name: Test native thread runtime
+        run: |
+          clang -std=c11 -Wall -Wextra -Werror -O2 -pthread tests/stdlib_thread/runtime.c -o "$RUNNER_TEMP/ak-thread-runtime"
+          "$RUNNER_TEMP/ak-thread-runtime"
       - name: Test
         run: |
           clang --version
@@ -94,10 +98,36 @@ jobs:
           persist-credentials: false
       - name: Install OpenSSL development files
         run: sudo apt-get update && sudo apt-get install -y libssl-dev
+      - name: Test native thread runtime
+        run: |
+          clang -std=c11 -Wall -Wextra -Werror -O2 -pthread tests/stdlib_thread/runtime.c -o "$RUNNER_TEMP/ak-thread-runtime"
+          "$RUNNER_TEMP/ak-thread-runtime"
       - name: Test
         run: |
           clang --version
           cargo +stable test --locked
+
+      - name: Check native lowering and adapters with AddressSanitizer and UBSan
+        env:
+          AK_TEST_SANITIZERS: address,undefined
+          ASAN_OPTIONS: detect_leaks=1:detect_stack_use_after_return=1
+        run: |
+          cargo +stable test --locked --test byte_views
+          cargo +stable test --locked --test cli task_driver_replays_allocation_failure_and_timer_wakes
+          cargo +stable test --locked --test stdlib checks_owned_and_scoped_native_thread_transfers
+          cargo +stable test --locked --test stdlib generated_scoped_thread_retries_after_native_create_failure
+          clang -std=c11 -Wall -Wextra -Werror -O2 -g -pthread -fsanitize=address,undefined -fno-sanitize-recover=all tests/stdlib_thread/runtime.c -o "$RUNNER_TEMP/ak-thread-runtime-asan"
+          "$RUNNER_TEMP/ak-thread-runtime-asan"
+
+      - name: Check native thread runtime for races
+        env:
+          TSAN_OPTIONS: halt_on_error=1
+          AK_TEST_SANITIZERS: thread
+        run: |
+          cargo +stable test --locked --test stdlib checks_owned_and_scoped_native_thread_transfers
+          cargo +stable test --locked --test stdlib generated_scoped_thread_retries_after_native_create_failure
+          clang -std=c11 -Wall -Wextra -Werror -O1 -g -pthread -fsanitize=thread tests/stdlib_thread/runtime.c -o "$RUNNER_TEMP/ak-thread-runtime-tsan"
+          "$RUNNER_TEMP/ak-thread-runtime-tsan"
 
       - name: Build compiler
         run: cargo +stable build --release --locked
@@ -145,6 +175,10 @@ jobs:
           persist-credentials: false
       - name: Install OpenSSL development files
         run: sudo apt-get update && sudo apt-get install -y libssl-dev
+      - name: Test native thread runtime
+        run: |
+          clang -std=c11 -Wall -Wextra -Werror -O2 -pthread tests/stdlib_thread/runtime.c -o "$RUNNER_TEMP/ak-thread-runtime"
+          "$RUNNER_TEMP/ak-thread-runtime"
       - name: Test
         run: |
           clang --version

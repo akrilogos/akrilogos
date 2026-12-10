@@ -1,3 +1,7 @@
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[path = "support/sanitizers.rs"]
+mod sanitizers;
+
 use std::{
     fs,
     io::Write,
@@ -1633,11 +1637,13 @@ use std::bytes::release_allocator;
 use std::thread::empty_thread;
 use std::thread::spawn;
 use std::thread::spawn_with_stack;
+use std::thread::status;
 use std::thread::join;
 use std::thread::detach;
 use std::thread::DetachThread;
 use std::thread::SpawnThread;
 use std::thread::ThreadExit;
+use std::thread::ThreadStatus;
 
 fn main() -> u32 effects(allocate, block, foreign, nondeterministic, release, spawn, sync) {
     var thread: own Thread = empty_thread();
@@ -1664,9 +1670,30 @@ fn main() -> u32 effects(allocate, block, foreign, nondeterministic, release, sp
     region 'detach {
         detached = detach['detach](borrow_mut['detach](background));
     }
+    var background_empty: bool = false;
+    region 'check_background {
+        match status['check_background](borrow['check_background](background)) {
+            .Empty { background_empty = true; }
+            .Running {}
+            .Finished {}
+        }
+    }
+    var worker_finished: bool = false;
+    loop {
+        region 'poll_thread {
+            match status['poll_thread](borrow['poll_thread](thread)) {
+                .Empty {}
+                .Running { continue; }
+                .Finished { worker_finished = true; }
+            }
+        }
+        break;
+    }
     release_allocator(move(allocator));
     let result: ThreadExit = join(move(thread));
     let background_result: ThreadExit = join(move(background));
+    if background_empty {} else { return 17u32; }
+    if worker_finished {} else { return 18u32; }
     match bad_stack {
         .Failed(error) {
             if eq_u32(error, 22u32) {} else { return 8u32; }
@@ -1927,6 +1954,314 @@ fn entry() -> ThreadEntry { return &worker; }
     assert!(
         String::from_utf8_lossy(&checked.stdout).contains("T001"),
         "{checked:?}"
+    );
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+#[cfg(all(
+    any(target_os = "linux", target_os = "macos"),
+    any(target_arch = "x86_64", target_arch = "aarch64")
+))]
+fn checks_owned_and_scoped_native_thread_transfers() {
+    if Command::new("clang").arg("--version").output().is_err() {
+        return;
+    }
+    let directory =
+        std::env::temp_dir().join(format!("akrilogos-thread-transfer-{}", std::process::id()));
+    fs::create_dir(&directory).unwrap();
+    let source = r#"
+use std::num::eq_u32;
+use std::bytes::append_byte;
+use std::bytes::byte_len;
+use std::bytes::empty_byte_buffer;
+use std::bytes::release_byte_buffer;
+use std::bytes::release_allocator;
+use std::bytes::system_allocator;
+use std::thread::AtomicU32Result;
+use std::thread::atomic_u32_fetch_add;
+use std::thread::atomic_u32_load;
+use std::thread::new_atomic_u32;
+use std::thread::parallel_atomic_u32;
+use std::thread::release_atomic_u32;
+use std::thread::BufferThreadExit;
+use std::thread::MutexU32Read;
+use std::thread::ReceiveU32;
+use std::thread::SendU32;
+use std::thread::channel_u32_try_receive;
+use std::thread::channel_u32_try_send;
+use std::thread::mutex_u32_load;
+use std::thread::mutex_u32_with;
+use std::thread::new_channel_u32;
+use std::thread::new_mutex_u32;
+use std::thread::parallel_channel_u32;
+use std::thread::parallel_mutex_u32;
+use std::thread::release_channel_u32;
+use std::thread::release_mutex_u32;
+use std::thread::DetachThread;
+use std::thread::ParallelThread;
+use std::thread::SpawnThread;
+use std::thread::empty_buffer_thread;
+use std::thread::spawn_buffer;
+use std::thread::spawn_buffer_with_stack;
+use std::thread::join_buffer;
+use std::thread::detach_buffer;
+use std::thread::parallel_u32;
+
+fn transform(input: own ByteBuffer) -> own ByteBuffer effects(allocate, foreign, release) {
+    var buffer = move(input);
+    let allocator = system_allocator();
+    let appended = append_byte(borrow_mut(buffer), borrow(allocator), 42u32);
+    release_allocator(move(allocator));
+    return move(buffer);
+}
+
+fn observe['a, T: Sync, N: Copy](value: &'a T, number: N) -> N {
+    return number;
+}
+
+fn increment['x](input: &'x mut u32) -> unit {
+    *input = add_wrapping_u32(*input, 1u32);
+    return unit;
+}
+
+fn count['x](counter: &'x AtomicU32) -> unit effects(foreign, nondeterministic, sync) {
+    var i = 0u32;
+    loop {
+        if eq_u32(i, 10000u32) { break; }
+        let previous = atomic_u32_fetch_add(counter, 1u32);
+        i = add_wrapping_u32(i, 1u32);
+    }
+    return unit;
+}
+
+fn update_mutex['x](mutex: &'x MutexU32) -> unit effects(block, foreign, nondeterministic, sync) {
+    var i = 0u32;
+    loop {
+        if eq_u32(i, 1000u32) { break; }
+        let status = mutex_u32_with(mutex, &increment);
+        i = add_wrapping_u32(i, 1u32);
+    }
+    return unit;
+}
+
+fn send_message['x](channel: &'x ChannelU32) -> unit effects(foreign, nondeterministic, sync) {
+    let sent = channel_u32_try_send(channel, 4294967295u32);
+    return unit;
+}
+
+fn reply['x](channel: &'x ChannelU32) -> unit effects(foreign, nondeterministic, sync) {
+    var attempts = 0u32;
+    loop {
+        match channel_u32_try_receive(channel) {
+            .Unavailable { return unit; }
+            .Empty {}
+            .Received(message) {
+                let sent = channel_u32_try_send(channel, add_wrapping_u32(message, 6u32));
+                return unit;
+            }
+        }
+        // Bound polling so a regression cannot hang the test process.
+        attempts = add_wrapping_u32(attempts, 1u32);
+        if eq_u32(attempts, 100000000u32) { return unit; }
+    }
+}
+
+fn main() -> u32 effects(allocate, block, foreign, nondeterministic, release, spawn, sync) {
+    let allocator = system_allocator();
+    var input = empty_byte_buffer();
+    var output = empty_byte_buffer();
+    var thread = empty_buffer_thread();
+    var fail_preserved = false;
+    var start_cleared = false;
+    var busy_preserved = false;
+    var joined = false;
+    var detached = false;
+    let appended = append_byte(borrow_mut(input), borrow(allocator), 7u32);
+    let output_appended = append_byte(borrow_mut(output), borrow(allocator), 8u32);
+
+    match spawn_buffer_with_stack(borrow_mut(thread), borrow(allocator), &transform, borrow_mut(input), 1usize) {
+        .Failed(error) { fail_preserved = eq_u32(error, 22u32) and eq_u32(byte_len(borrow(input)), 1u32); }
+        .Started {}
+        .AlreadyRunning {}
+    }
+    match spawn_buffer(borrow_mut(thread), borrow(allocator), &transform, borrow_mut(input)) {
+        .Started { start_cleared = eq_u32(byte_len(borrow(input)), 0u32); }
+        .AlreadyRunning {}
+        .Failed(error) {}
+    }
+    match spawn_buffer(borrow_mut(thread), borrow(allocator), &transform, borrow_mut(output)) {
+        .AlreadyRunning { busy_preserved = eq_u32(byte_len(borrow(output)), 1u32); }
+        .Started {}
+        .Failed(error) {}
+    }
+    match join_buffer(move(thread), borrow_mut(output)) {
+        .Returned { joined = eq_u32(byte_len(borrow(output)), 2u32); }
+        .Empty {}
+        .Failed(error) {}
+    }
+    var background = empty_buffer_thread();
+    match spawn_buffer(borrow_mut(background), borrow(allocator), &transform, borrow_mut(output)) {
+        .Started {
+            match detach_buffer(borrow_mut(background)) {
+                .Detached { detached = true; }
+                .Empty {}
+                .Failed(error) {}
+            }
+        }
+        .AlreadyRunning {}
+        .Failed(error) {}
+    }
+    let background_exit = join_buffer(move(background), borrow_mut(output));
+    release_byte_buffer(move(input));
+    release_byte_buffer(move(output));
+    let counter = new_atomic_u32(borrow(allocator), 10u32);
+    let mutex = new_mutex_u32(borrow(allocator), 20u32);
+    let observed = observe(borrow(mutex), 20u32);
+
+    let channel = new_channel_u32(borrow(allocator));
+    release_allocator(move(allocator));
+    var ran = false;
+    var final_count = 0u32;
+    match parallel_atomic_u32(&count, borrow(counter)) {
+        .Completed { ran = true; }
+        .Failed(error) {}
+    }
+    match atomic_u32_load(borrow(counter)) {
+        .Value(value) { final_count = value; }
+        .Empty {}
+    }
+    release_atomic_u32(move(counter));
+    var mutex_finished = false;
+    var protected_value = 0u32;
+    match parallel_mutex_u32(&update_mutex, borrow(mutex)) {
+        .Completed { mutex_finished = true; }
+        .Failed(error) {}
+    }
+    match mutex_u32_load(borrow(mutex)) {
+        .Value(value) { protected_value = value; }
+        .Failed(error) {}
+    }
+    release_mutex_u32(move(mutex));
+    let initial_send = channel_u32_try_send(borrow(channel), 0u32);
+    let full_send = channel_u32_try_send(borrow(channel), 1u32);
+    var saw_full = false;
+    match full_send {
+        .Full { saw_full = true; }
+        .Sent {}
+        .Unavailable {}
+    }
+    let initial_receive = channel_u32_try_receive(borrow(channel));
+    var saw_zero = false;
+    match initial_receive {
+        .Received(value) { saw_zero = eq_u32(value, 0u32); }
+        .Empty {}
+        .Unavailable {}
+    }
+    var channel_finished = false;
+    var saw_reply = false;
+    match parallel_channel_u32(&send_message, &reply, borrow(channel)) {
+        .Completed { channel_finished = true; }
+        .Failed(error) {}
+    }
+    match channel_u32_try_receive(borrow(channel)) {
+        .Received(value) { saw_reply = eq_u32(value, 5u32); }
+        .Empty {}
+        .Unavailable {}
+    }
+    release_channel_u32(move(channel));
+    if ran and eq_u32(final_count, 20010u32) {} else { return 3u32; }
+    if mutex_finished and eq_u32(protected_value, 2020u32) and eq_u32(observed, 20u32) {} else { return 4u32; }
+    if saw_full and saw_zero and channel_finished and saw_reply {} else { return 5u32; }
+
+    var left = 10u32;
+    var right = 20u32;
+    match parallel_u32(&increment, borrow_mut(left), borrow_mut(right)) {
+        .Completed {
+            if fail_preserved and start_cleared and busy_preserved and joined and detached
+                and eq_u32(left, 11u32) and eq_u32(right, 21u32) { return 0u32; }
+            return 1u32;
+        }
+        .Failed(error) { return 2u32; }
+    }
+}
+"#;
+    fs::write(directory.join("main.ak"), source).unwrap();
+    let built = compiler(&directory)
+        .args(["build", "--release", "main.ak", "-o", "program"])
+        .output()
+        .unwrap();
+    assert!(
+        built.status.success(),
+        "{}",
+        String::from_utf8_lossy(&built.stderr)
+    );
+    let status = Command::new(directory.join("program")).status().unwrap();
+    assert!(status.success(), "{status}");
+
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    if let Ok(mode) = std::env::var("AK_TEST_SANITIZERS") {
+        let emitted = compiler(&directory)
+            .args(["build", "--emit-llvm", "main.ak", "-o", "main.ll"])
+            .output()
+            .unwrap();
+        assert!(emitted.status.success(), "{emitted:?}");
+        sanitizers::run(
+            &directory,
+            &mode,
+            &[
+                std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/stdlib/thread.c")),
+                std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/stdlib/io.c")),
+            ],
+        );
+    }
+
+    for (valid, invalid, code) in [
+        ("borrow_mut(left), borrow_mut(right)", "borrow_mut(left), borrow_mut(left)", "B002"),
+        ("&transform, borrow_mut(input))", "&increment, borrow_mut(input))", "T001"),
+        ("parallel_atomic_u32(&count", "parallel_atomic_u32(&increment", "T001"),
+        ("fn transform(input: own ByteBuffer) -> own ByteBuffer effects(allocate, foreign, release)", "fn transform(input: own ByteBuffer) -> own ByteBuffer effects(allocate, foreign, io, release)", "T001"),
+    ] {
+        fs::write(directory.join("invalid.ak"), source.replace(valid, invalid)).unwrap();
+        let checked = compiler(&directory).args(["check", "--json", "invalid.ak"]).output().unwrap();
+        assert_eq!(checked.status.code(), Some(1), "{checked:?}");
+        let diagnostics: serde_json::Value = serde_json::from_slice(&checked.stdout).unwrap();
+        assert!(diagnostics["diagnostics"].as_array().unwrap().iter().any(|diagnostic| diagnostic["rule_id"] == code), "{checked:?}");
+    }
+    fs::remove_dir_all(directory).unwrap();
+}
+
+#[test]
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+fn generated_scoped_thread_retries_after_native_create_failure() {
+    if Command::new("clang").arg("--version").output().is_err() {
+        return;
+    }
+    let directory =
+        std::env::temp_dir().join(format!("akrilogos-thread-create-{}", std::process::id()));
+    fs::create_dir(&directory).unwrap();
+    fs::write(
+        directory.join("main.ak"),
+        include_str!("stdlib_thread/scoped_create_failure.ak"),
+    )
+    .unwrap();
+    let emitted = compiler(&directory)
+        .args(["build", "--emit-llvm", "main.ak", "-o", "main.ll"])
+        .output()
+        .unwrap();
+    assert!(emitted.status.success(), "{emitted:?}");
+
+    let project = Path::new(env!("CARGO_MANIFEST_DIR"));
+    let mode = std::env::var("AK_TEST_SANITIZERS").ok();
+    sanitizers::run_with_link_flags(
+        &directory,
+        mode.as_deref(),
+        &[
+            &project.join("stdlib/thread.c"),
+            &project.join("stdlib/io.c"),
+            &project.join("tests/stdlib_thread/scoped_create_failure.c"),
+        ],
+        &["-Wl,--wrap=pthread_create"],
     );
     fs::remove_dir_all(directory).unwrap();
 }

@@ -304,6 +304,28 @@ fn enum_payload_growth_invalidates_cached_callers() {
     let (expanded, cache) = project.compile(CompileMode::Executable);
     assert_ne!(expanded, initial);
     assert_eq!(cache.stats(), &stats(2, 2, 2));
+    cache.save();
+
+    project.write(
+        "helper.ak",
+        &helper.replace("Value(u32)", "Value(own ByteBuffer)"),
+    );
+    let (edited, mut cache) = project.load();
+    let expected = edited.check();
+    assert!(
+        expected
+            .items
+            .iter()
+            .any(|diagnostic| diagnostic.code == "O003"),
+        "{expected:?}"
+    );
+    assert_eq!(edited.check_incremental(&mut cache), expected);
+    assert_eq!(
+        edited
+            .compile_incremental(CompileMode::Executable, &mut cache)
+            .unwrap_err(),
+        expected
+    );
 }
 
 #[test]
@@ -344,6 +366,67 @@ fn warm_snapshots_skip_frontend_work_and_keep_current_diagnostic_locations() {
     assert!(missing
         .compile_incremental(CompileMode::Executable, &mut cache)
         .is_err());
+}
+
+#[test]
+fn changing_a_returned_borrow_origin_rechecks_the_cached_caller() {
+    let project = Workspace::new("borrow-origin");
+    project.write(
+        "main.ak",
+        &format!(
+            r#"
+mod helper;
+use helper::select;
+fn main() -> u32 {{
+    {}
+    let left = 7;
+    var right = 9;
+    region 'r {{
+        let chosen = select['r](borrow['r](left), borrow['r](right));
+        right = 11;
+        return *chosen;
+    }}
+}}
+"#,
+            padding(200)
+        ),
+    );
+    let signature = "pub fn select['r](left: &'r u32, right: &'r u32) -> &'r u32";
+    project.write(
+        "helper.ak",
+        &format!("{signature} from(left) {{ return left; }}"),
+    );
+    let (original, cache) = project.compile(CompileMode::Executable);
+    cache.save();
+    let (warm, cache) = project.compile(CompileMode::Executable);
+    assert_eq!(warm, original);
+    assert_eq!(cache.stats().checked_functions, 0);
+
+    project.write(
+        "helper.ak",
+        &format!("{signature} from(right) {{ return right; }}"),
+    );
+    let (edited, mut cache) = project.load();
+    let expected = edited.check();
+    assert_eq!(expected.items.len(), 1, "{expected:?}");
+    assert_eq!(expected.items[0].code, "B002");
+    assert_eq!(edited.check_incremental(&mut cache), expected);
+    cache.save();
+
+    let (edited, mut cache) = project.load();
+    assert_eq!(
+        edited
+            .compile_incremental(CompileMode::Executable, &mut cache)
+            .unwrap_err(),
+        expected
+    );
+
+    project.write(
+        "helper.ak",
+        &format!("{signature} from(left) {{ return left; }}"),
+    );
+    let (restored, _) = project.compile(CompileMode::Executable);
+    assert_eq!(restored, original);
 }
 
 #[test]
@@ -403,4 +486,191 @@ fn cached_recursive_tasks_remap_frame_constructors_and_cleanup() {
     let (warm, cache) = workspace.compile(CompileMode::Executable);
     assert_eq!(cold, warm);
     assert_eq!(cache.stats(), &stats(1, 1, 1));
+}
+
+#[test]
+fn exclusive_return_lifetime_and_origin_edits_agree_with_full_builds() {
+    let workspace = Workspace::new("exclusive-return");
+    let main = format!(
+        "mod helper; use helper::select;
+         fn main() -> u32 {{
+             {}
+             var left = 11u32;
+             var right = 22u32;
+             region 'r {{
+                 let result = select['r, 'r](borrow_mut['r](left), borrow_mut['r](right));
+                 right = 33u32;
+                 return *result;
+             }}
+         }}",
+        padding(200)
+    );
+    workspace.write("main.ak", &main);
+    let helper = "pub fn select['a, 'b](left: &'a mut u32, right: &'b mut u32)
+                  -> &'a mut u32 from(left) { return move(left); }";
+    let run = |expected| {
+        if std::process::Command::new("clang")
+            .arg("--version")
+            .output()
+            .is_err()
+        {
+            return;
+        }
+        for profile in [&[][..], &["--release"][..]] {
+            for incremental in [&[][..], &["--no-incremental"][..]] {
+                let output = std::process::Command::new(env!("CARGO_BIN_EXE_ak"))
+                    .current_dir(&workspace.0)
+                    .env("XDG_CACHE_HOME", workspace.0.join("cli-cache"))
+                    .arg("run")
+                    .args(profile)
+                    .args(incremental)
+                    .arg("main.ak")
+                    .output()
+                    .unwrap();
+                assert_eq!(
+                    output.status.code(),
+                    Some(expected),
+                    "{}",
+                    String::from_utf8_lossy(&output.stderr)
+                );
+            }
+        }
+    };
+    workspace.write("helper.ak", helper);
+    let (initial, cache) = workspace.compile(CompileMode::Executable);
+    cache.save();
+    run(11);
+
+    workspace.write(
+        "helper.ak",
+        &helper.replace(
+            "-> &'a mut u32 from(left) { return move(left); }",
+            "-> &'b mut u32 from(right) { return move(right); }",
+        ),
+    );
+    let (edited, mut cache) = workspace.load();
+    let expected = edited.check();
+    assert_eq!(expected.items.len(), 1, "{expected:?}");
+    assert_eq!(expected.items[0].code, "B002");
+    assert_eq!(edited.check_incremental(&mut cache), expected);
+    cache.save();
+    let (edited, mut cache) = workspace.load();
+    assert_eq!(
+        edited
+            .compile_incremental(CompileMode::Executable, &mut cache)
+            .unwrap_err(),
+        expected
+    );
+    workspace.write("main.ak", &main.replace("right = 33u32;", "left = 33u32;"));
+    let (changed, cache) = workspace.compile(CompileMode::Executable);
+    assert_ne!(initial, changed);
+    cache.save();
+    run(22);
+}
+
+#[test]
+fn thread_bounds_follow_imported_enum_payload_changes() {
+    let project = Workspace::new("thread-bounds");
+    project.write(
+        "main.ak",
+        r#"
+mod worker;
+use worker::Message;
+use worker::verify;
+use std::collections::empty_array_list;
+use std::collections::release_array_list;
+use std::process::empty_command;
+
+fn main() -> u32 effects(foreign, release) {
+    verify[Message]();
+    let queue: own ArrayList[u8] = empty_array_list();
+    let answer = inspect(borrow(queue), 41u32);
+    release_array_list(move(queue));
+    return answer;
+}
+
+fn inspect['a, T: Sync, N: Copy](queue: &'a T, number: N) -> N {
+    return number;
+}
+"#,
+    );
+    let worker = "pub enum Message { Value(own ByteBuffer), Empty }
+                  pub fn verify[T: Send]() -> unit { return unit; }";
+    project.write("worker.ak", worker);
+    let (initial, cache) = project.compile(CompileMode::Executable);
+    cache.save();
+    let (warm, cache) = project.compile(CompileMode::Executable);
+    assert_eq!(initial, warm);
+    assert_eq!(cache.stats().checked_functions, 0);
+
+    project.write(
+        "worker.ak",
+        &worker.replace(
+            "Value(own ByteBuffer)",
+            "Value(own ByteBuffer, own Command)",
+        ),
+    );
+    let (edited, mut cache) = project.load();
+    let diagnostics = edited.check_incremental(&mut cache);
+    assert_eq!(diagnostics, edited.check());
+    assert!(
+        diagnostics.items.iter().any(|diagnostic| {
+            diagnostic.code == "T001"
+                && diagnostic.message.contains("Message::Value` payload 2")
+                && diagnostic.message.contains("Command")
+        }),
+        "{diagnostics:?}"
+    );
+}
+
+#[test]
+fn cached_thread_bound_reference_returns_preserve_target_types() {
+    let project = Workspace::new("thread-bound-reference");
+    let source = format!(
+        "fn shared['a, T: Sync](value: &'a T) -> &'a T from(value) {{
+             {} return value;
+         }}
+         fn read['a, T: Copy](value: &'a T) -> T {{
+             {} let reference = shared(value); return *reference;
+         }}
+         fn main() -> u32 {{
+             {} let value = 42u32;
+             return read(borrow(value));
+         }}",
+        padding(200),
+        padding(200),
+        padding(200),
+    );
+    project.write("main.ak", &source);
+    let (initial, cache) = project.compile(CompileMode::Executable);
+    assert!(initial.contains("load i32, ptr"));
+    cache.save();
+
+    project.write("main.ak", &format!("// shifted source\n{source}"));
+    let (warm, cache) = project.compile(CompileMode::Executable);
+    assert_eq!(warm, initial);
+    assert_eq!(cache.stats().checked_functions, 0);
+    assert_eq!(cache.stats().generated_instances, 0);
+    cache.save();
+
+    project.write(
+        "main.ak",
+        &source.replace("let value = 42u32;", "let value = 42u8;"),
+    );
+    let (invalid, mut cache) = project.load();
+    let expected = invalid.check();
+    assert!(!expected.is_empty());
+    assert_eq!(invalid.check_incremental(&mut cache), expected);
+    project.write(
+        "main.ak",
+        &source
+            .replace("let value = 42u32;", "let value = 42u8;")
+            .replace("fn main() -> u32", "fn main() -> unit")
+            .replace(
+                "return read(borrow(value));",
+                "let result = read(borrow(value)); return unit;",
+            ),
+    );
+    let (changed, _) = project.compile(CompileMode::Executable);
+    assert!(changed.contains("load i8, ptr"));
 }

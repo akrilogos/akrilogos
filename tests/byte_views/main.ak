@@ -1,5 +1,6 @@
 mod kernel;
 use kernel::write_three;
+use kernel::forward_buffer;
 use kernel::empty;
 use kernel::check_bounds;
 use std::bytes::append_byte;
@@ -9,6 +10,7 @@ use std::bytes::copy_byte_view;
 use std::bytes::fill_byte_view;
 use std::bytes::empty_byte_buffer;
 use std::bytes::release_allocator;
+use std::bytes::reserve_bytes;
 use std::bytes::release_byte_buffer;
 use std::bytes::system_allocator;
 use std::num::eq_u32;
@@ -118,6 +120,34 @@ fn exercise(buffer_input: own ByteBuffer, at: u32) -> u32 effects(foreign, relea
             release_byte_buffer(move(buffer));
             return 20;
         }
+        let forwarded = view_bytes_mut['r](forward_buffer(borrow_mut['r](buffer)));
+        match split_bytes_mut(move(forwarded), 2) {
+            .Split(left, right) {
+                loop {
+                    match split_bytes_mut(move(left), 3) {
+                        .Split(first, second) {
+                            release_byte_buffer(move(buffer));
+                            return 21;
+                        }
+                        .OutOfBounds {
+                            if !store_byte(right, 0, 77) {
+                                release_byte_buffer(move(buffer));
+                                return 22;
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+            .OutOfBounds {
+                release_byte_buffer(move(buffer));
+                return 23;
+            }
+        }
+        if !eq_u32(byte_at(borrow(buffer), 2), 77) {
+            release_byte_buffer(move(buffer));
+            return 24;
+        }
         clear_bytes(borrow_mut['r](buffer));
         if !split_edge(view_bytes_mut['r](borrow_mut['r](buffer)), 0, true) {
             release_byte_buffer(move(buffer));
@@ -164,6 +194,11 @@ fn main() -> u32 effects(allocate, foreign, release) {
             }
             index = wrapping_add_u32(index, 1);
         }
+    }
+    if !reserve_bytes(borrow_mut(buffer), borrow(allocator), 8192) {
+        release_byte_buffer(move(buffer));
+        release_allocator(move(allocator));
+        return 25;
     }
     release_allocator(move(allocator));
     return exercise(move(buffer), 2);

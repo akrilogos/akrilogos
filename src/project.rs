@@ -445,7 +445,18 @@ impl Project {
                     .extend(["Command", "Child"].map(String::from));
             }
             if self.standard_modules.contains_key("thread") {
-                options.resource_types.insert("Thread".into());
+                options.resource_types.extend(
+                    [
+                        "Allocator",
+                        "ByteBuffer",
+                        "Thread",
+                        "BufferThread",
+                        "AtomicU32",
+                        "MutexU32",
+                        "ChannelU32",
+                    ]
+                    .map(String::from),
+                );
             }
             if self.standard_modules.contains_key("collections") {
                 options.resource_types.extend(
@@ -704,7 +715,7 @@ fn standard_module(name: &str) -> Option<StandardModule> {
         "process" => (include_str!("../stdlib/process.ak"), RUNTIME),
         "thread" => (
             include_str!("../stdlib/thread.ak"),
-            &[("std-thread.c", include_str!("../stdlib/thread.c"))][..],
+            &[IO, ("std-thread.c", include_str!("../stdlib/thread.c"))][..],
         ),
         "unicode" => (include_str!("../stdlib/unicode.ak"), RUNTIME),
         _ => return None,

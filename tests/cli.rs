@@ -1,3 +1,6 @@
+#[path = "support/sanitizers.rs"]
+mod sanitizers;
+
 use std::{
     env, fs,
     path::{Path, PathBuf},
@@ -998,6 +1001,64 @@ async fn main(allocator: TaskAllocator, clock: TaskClock) -> u32 effects(allocat
 }
 
 #[test]
+fn owned_resources_must_not_cross_an_await_in_bindings_or_arguments() {
+    let dir = TestDir::new("owned-across-await");
+    let source = r#"
+use std::bytes::empty_byte_buffer;
+use std::bytes::release_byte_buffer;
+use std::num::eq_u32;
+
+async fn pause() -> u32 { yield; return 42; }
+
+fn consume(buffer: own ByteBuffer, value: u32) -> u32 effects(foreign, release) {
+    release_byte_buffer(move(buffer));
+    if eq_u32(value, 42) { return 0; }
+    return 1;
+}
+
+async fn main(allocator: TaskAllocator) -> u32 effects(allocate, foreign, release) {
+    let task = start_task(allocator, pause(), return 99);
+    BODY
+}
+"#;
+    let path = dir.0.join("main.ak");
+    for body in [
+        "let buffer = empty_byte_buffer(); let value = task.await; return consume(move(buffer), value);",
+        "return consume(empty_byte_buffer(), task.await);",
+    ] {
+        fs::write(&path, source.replace("BODY", body)).unwrap();
+        let checked = ak(&dir.0, &["check", "--json", "main.ak"]);
+        assert_eq!(checked.status.code(), Some(1));
+        let report: serde_json::Value = serde_json::from_slice(&checked.stdout).unwrap();
+        let diagnostics = report["diagnostics"].as_array().unwrap();
+        assert_eq!(diagnostics.len(), 1, "{report}");
+        assert_eq!(diagnostics[0]["rule_id"], "O003");
+
+        let built = ak(
+            &dir.0,
+            &["build", "--emit-llvm", "main.ak", "-o", "main.ll"],
+        );
+        assert_eq!(built.status.code(), Some(1));
+        assert!(String::from_utf8_lossy(&built.stderr).contains("O003"));
+        assert!(!dir.0.join("main.ll").exists());
+    }
+
+    fs::write(
+        &path,
+        source.replace(
+            "BODY",
+            "let value = task.await; return consume(empty_byte_buffer(), value);",
+        ),
+    )
+    .unwrap();
+    succeeded(ak(&dir.0, &["check", "main.ak"]));
+    if Command::new("clang").arg("--version").output().is_ok() {
+        succeeded(ak(&dir.0, &["run", "main.ak"]));
+        succeeded(ak(&dir.0, &["run", "--release", "main.ak"]));
+    }
+}
+
+#[test]
 fn coroutine_yield_receives_the_next_resume_value() {
     if Command::new("clang").arg("--version").output().is_err() {
         return;
@@ -1086,16 +1147,28 @@ fn task_driver_replays_allocation_failure_and_timer_wakes() {
     fs::write(
         dir.0.join("main.ak"),
         r#"
-extern "c" fn test_counts() -> u32 effects(foreign);
+use std::num::eq_u32;
 
-async fn pending(clock: TaskClock) -> unit effects(nondeterministic) {
+extern "c" fn test_counts() -> u32 effects(foreign);
+extern "c" fn mark_started() -> unit effects(foreign);
+
+async fn pending(clock: TaskClock) -> unit effects(foreign, nondeterministic) {
+    unsafe { mark_started() };
     sleep_ms(clock, 30).await;
     return unit;
 }
 
 async fn parent(allocator: TaskAllocator, clock: TaskClock) -> unit
-    effects(allocate, nondeterministic, release) {
+    effects(allocate, foreign, nondeterministic, release) {
     return start_task(allocator, pending(clock), return unit).await;
+}
+
+async fn second_child_fails(allocator: TaskAllocator, clock: TaskClock) -> u32
+    effects(allocate, foreign, nondeterministic, release) {
+    let left = start_task(allocator, pending(clock), return 5);
+    let right = start_task(allocator, pending(clock), return 6);
+    race(left, right).await;
+    return 7;
 }
 
 async fn main(allocator: TaskAllocator, clock: TaskClock) -> u32
@@ -1106,6 +1179,20 @@ async fn main(allocator: TaskAllocator, clock: TaskClock) -> u32
     sleep_ms(clock, 5).await;
     cancel(running);
     cancel(running);
+    if true {
+        let unstarted = start_task(allocator, parent(allocator, clock), return 8);
+        cancel(unstarted);
+        if !(poll(unstarted) is .Terminated) { return 9; }
+    }
+    if true {
+        let failed = start_task(allocator, second_child_fails(allocator, clock), return 10);
+        match poll(failed) {
+            .Ready(code) { if !eq_u32(code, 6) { return 11; } }
+            .Pending { return 12; }
+            .Terminated { return 13; }
+        }
+        cancel(failed);
+    }
     let _ = start_task(allocator, pending(clock), return unsafe { test_counts() });
     return 4;
 }
@@ -1120,16 +1207,28 @@ async fn main(allocator: TaskAllocator, clock: TaskClock) -> u32
             r#"
 #include <assert.h>
 
-static unsigned allocations, releases, waits;
+static unsigned allocations, releases, waits, started;
+static void *frames[8];
 static uint64_t ticks = 1;
 
 static void *allocate(const struct ak_task_allocator *allocator, size_t size) {
     (void)allocator;
-    return ++allocations == 4 ? NULL : malloc(size);
+    assert(allocations < 8);
+    unsigned id = allocations++;
+    if (id == 6 || id == 7) {
+        return NULL;
+    }
+    frames[id] = malloc(size);
+    assert(frames[id] != NULL);
+    return frames[id];
 }
 static void release(const struct ak_task_allocator *allocator, void *memory) {
     (void)allocator;
-    ++releases;
+    const unsigned cleanup_order[] = {0, 2, 3, 5, 4, 1};
+    assert(releases < sizeof(cleanup_order) / sizeof(cleanup_order[0]));
+    unsigned id = cleanup_order[releases++];
+    assert(memory == frames[id]);
+    frames[id] = NULL;
     free(memory);
 }
 const struct ak_task_allocator *ak_task_runtime_entry_allocator(void) {
@@ -1150,12 +1249,18 @@ const struct ak_task_clock *ak_task_runtime_entry_clock(void) {
     static const struct ak_task_clock clock = {now, test_clock_wait};
     return &clock;
 }
+void mark_started(void) {
+    ++started;
+}
 uint32_t test_counts(void) {
-    assert(allocations == 4 && releases == 2 && waits == 1);
+    assert(allocations == 8 && releases == 5 && waits == 1 && started == 1);
     return 0;
 }
 static void verify_cleanup(void) {
-    assert(releases == 3);
+    assert(releases == 6);
+    for (unsigned id = 0; id < 8; ++id) {
+        assert(frames[id] == NULL);
+    }
 }
 __attribute__((constructor)) static void install_cleanup_check(void) {
     assert(atexit(verify_cleanup) == 0);
@@ -1168,6 +1273,13 @@ __attribute__((constructor)) static void install_cleanup_check(void) {
         &dir.0,
         &["build", "--emit-llvm", "main.ak", "-o", "main.ll"],
     ));
+    if std::env::var("AK_TEST_SANITIZERS").as_deref() == Ok("address,undefined") {
+        sanitizers::run(
+            &dir.0,
+            "address,undefined",
+            &[std::path::Path::new("providers.c")],
+        );
+    }
     for profile in ["-O0", "-O2"] {
         succeeded(
             Command::new("clang")
@@ -1194,4 +1306,219 @@ __attribute__((constructor)) static void install_cleanup_check(void) {
     .unwrap();
     succeeded(ak(&dir.0, &["check", "main.ak"]));
     succeeded(ak(&dir.0, &["run", "main.ak"]));
+}
+
+#[test]
+fn owned_enum_payloads_and_reborrows_reach_native_code() {
+    if Command::new("clang").arg("--version").output().is_err() {
+        return;
+    }
+    let dir = TestDir::new("owned-enum");
+    fs::write(
+        dir.0.join("main.ak"),
+        r#"
+use std::bytes::empty_byte_buffer;
+use std::bytes::release_byte_buffer;
+use std::bytes::append_byte;
+use std::bytes::system_allocator;
+use std::bytes::release_allocator;
+use std::bytes::byte_len;
+use std::num::eq_u32;
+
+enum Slot {
+    Full(u32, own ByteBuffer),
+    Mixed(own ByteBuffer, u32, own ByteBuffer, u32),
+    Empty,
+}
+enum Owned { Value(own ByteBuffer) }
+
+fn unpack(value: Owned) -> own ByteBuffer {
+    match move(value) {
+        .Value(buffer) { return move(buffer); }
+    }
+}
+
+fn package(buffer: own ByteBuffer) -> Slot {
+    return Slot::Full(40, move(buffer));
+}
+
+fn release(slot: Slot) -> u32 effects(foreign, release) {
+    match move(slot) {
+        .Full(n, buffer) {
+            let size = byte_len(borrow(buffer));
+            release_byte_buffer(move(buffer));
+            return add_wrapping_u32(n, size);
+        }
+        .Mixed(first, left, second, right) {
+            let size = add_wrapping_u32(byte_len(borrow(first)), byte_len(borrow(second)));
+            release_byte_buffer(move(first));
+            release_byte_buffer(move(second));
+            return add_wrapping_u32(size, add_wrapping_u32(left, right));
+        }
+        .Empty { return 0; }
+    }
+}
+
+fn fill['r, 'a](buffer: &'r mut ByteBuffer, allocator: &'a Allocator) -> &'r mut ByteBuffer from(buffer) effects(allocate, foreign) {
+    let first = append_byte(borrow_mut(buffer), allocator, 65);
+    let second = append_byte(borrow_mut(buffer), allocator, 66);
+    return move(buffer);
+}
+
+fn main() -> u32 effects(allocate, foreign, release) {
+    if !eq_u32(release(Slot::Empty), 0) { return 2; }
+    let allocator = system_allocator();
+    var first = empty_byte_buffer();
+    var second = empty_byte_buffer();
+    let a = append_byte(borrow_mut(first), borrow(allocator), 7);
+    let b = append_byte(borrow_mut(second), borrow(allocator), 8);
+    let c = append_byte(borrow_mut(second), borrow(allocator), 9);
+    let unpacked = unpack(Owned::Value(move(first)));
+    let mixed = Slot::Mixed(move(unpacked), 10, move(second), 20);
+    if !eq_u32(release(move(mixed)), 33) {
+        release_allocator(move(allocator));
+        return 3;
+    }
+    var buffer = empty_byte_buffer();
+    region 'r {
+        let filled = fill['r, 'r](borrow_mut['r](buffer), borrow['r](allocator));
+        if !eq_u32(byte_len(borrow(filled)), 2) {
+            release_byte_buffer(move(buffer));
+            release_allocator(move(allocator));
+            return 1;
+        }
+    }
+    release_allocator(move(allocator));
+    let slot = package(move(buffer));
+    if slot is .Full { return release(move(slot)); }
+    return release(move(slot));
+}
+"#,
+    )
+    .unwrap();
+    succeeded(ak(
+        &dir.0,
+        &["build", "--emit-llvm", "main.ak", "-o", "main.ll"],
+    ));
+    let ir = fs::read_to_string(dir.0.join("main.ll")).unwrap();
+    assert!(ir.contains("{ i32, [2 x i64], [2 x ptr] }"));
+    assert!(ir.contains("{ i32, [0 x i64], [1 x ptr] }"));
+    for args in [
+        &["run", "main.ak"][..],
+        &["run", "--release", "main.ak"][..],
+    ] {
+        let output = ak(&dir.0, args);
+        assert_eq!(
+            output.status.code(),
+            Some(42),
+            "{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    }
+}
+
+#[test]
+fn thread_bound_reference_returns_preserve_concrete_types() {
+    if Command::new("clang").arg("--version").output().is_err() {
+        return;
+    }
+    let dir = TestDir::new("thread-bound-reference");
+    fs::write(
+        dir.0.join("main.ak"),
+        r#"
+use std::bytes::byte_len;
+use std::bytes::empty_byte_buffer;
+use std::bytes::release_byte_buffer;
+use std::collections::array_list_len;
+use std::collections::empty_array_list;
+use std::collections::release_array_list;
+use std::num::eq_u8;
+use std::num::eq_u32;
+use std::num::eq_u64;
+
+fn shared['a, T: Sync](value: &'a T) -> &'a T from(value) {
+    return value;
+}
+
+fn forward['a, T: Sync](value: &'a T) -> &'a T from(value) {
+    return shared(value);
+}
+
+fn read['a, T: Copy](value: &'a T) -> T {
+    let reference = forward(value);
+    return *reference;
+}
+
+fn exclusive['a, T: Send](value: &'a mut T) -> &'a mut T from(value) {
+    return move(value);
+}
+
+fn choose['a, T: Sync, N: Copy](value: &'a T, number: N) -> &'a T from(value) {
+    return shared(value);
+}
+
+fn main() -> u32 effects(foreign, release) {
+    let small = 7u8;
+    var value = 41u32;
+    let large = 4294967296u64;
+    let flag = true;
+    let buffer = empty_byte_buffer();
+    let list: own ArrayList[u8] = empty_array_list();
+    var valid = false;
+    region 'r {
+        let writable = exclusive['r, u32](borrow_mut['r](value));
+        *writable = 42;
+        let scalar = shared['r, u32](borrow['r](value));
+        let wide = choose(borrow['r](large), 1u16);
+        let bytes = forward(borrow['r](buffer));
+        let items = shared(borrow['r](list));
+        valid = eq_u32(*scalar, 42)
+            and eq_u64(*wide, 4294967296u64)
+            and eq_u8(read(borrow['r](small)), 7u8)
+            and read(borrow['r](flag))
+            and eq_u32(byte_len(borrow(bytes)), 0)
+            and eq_u32(array_list_len(borrow(items)), 0);
+    }
+    release_array_list(move(list));
+    release_byte_buffer(move(buffer));
+    if valid { return 0; }
+    return 1;
+}
+"#,
+    )
+    .unwrap();
+    for profile in [&[][..], &["--release"][..]] {
+        for incremental in [&[][..], &["--no-incremental"][..]] {
+            let mut args = vec!["run"];
+            args.extend(profile);
+            args.extend(incremental);
+            args.push("main.ak");
+            succeeded(ak(&dir.0, &args));
+        }
+    }
+    succeeded(ak(
+        &dir.0,
+        &["build", "--emit-llvm", "main.ak", "-o", "main.ll"],
+    ));
+    let ir = fs::read_to_string(dir.0.join("main.ll")).unwrap();
+    // Each erased reference function is shared across concrete target types.
+    assert_eq!(
+        ir.lines()
+            .filter(
+                |line| line.starts_with("define internal ptr ") && line.ends_with("(ptr %arg0) {")
+            )
+            .count(),
+        3,
+    );
+    #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+    if std::env::var("AK_TEST_SANITIZERS").as_deref() == Ok("address,undefined") {
+        sanitizers::run(
+            &dir.0,
+            "address,undefined",
+            &[Path::new(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/stdlib/io.c"
+            ))],
+        );
+    }
 }

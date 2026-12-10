@@ -4,6 +4,9 @@ use std::{fs, path::PathBuf, process::Command};
 
 use akrilogos::Project;
 
+#[path = "support/sanitizers.rs"]
+mod sanitizers;
+
 struct TestDir(PathBuf);
 
 impl TestDir {
@@ -198,4 +201,43 @@ fn native_byte_views_use_initialized_ranges_across_modules() {
     assert!(ir.contains("getelementptr inbounds i8"));
     assert!(ir.contains("load i8, ptr"));
     assert!(ir.contains("store i8 "));
+    if std::env::var("AK_TEST_SANITIZERS").as_deref() == Ok("address,undefined") {
+        fs::write(dir.0.join("main.ll"), ir).unwrap();
+        sanitizers::run(
+            &dir.0,
+            "address,undefined",
+            &[std::path::Path::new(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/stdlib/io.c"
+            ))],
+        );
+    }
+}
+
+#[test]
+fn native_byte_view_reads_preserved_bytes_after_failed_growth_and_retry() {
+    if Command::new("clang").arg("--version").output().is_err() {
+        return;
+    }
+    let dir = TestDir::new("failed-growth");
+    let root = dir.0.join("main.ak");
+    fs::write(&root, include_str!("byte_views/failure.ak")).unwrap();
+    fs::write(
+        dir.0.join("failure.c"),
+        include_str!("byte_views/failure.c"),
+    )
+    .unwrap();
+    let project = Project::load(&root).unwrap();
+    let ir = project.compile(akrilogos::CompileMode::Executable).unwrap();
+    fs::write(dir.0.join("main.ll"), ir).unwrap();
+    let mode = std::env::var("AK_TEST_SANITIZERS").ok();
+    sanitizers::run_with_link_flags(
+        &dir.0,
+        mode.as_deref(),
+        &[
+            std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/stdlib/io.c")),
+            std::path::Path::new("failure.c"),
+        ],
+        &["-Wl,--wrap=realloc", "-Wl,--wrap=free"],
+    );
 }

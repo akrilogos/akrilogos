@@ -19,10 +19,18 @@ pub struct EnumDecl {
     pub span: Span,
 }
 
+impl EnumDecl {
+    pub(crate) fn owns_resources(&self) -> bool {
+        self.variants
+            .iter()
+            .any(|variant| variant.payload.iter().any(|ty| matches!(ty, Type::Own(_))))
+    }
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct VariantDecl {
     pub name: String,
-    pub payload: Vec<String>,
+    pub payload: Vec<Type>,
     pub span: Span,
 }
 

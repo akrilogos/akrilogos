@@ -88,3 +88,20 @@ Conformance cases record rule IDs, source code, target configuration, and expect
 - **Optimization equivalence.** Compare regular and release builds of the same program with fixed inputs. Compare return values, observable state, failure paths, resource handoffs, and explicit effect events. Use replayable test providers for external inputs such as clocks and I/O. Cases for erasing static constraints also examine core paths without implicit runtime checks and verify that the generated IR contains no runtime operations solely for tracking ownership, lifetimes, or effects. [Runtime performance acceptance](prototype-roadmap.md#runtime-performance-acceptance)
 
 Language rule changes should update the specification, diagnostics, and cases together. For each release, replay conformance cases, keep dependencies locked, and check reproducibility for canonical IR, object files, and final binaries. [Builds and caching](build-and-cache.md#reproducible-builds)
+
+## Native sanitizer replay
+
+On Linux x86-64 with a Clang installation that provides the sanitizer runtimes, replay the generated-code checks from the repository root.
+
+```sh
+AK_TEST_SANITIZERS=address,undefined cargo test --locked --test byte_views
+AK_TEST_SANITIZERS=address,undefined cargo test --locked --test cli task_driver_replays_allocation_failure_and_timer_wakes
+AK_TEST_SANITIZERS=address,undefined cargo test --locked --test stdlib checks_owned_and_scoped_native_thread_transfers
+AK_TEST_SANITIZERS=address,undefined cargo test --locked --test stdlib generated_scoped_thread_retries_after_native_create_failure
+AK_TEST_SANITIZERS=thread cargo test --locked --test stdlib checks_owned_and_scoped_native_thread_transfers
+AK_TEST_SANITIZERS=thread cargo test --locked --test stdlib generated_scoped_thread_retries_after_native_create_failure
+```
+
+Each replay builds and runs at `-O0` and `-O2`. The harness marks emitted LLVM functions for AddressSanitizer or ThreadSanitizer and compiles the C adapters with the matching sanitizer. UBSan checks C adapter operations. LLVM IR is already lowered, so C frontend UBSan checks for language operations in generated functions require separate lowering assertions. The Linux CI job also runs the native thread fault-injection harness under both sanitizer configurations.
+
+The byte view fault test fails one reallocation and checks that the retry receives the original allocation, preserves the initialized prefix, and releases the final allocation once. The task provider checks which frames were started, the identity and order of deallocations, and cleanup when allocation of the second child fails. The scoped-thread test injects `pthread_create` failure, checks that both caller slots still hold their original values, then retries and checks both callback results after join.

@@ -1226,3 +1226,186 @@ fn task_boundaries_require_capabilities_and_effects() {
         "extern \"c\" fn ak_task_runtime_alloc(size: usize) -> usize effects(foreign);",
     );
 }
+
+#[test]
+fn checks_resource_enum_transfers_and_exit_obligations() {
+    let types = "enum Slot { Full(u32, own Item), Empty }";
+    accept(&format!(
+        "{types} fn f(item: own Item) -> Slot {{ return Slot::Full(42, move(item)); }}
+        fn g(slot: Slot, fallback: own Item) -> own Item {{
+            if slot is .Empty {{ }}
+            match move(slot) {{
+                .Full(n, item) {{ let other = Slot::Full(n, move(fallback)); return finish(move(other), move(item)); }}
+                .Empty {{ return move(fallback); }}
+            }}
+        }}
+        fn finish(slot: Slot, fallback: own Item) -> own Item {{ return g(move(slot), move(fallback)); }}"
+    ));
+    reject(
+        &format!("{types} fn f(slot: Slot) -> Slot {{ return slot; }}"),
+        "O001",
+        "slot",
+    );
+    reject(
+        &format!("{types} fn f(slot: Slot) -> unit {{ match move(slot) {{ .Full(n, item) {{ return unit; }} .Empty {{ return unit; }} }} }}"),
+        "O003",
+        "return",
+    );
+    reject(
+        &format!("{types} fn f(slot: Slot) -> bool {{ return move(slot) is .Empty; }}"),
+        "O003",
+        "move(slot)",
+    );
+    reject(
+        &format!("{types} fn f(slot: Slot) -> Slot {{ let moved = move(slot); if slot is .Empty {{ }} return move(moved); }}"),
+        "O001",
+        "slot",
+    );
+    let task = "async fn f(slot: Slot) -> Slot { return move(slot); }";
+    reject(&format!("{types} {task}"), "T005", task);
+    reject(
+        "enum Slot { Full(own Item, u32), Empty }
+         async fn value() -> u32 { return 1; }
+         fn consume(slot: Slot) -> unit { return consume(move(slot)); }
+         async fn make(allocator: TaskAllocator) -> unit effects(allocate, release) {
+             consume(Slot::Full(item(), start_task(allocator, value(), return unit).await));
+             return unit;
+         }
+         fn item() -> own Item { return item(); }",
+        "O003",
+        "unit",
+    );
+}
+
+#[test]
+fn checks_exclusive_returns_and_temporary_reborrows() {
+    let helpers = "
+        fn write['r](x: &'r mut u32) -> unit { *x = 42; return unit; }
+        fn echo['r](x: &'r mut u32) -> &'r mut u32 from(x) { return move(x); }
+        fn pair['r](x: &'r mut u32, y: &'r mut u32) -> unit { return unit; }
+        fn mix['r](x: &'r u32, y: &'r mut u32) -> unit { return unit; }
+        fn keep['r](x: &'r mut u32, other: u32) -> &'r mut u32 from(x) { return move(x); }
+    ";
+    accept(&format!(
+        "{helpers} fn forward['r](x: &'r mut u32) -> &'r mut u32 from(x) {{
+            write(borrow_mut(x)); *x = 43; return echo(move(x));
+        }}"
+    ));
+    reject(
+        &format!("{helpers} fn f['r](x: &'r mut u32) -> unit {{ return pair(borrow_mut(x), borrow_mut(x)); }}"),
+        "B002",
+        "borrow_mut(x)",
+    );
+    reject(
+        &format!("{helpers} fn f['r](x: &'r mut u32) -> unit {{ return mix(borrow(x), borrow_mut(x)); }}"),
+        "B002",
+        "borrow_mut(x)",
+    );
+    reject(
+        &format!("{helpers} fn f['r](x: &'r mut u32) -> u32 {{ let y = keep(borrow_mut(x), 0); return *y; }}"),
+        "B001",
+        "keep(borrow_mut(x), 0)",
+    );
+    reject(
+        &format!("{helpers} fn f['r](x: &'r mut u32, y: &'r mut u32) -> &'r mut u32 from(x) {{ return echo(move(y)); }}"),
+        "B001",
+        "echo(move(y))",
+    );
+    let through_loop = format!(
+        "{helpers} fn f(flag: bool) -> u32 {{
+            var value = 1;
+            region 'r {{
+                let forwarded = echo(borrow_mut['r](value));
+                loop {{
+                    if flag {{ write(borrow_mut(forwarded)); }} else {{}}
+                    break;
+                }}
+                value = 3;
+                return value;
+            }}
+        }}"
+    );
+    accept(&through_loop);
+    reject(
+        &through_loop.replace("loop {", "value = 3; loop {"),
+        "B002",
+        "value",
+    );
+}
+
+#[test]
+fn resource_moves_follow_argument_evaluation_and_task_failure_edges() {
+    let source = "
+fn inspect['r](item: &'r Item) -> u32 { return 1; }
+
+fn consume(buffer: own Item) -> u32 effects(foreign, release) {
+    return consume(move(buffer));
+}
+fn pair['r](buffer: &'r Item, n: u32) -> u32 { return n; }
+fn first(a: u32, b: u32) -> u32 { return a; }
+async fn work() -> unit { return unit; }
+";
+    accept(&format!(
+        "{source} fn f(buffer: own Item) -> u32 effects(foreign, release) {{
+            return first(inspect(borrow(buffer)), consume(move(buffer)));
+        }}"
+    ));
+    reject(
+        &format!(
+            "{source} fn f(buffer: own Item) -> u32 effects(foreign, release) {{
+                return pair(borrow(buffer), consume(move(buffer)));
+            }}"
+        ),
+        "B002",
+        "move(buffer)",
+    );
+    let task = format!(
+        "{source}
+fn f(buffer: own Item, allocator: TaskAllocator) -> u32
+    effects(allocate, foreign, release) {{
+    let _ = start_task(allocator, work(), return consume(move(buffer)));
+    return consume(move(buffer));
+}}
+"
+    );
+    accept(&task);
+    reject(
+        &task.replace("return consume(move(buffer)));", "return 1);"),
+        "O003",
+        "1",
+    );
+}
+
+#[test]
+fn distinguishes_thread_bounds_and_preserves_borrow_origins() {
+    accept(
+        "fn shared['a, T: Sync](value: &'a T) -> &'a T from(value) { return value; }
+         fn inspect['a, T: Sync](value: &'a T) -> &'a T from(value) {
+             return shared(value);
+         }
+         fn local(value: u32) -> u32 {
+             region 'r {
+                 let view = inspect['r, u32](borrow['r](value));
+                 return *view;
+             }
+         }",
+    );
+    reject(
+        "fn shared['a, T: Sync](value: &'a T) -> unit { return unit; }
+         fn inspect['a, T: Send](value: &'a T) -> unit { return shared(value); }",
+        "T001",
+        "value",
+    );
+    reject(
+        "fn shared['a, T: Sync](value: &'a T) -> &'a T from(value) { return value; }
+         fn invalid(value: u32) -> u32 { let view = shared(borrow(value)); return *view; }",
+        "B001",
+        "shared(borrow(value))",
+    );
+    reject(
+        "fn local['a](value: &'a Item) -> unit { return unit; }
+         fn invalid() -> unit { let entry = &local; return unit; }",
+        "T001",
+        "&local",
+    );
+}

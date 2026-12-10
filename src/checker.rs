@@ -9,7 +9,10 @@ use crate::{
     IncrementalCache,
 };
 
+mod concurrency;
 pub(crate) mod liveness;
+
+use concurrency::{Capability, ThreadEntry};
 
 use liveness::Liveness;
 
@@ -49,6 +52,14 @@ const EFFECTS: &[&str] = &[
     "spawn",
     "sync",
 ];
+
+pub(crate) fn thread_entry_type(name: &str) -> bool {
+    ThreadEntry::named(name).is_some()
+}
+
+fn worker_entry(function: &Function) -> Option<Type> {
+    ThreadEntry::for_function(function).map(|entry| plain(entry.name))
+}
 
 #[derive(Clone, Debug, Eq, Ord, PartialEq, PartialOrd)]
 struct LoanId(Span);
@@ -141,6 +152,17 @@ fn scalar(name: &str) -> bool {
     name == "bool" || INTEGER_TYPES.contains(&name) || FLOAT_TYPES.contains(&name)
 }
 
+fn resource_type(options: &CheckOptions, ty: &TypeName, copy: impl Fn(&str) -> bool) -> bool {
+    let arity = match ty.name.as_str() {
+        "ArrayList" | "StringHashMap" | "HashSet" | "Deque" | "BinaryHeap" => 1,
+        "HashMap" => 2,
+        _ => 0,
+    };
+    options.resource_types.contains(&ty.name)
+        && ty.args.len() == arity
+        && ty.args.iter().all(|arg| copy(arg))
+}
+
 pub fn check(program: &Program, diagnostics: &mut Diagnostics) {
     check_with_options(program, &CheckOptions::default(), diagnostics);
 }
@@ -157,7 +179,7 @@ pub fn check_with_options(
 // Token offsets within each function survive whitespace and comment edits.
 #[derive(Default, serde::Serialize, serde::Deserialize)]
 pub(crate) struct InferredTypes {
-    pub calls: BTreeMap<usize, Vec<String>>,
+    pub calls: BTreeMap<usize, Vec<TypeName>>,
     pub integers: BTreeMap<usize, String>,
     pub task_operations: BTreeSet<usize>,
 }
@@ -171,7 +193,8 @@ pub(crate) fn check_functions(
     let mut inferred_types = Vec::with_capacity(functions.definitions.len());
     for decl in &functions.enums {
         if scalar(&decl.name)
-            || matches!(decl.name.as_str(), "Str" | "ThreadEntry")
+            || decl.name == "Str"
+            || thread_entry_type(&decl.name)
             || task_capability(&decl.name)
             || options.resource_types.contains(&decl.name)
         {
@@ -190,11 +213,17 @@ pub(crate) fn check_functions(
                     format!("duplicate variant `{}`", variant.name),
                 ));
             }
-            if variant.payload.iter().any(|ty| !scalar(ty)) {
+            if variant.payload.iter().any(|ty| match ty {
+                Type::Plain(name) => !scalar(name),
+                Type::Own(name) => {
+                    !resource_type(options, name, |arg| arg == "unit" || scalar(arg))
+                }
+                _ => true,
+            }) {
                 diagnostics.push(Diagnostic::error(
                     variant.span,
                     "T001",
-                    "enum payloads require a scalar type",
+                    "enum payloads require a scalar or a concrete owned resource type",
                 ));
             }
         }
@@ -286,10 +315,21 @@ impl FunctionCheck<'_> {
         self.lifetime_param(name) || env.regions.contains_key(name)
     }
 
+    fn type_parameter_bound(&self, name: &str) -> Option<&str> {
+        self.function
+            .formals
+            .iter()
+            .find_map(|formal| match formal {
+                Formal::Type {
+                    name: parameter,
+                    bound,
+                } if parameter == name => Some(bound.as_str()),
+                _ => None,
+            })
+    }
+
     fn copy_type(&self, name: &str) -> bool {
-        name == "unit" || scalar(name) || self.function.formals.iter().any(|formal| {
-            matches!(formal, Formal::Type { name: formal_name, bound } if formal_name == name && bound == "Copy")
-        })
+        name == "unit" || scalar(name) || self.type_parameter_bound(name) == Some("Copy")
     }
 
     fn copy_value_type(&self, name: &str) -> bool {
@@ -297,14 +337,33 @@ impl FunctionCheck<'_> {
     }
 
     fn resource_type(&self, ty: &TypeName) -> bool {
-        let arity = match ty.name.as_str() {
-            "ArrayList" | "StringHashMap" | "HashSet" | "Deque" | "BinaryHeap" => 1,
-            "HashMap" => 2,
-            _ => 0,
-        };
-        self.options.resource_types.contains(&ty.name)
-            && ty.args.len() == arity
-            && ty.args.iter().all(|arg| self.copy_type(arg))
+        resource_type(self.options, ty, |arg| self.copy_type(arg))
+    }
+
+    fn concurrency_bound(&self, capability: Capability, actual: &TypeName) -> Result<(), String> {
+        let name = &actual.name;
+        let known = self.resource_type(actual)
+            || (actual.args.is_empty()
+                && (self.copy_value_type(name)
+                    || thread_entry_type(name)
+                    || task_capability(name)
+                    || self.type_parameter_bound(name).is_some()
+                    || self
+                        .functions
+                        .find_enum(self.function.span.file, name)
+                        .is_some()));
+        if !known {
+            return Err(format!("unknown type `{actual}`"));
+        }
+        capability.check_target(self.functions, self.function, actual)
+    }
+
+    fn owns_resources(&self, ty: &Type) -> bool {
+        match ty {
+            Type::Own(_) => true,
+            Type::Enum { id, .. } => self.functions.enums[*id].owns_resources(),
+            _ => false,
+        }
     }
 
     fn check_type(&mut self, env: &Env, ty: &Type, span: Span) -> bool {
@@ -316,7 +375,7 @@ impl FunctionCheck<'_> {
         }
         let valid = match ty {
             Type::Plain(name) => {
-                name == "ThreadEntry"
+                thread_entry_type(name)
                     || task_capability(name)
                     || self.copy_value_type(name)
                     || self
@@ -328,12 +387,18 @@ impl FunctionCheck<'_> {
             Type::Task { .. } => false,
             Type::TaskStep { kind, output } => {
                 (matches!(&**output, Type::Plain(name) if self.copy_type(name))
-                    || matches!(self.resolve_type(output), Type::Enum { .. }))
+                    || matches!(self.resolve_type(output), Type::Enum { id, .. }
+                        if !self.functions.enums[id].owns_resources()))
                     && !matches!(kind, TaskStepKind::Coroutine(item) if !task_scalar(item))
             }
             Type::Own(name) => self.resource_type(name),
             Type::Ref { target, .. } => {
-                (target.args.is_empty() && self.copy_value_type(&target.name))
+                (target.args.is_empty()
+                    && (self.copy_value_type(&target.name)
+                        || self
+                            .type_parameter_bound(&target.name)
+                            .and_then(Capability::from_bound)
+                            .is_some()))
                     || self.resource_type(target)
             }
         };
@@ -351,7 +416,7 @@ impl FunctionCheck<'_> {
         let start_errors = self.diagnostics.items.len();
         if function.kind.is_task() {
             let valid_type = |ty: &Type| {
-                matches!(self.resolve_type(ty), Type::Enum { .. })
+                matches!(self.resolve_type(ty), Type::Enum { id, .. } if !self.functions.enums[id].owns_resources())
                     || matches!(ty, Type::Plain(name) if self.copy_type(name))
             };
             if function
@@ -382,7 +447,8 @@ impl FunctionCheck<'_> {
                 ),
                 Formal::Type { name, bound } => {
                     if scalar(name)
-                        || matches!(name.as_str(), "Str" | "ThreadEntry")
+                        || name == "Str"
+                        || thread_entry_type(name)
                         || task_capability(name)
                         || self.options.resource_types.contains(name)
                         || self.functions.find_enum(function.span.file, name).is_some()
@@ -390,8 +456,12 @@ impl FunctionCheck<'_> {
                     {
                         self.error(function.span, "N001", format!("duplicate type `{name}`"));
                     }
-                    if bound != "Copy" {
-                        self.error(function.span, "T001", "only the `Copy` bound is supported");
+                    if bound != "Copy" && Capability::from_bound(bound).is_none() {
+                        self.error(
+                            function.span,
+                            "T001",
+                            "expected a `Copy`, `Send`, or `Sync` bound",
+                        );
                     }
                 }
                 _ => {}
@@ -432,20 +502,17 @@ impl FunctionCheck<'_> {
         self.check_type(&env, &function.result, function.span);
         let origins_valid = match &function.result {
             Type::Ref {
-                lifetime,
-                mutable: false,
-                ..
+                lifetime, mutable, ..
             } => {
                 let mut after = 0;
                 !function.origins.is_empty() && function.origins.iter().all(|origin| {
                     let Some(index) = function.params[after..].iter().position(|param| {
-                        &param.name == origin && matches!(&param.ty, Type::Ref { lifetime: param_lifetime, mutable: false, .. } if param_lifetime == lifetime)
+                        &param.name == origin && matches!(&param.ty, Type::Ref { lifetime: param_lifetime, mutable: param_mutable, .. } if param_lifetime == lifetime && param_mutable == mutable)
                     }) else { return false; };
                     after += index + 1;
                     true
                 })
             }
-            Type::Ref { mutable: true, .. } => false,
             _ => function.origins.is_empty(),
         };
         if matches!(function.result, Type::ByteView { .. }) {
@@ -546,8 +613,9 @@ impl FunctionCheck<'_> {
             let scalar_output = standard
                 && matches!(&param.ty, Type::Ref { mutable: true, target, .. } if matches!(target.name.as_str(), "u32" | "u64") && target.args.is_empty());
             let thread_entry = standard
-                && function.name == "ak_std_spawn_thread"
-                && param.ty == plain("ThreadEntry");
+                && matches!(&param.ty, Type::Plain(name)
+                    if ThreadEntry::named(name).is_some_and(|entry|
+                        entry.native_functions.contains(&function.name.as_str())));
             let static_text = standard
                 && matches!(
                     function.name.as_str(),
@@ -682,7 +750,7 @@ impl FunctionCheck<'_> {
                     self.diagnostics.push(diagnostic);
                 }
             }
-            if matches!(binding.ty, Type::Own(_)) && !binding.moved {
+            if self.owns_resources(&binding.ty) && !binding.moved {
                 let mut diagnostic = Diagnostic::error(
                     span,
                     "O003",
@@ -712,7 +780,7 @@ impl FunctionCheck<'_> {
         };
         for (name, binding) in &mut current.bindings {
             let incoming = &other.bindings[name];
-            if reachable && matches!(binding.ty, Type::Own(_)) && binding.moved != incoming.moved {
+            if reachable && self.owns_resources(&binding.ty) && binding.moved != incoming.moved {
                 self.error(
                     span,
                     "O004",
@@ -938,12 +1006,7 @@ impl FunctionCheck<'_> {
                 let variants: Vec<_> = decl
                     .variants
                     .iter()
-                    .map(|variant| {
-                        (
-                            variant.name.as_str(),
-                            variant.payload.iter().map(|ty| plain(ty)).collect(),
-                        )
-                    })
+                    .map(|variant| (variant.name.as_str(), variant.payload.clone()))
                     .collect();
                 return StatementFlow::Branch(self.match_arms(
                     env, &decl.name, &variants, arms, *span, loop_depth, reachable,
@@ -1257,7 +1320,7 @@ impl FunctionCheck<'_> {
         }
         if binding.moved {
             let rule = match binding.ty {
-                Type::Own(_) => "O001",
+                ref ty if self.owns_resources(ty) => "O001",
                 _ if binding.ty.is_exclusive() => "B002",
                 _ => return false,
             };
@@ -1338,7 +1401,7 @@ impl FunctionCheck<'_> {
             return;
         };
         if place.deref {
-            if !self.access(env, &binding, &place.name, place.span, false, reachable) {
+            if !self.access(env, &binding, &place.name, place.span, true, reachable) {
                 return;
             }
             if let Type::Ref {
@@ -1372,7 +1435,7 @@ impl FunctionCheck<'_> {
         if !self.loan_access(env, &place.name, place.span, true, reachable) {
             return;
         }
-        if reachable && matches!(binding.ty, Type::Own(_)) && !binding.moved {
+        if reachable && self.owns_resources(&binding.ty) && !binding.moved {
             self.error(
                 place.span,
                 "O002",
@@ -1399,7 +1462,7 @@ impl FunctionCheck<'_> {
             || env
                 .bindings
                 .values()
-                .any(|binding| !binding.moved && matches!(binding.ty, Type::Own(_)))
+                .any(|binding| !binding.moved && self.owns_resources(&binding.ty))
         {
             self.error(
                 span,
@@ -1668,8 +1731,33 @@ impl FunctionCheck<'_> {
                 variant,
                 variant_span,
             } => {
-                let info = self.expr(env, value, reachable)?;
-                let exists = match &info.ty {
+                // A tag test on a binding does not transfer its payload.
+                let binding = match &value.kind {
+                    ExprKind::Copy(place) if !place.deref => env
+                        .bindings
+                        .get(&place.name)
+                        .filter(|binding| matches!(binding.ty, Type::Enum { .. }))
+                        .map(|binding| (place, binding.clone())),
+                    _ => None,
+                };
+                let ty = if let Some((place, binding)) = binding {
+                    if !self.access(env, &binding, &place.name, place.span, false, reachable) {
+                        return None;
+                    }
+                    binding.ty
+                } else {
+                    let info = self.expr(env, value, reachable)?;
+                    if self.owns_resources(&info.ty) {
+                        self.error(
+                            value.span,
+                            "O003",
+                            "a tag test cannot discard an owned value",
+                        );
+                        return None;
+                    }
+                    info.ty
+                };
+                let exists = match &ty {
                     Type::Enum { id, .. } => self.functions.enums[*id]
                         .variants
                         .iter()
@@ -1684,7 +1772,7 @@ impl FunctionCheck<'_> {
                     self.error(
                         *variant_span,
                         "T004",
-                        format!("unknown variant `{variant}` for {}", info.ty),
+                        format!("unknown variant `{variant}` for {ty}"),
                     );
                     return None;
                 }
@@ -1764,18 +1852,27 @@ impl FunctionCheck<'_> {
                     return None;
                 };
                 let function = self.functions.definitions[index];
-                if function.body.is_some()
-                    && !function.kind.is_task()
-                    && function.formals.is_empty()
-                    && function.effects.is_empty()
-                    && function.result == plain("u32")
-                    && matches!(function.params.as_slice(), [param] if !param.comptime && param.ty == plain("u32"))
-                {
-                    Some(Value::new(plain("ThreadEntry")))
-                } else {
-                    self.error(span, "T001", "a thread entry requires an effect-free Akrilogos function taking and returning u32");
-                    None
+                if let [param] = function.params.as_slice() {
+                    for ty in [&param.ty, &function.result] {
+                        if let Err(reason) =
+                            Capability::Send.check_type(self.functions, function, ty)
+                        {
+                            let mut diagnostic = Diagnostic::error(
+                                span,
+                                "T001",
+                                format!("thread entry requires Send: {reason}"),
+                            );
+                            diagnostic.add_related(param.span, "worker parameter declared here");
+                            self.diagnostics.push(diagnostic);
+                            return None;
+                        }
+                    }
                 }
+                let Some(ty) = worker_entry(function) else {
+                    self.error(span, "T001", "invalid thread entry signature or effects");
+                    return None;
+                };
+                Some(Value::new(ty))
             }
             ExprKind::Unit => Some(Value::new(plain("unit"))),
             ExprKind::StringLiteral(_) => Some(Value::new(plain("Str"))),
@@ -1863,8 +1960,8 @@ impl FunctionCheck<'_> {
                         );
                         None
                     }
-                    Type::Own(_) => {
-                        self.error(span, "O001", "cannot copy an owned resource");
+                    ref ty if self.owns_resources(ty) => {
+                        self.error(span, "O001", "cannot copy a value that owns resources");
                         None
                     }
                     ty if ty.is_exclusive() => {
@@ -1892,7 +1989,7 @@ impl FunctionCheck<'_> {
                     );
                     return None;
                 }
-                if !matches!(binding.ty, Type::Own(_)) && !binding.ty.is_exclusive() {
+                if !self.owns_resources(&binding.ty) && !binding.ty.is_exclusive() {
                     self.error(
                         span,
                         "T001",
@@ -1950,17 +2047,19 @@ impl FunctionCheck<'_> {
                 if !valid {
                     self.error(span, "T001", "constructor must match the variant payload");
                 }
+                let enclosing_owned = env.owned_operands;
                 for (index, expr) in payload.iter().enumerate() {
-                    let expected = variant_decl.payload.get(index).map(|ty| plain(ty));
-                    if let Some(info) = self.expr_expected(env, expr, reachable, expected.as_ref())
-                    {
+                    let expected = variant_decl.payload.get(index);
+                    if let Some(info) = self.expr_expected(env, expr, reachable, expected) {
+                        env.owned_operands += usize::from(self.owns_resources(&info.ty));
                         if let Some(expected) = expected {
-                            valid &= self.require(&info, &expected, expr.span);
+                            valid &= self.require(&info, expected, expr.span);
                         }
                     } else {
                         valid = false;
                     }
                 }
+                env.owned_operands = enclosing_owned;
                 if !valid {
                     return None;
                 }
@@ -1982,6 +2081,7 @@ impl FunctionCheck<'_> {
         reachable: bool,
     ) -> Option<Value> {
         let binding = self.binding(env, name, span)?;
+        let temporary = matches!(lifetime, BorrowLifetime::Temporary(_));
         let lifetime = match lifetime {
             BorrowLifetime::Named(lifetime)
                 if !env
@@ -1998,6 +2098,40 @@ impl FunctionCheck<'_> {
             }
             BorrowLifetime::Named(lifetime) | BorrowLifetime::Temporary(lifetime) => lifetime,
         };
+        if temporary {
+            if let Type::Ref {
+                mutable: exclusive,
+                target,
+                ..
+            } = &binding.ty
+            {
+                if mutable && !exclusive {
+                    self.error(
+                        span,
+                        "B002",
+                        "exclusive reborrow requires an exclusive reference",
+                    );
+                    return None;
+                }
+                if !self.access(env, &binding, name, span, mutable, reachable) {
+                    return None;
+                }
+                let mut origins = binding.origins;
+                origins.insert(Origin::Local {
+                    loan: LoanId(span),
+                    binding: name.into(),
+                    mutable,
+                });
+                return Some(Value {
+                    origins,
+                    ..Value::new(Type::Ref {
+                        lifetime: lifetime.into(),
+                        mutable,
+                        target: target.clone(),
+                    })
+                });
+            }
+        }
         let Some(target) = reference_target(&binding.ty) else {
             let (code, message) = match &binding.ty {
                 Type::Plain(_) => ("T001", "borrowing thread entries is unsupported"),
@@ -2049,7 +2183,10 @@ impl FunctionCheck<'_> {
                 Some(plain("bool"))
             }
             ExprKind::StringLiteral(_) => Some(plain("Str")),
-            ExprKind::ThreadEntry(_) => Some(plain("ThreadEntry")),
+            ExprKind::ThreadEntry(name) => {
+                let index = self.functions.find(self.function.span.file, name)?;
+                worker_entry(self.functions.definitions[index])
+            }
             ExprKind::Copy(place) => {
                 let ty = &env.bindings.get(&place.name)?.ty;
                 match (place.deref, ty) {
@@ -2174,7 +2311,7 @@ impl FunctionCheck<'_> {
         } else {
             for (formal, actual) in callee.formals.iter().zip(actuals) {
                 if let (Formal::Type { name, .. }, Actual::Type(ty)) = (formal, actual) {
-                    types.insert(name.clone(), Some((ty.clone(), callee.span)));
+                    types.insert(name.clone(), Some((bare_type_name(ty), callee.span)));
                 }
             }
         }
@@ -2191,7 +2328,7 @@ impl FunctionCheck<'_> {
         let mut conflict = false;
         for (name, actual) in type_argument_pairs(pattern, actual) {
             if let Some(Some((expected, source))) = types.get(name) {
-                if expected != actual {
+                if *expected != actual {
                     conflict = true;
                     let mut diagnostic = Diagnostic::error(
                         span,
@@ -2415,7 +2552,7 @@ impl FunctionCheck<'_> {
                 self.expr_expected(env, arg, reachable, expected.as_ref())
             };
             if let Some(value) = &value {
-                env.owned_operands += usize::from(matches!(value.ty, Type::Own(_)));
+                env.owned_operands += usize::from(self.owns_resources(&value.ty));
                 env.operand_origins.extend(
                     value
                         .origins
@@ -2530,13 +2667,7 @@ impl FunctionCheck<'_> {
             });
             for formal in &callee.formals {
                 let (name, inferred) = match formal {
-                    Formal::Type { name, .. } => (
-                        name.as_str(),
-                        types
-                            .get(name)
-                            .and_then(Option::as_ref)
-                            .is_some_and(|(ty, _)| self.copy_type(ty)),
-                    ),
+                    Formal::Type { name, .. } => (name.as_str(), types[name].is_some()),
                     Formal::Lifetime(name) => (
                         name.as_str(),
                         lifetimes.get(name.as_str()).is_some_and(|lifetime| {
@@ -2553,7 +2684,7 @@ impl FunctionCheck<'_> {
         }
         for (formal, actual) in callee.formals.iter().zip(actuals) {
             match (formal, actual) {
-                (Formal::Type { .. }, Actual::Type(ty)) if self.copy_type(ty) => {}
+                (Formal::Type { .. }, Actual::Type(_)) => {}
                 (Formal::Lifetime(name), Actual::Lifetime(lifetime)) => {
                     if !self.visible_lifetime(env, lifetime) {
                         self.error(span, "B001", format!("unknown lifetime `'{lifetime}`"));
@@ -2565,6 +2696,25 @@ impl FunctionCheck<'_> {
                     self.error(span, "T001", "generic argument does not satisfy its formal");
                     return None;
                 }
+            }
+        }
+        for formal in &callee.formals {
+            let Formal::Type { name, bound } = formal else {
+                continue;
+            };
+            let (actual, source) = types[name].as_ref().expect("known type argument");
+            let result = match Capability::from_bound(bound) {
+                Some(capability) => self.concurrency_bound(capability, actual),
+                None if actual.args.is_empty() && self.copy_type(&actual.name) => Ok(()),
+                None => Err(format!("type `{actual}` does not satisfy {bound}")),
+            };
+            if let Err(reason) = result {
+                self.error(
+                    if inferring { *source } else { span },
+                    "T001",
+                    format!("generic argument `{name}` requires {bound}: {reason}"),
+                );
+                return None;
             }
         }
         if callee
@@ -2620,13 +2770,13 @@ impl FunctionCheck<'_> {
                 valid = false;
             }
         }
-        if valid && inferring {
+        if valid {
             let arguments: Vec<_> = callee
                 .formals
                 .iter()
                 .filter_map(|formal| match formal {
                     Formal::Type { name, .. } => Some(types[name].as_ref().unwrap().0.clone()),
-                    Formal::Lifetime(_) => None,
+                    _ => None,
                 })
                 .collect();
             if !arguments.is_empty() {
@@ -2828,11 +2978,18 @@ impl FunctionCheck<'_> {
     }
 }
 
-type TypeArguments = BTreeMap<String, Option<(String, Span)>>;
+type TypeArguments = BTreeMap<String, Option<(TypeName, Span)>>;
+
+fn bare_type_name(name: &str) -> TypeName {
+    TypeName {
+        name: name.into(),
+        args: Vec::new(),
+    }
+}
 
 fn reference_target(ty: &Type) -> Option<TypeName> {
     match ty {
-        Type::Plain(name) if name != "ThreadEntry" => Some(TypeName {
+        Type::Plain(name) if !thread_entry_type(name) => Some(TypeName {
             name: name.clone(),
             args: Vec::new(),
         }),
@@ -2844,9 +3001,7 @@ fn reference_target(ty: &Type) -> Option<TypeName> {
 fn type_argument_pairs<'a>(
     pattern: &'a Type,
     actual: &'a Type,
-) -> impl Iterator<Item = (&'a str, &'a str)> {
-    use std::slice::from_ref;
-
+) -> impl Iterator<Item = (&'a str, TypeName)> {
     let (mut pattern, mut actual) = (pattern, actual);
     while let (Type::TaskStep { output: left, .. }, Type::TaskStep { output: right, .. }) =
         (pattern, actual)
@@ -2854,9 +3009,10 @@ fn type_argument_pairs<'a>(
         pattern = left;
         actual = right;
     }
-    let (pattern, actual) = match (pattern, actual) {
-        (Type::Plain(pattern), Type::Plain(actual)) => (from_ref(pattern), from_ref(actual)),
-        (Type::Own(pattern), Type::Own(actual)) => target_arguments(pattern, actual),
+    let pair = match (pattern, actual) {
+        (Type::Plain(pattern), Type::Plain(actual)) => {
+            Some((pattern.as_str(), bare_type_name(actual)))
+        }
         (
             Type::Ref {
                 target: pattern,
@@ -2868,35 +3024,43 @@ fn type_argument_pairs<'a>(
                 mutable,
                 ..
             },
-        ) if expected_mutable == mutable => target_arguments(pattern, actual),
-        _ => (&[][..], &[][..]),
+        ) if expected_mutable == mutable && pattern.args.is_empty() => {
+            Some((pattern.name.as_str(), actual.clone()))
+        }
+        _ => None,
     };
-    pattern
-        .iter()
-        .zip(actual)
-        .map(|(param, actual)| (param.as_str(), actual.as_str()))
-}
-
-fn target_arguments<'a>(
-    pattern: &'a TypeName,
-    actual: &'a TypeName,
-) -> (&'a [String], &'a [String]) {
-    if pattern.args.is_empty() && actual.args.is_empty() {
+    let targets = match (pattern, actual) {
+        (Type::Own(pattern), Type::Own(actual)) if pattern.name == actual.name => {
+            Some((pattern, actual))
+        }
         (
-            std::slice::from_ref(&pattern.name),
-            std::slice::from_ref(&actual.name),
-        )
-    } else if pattern.name == actual.name && pattern.args.len() == actual.args.len() {
-        (&pattern.args, &actual.args)
-    } else {
-        (&[], &[])
-    }
+            Type::Ref {
+                target: pattern,
+                mutable: expected_mutable,
+                ..
+            },
+            Type::Ref {
+                target: actual,
+                mutable,
+                ..
+            },
+        ) if expected_mutable == mutable && pattern.name == actual.name => Some((pattern, actual)),
+        _ => None,
+    };
+    pair.into_iter()
+        .chain(targets.into_iter().flat_map(|(pattern, actual)| {
+            pattern
+                .args
+                .iter()
+                .zip(&actual.args)
+                .map(|(param, actual)| (param.as_str(), bare_type_name(actual)))
+        }))
 }
 
 fn infer_type_arguments(types: &mut TypeArguments, pattern: &Type, actual: &Type, span: Span) {
     for (param, actual) in type_argument_pairs(pattern, actual) {
         if let Some(argument) = types.get_mut(param) {
-            argument.get_or_insert_with(|| (actual.into(), span));
+            argument.get_or_insert((actual, span));
         }
     }
 }
@@ -2906,18 +3070,20 @@ fn substitute(ty: &Type, types: &TypeArguments, lifetimes: &BTreeMap<&str, &str>
         types
             .get(name)
             .and_then(Option::as_ref)
-            .map_or_else(|| name.to_owned(), |(ty, _)| ty.clone())
+            .map_or_else(|| bare_type_name(name), |(ty, _)| ty.clone())
     };
-    let apply = |target: &TypeName| TypeName {
-        name: if target.args.is_empty() {
+    let apply = |target: &TypeName| {
+        if target.args.is_empty() {
             actual(&target.name)
         } else {
-            target.name.clone()
-        },
-        args: target.args.iter().map(|arg| actual(arg)).collect(),
+            TypeName {
+                name: target.name.clone(),
+                args: target.args.iter().map(|arg| actual(arg).name).collect(),
+            }
+        }
     };
     match ty {
-        Type::Plain(name) => Type::Plain(actual(name)),
+        Type::Plain(name) => Type::Plain(actual(name).name),
         Type::Ref {
             lifetime,
             mutable,

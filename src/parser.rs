@@ -248,7 +248,7 @@ impl<'a> Parser<'a> {
     fn variant_decl(&mut self) -> Option<VariantDecl> {
         let start = self.span();
         let name = self.ident()?;
-        let payload = self.variant_payload(Self::plain_type)?;
+        let payload = self.variant_payload(Self::ty)?;
         Some(VariantDecl {
             name,
             payload,
