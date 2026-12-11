@@ -1,0 +1,197 @@
+name: Test and package
+description: Install the native toolchain, test the compiler, and package an alpha build
+
+inputs:
+  target:
+    description: Rust target triple used in the release archive name
+    required: true
+  openssl:
+    description: How to expose OpenSSL headers and libraries (brew, apt, or clang64)
+    required: true
+  runtime:
+    description: Run the native thread runtime harness
+    required: true
+  sanitizers:
+    description: Run AddressSanitizer, UBSan, and ThreadSanitizer checks
+    required: true
+  archive:
+    description: Release archive type, tar.gz or zip
+    required: true
+  deployment_target:
+    description: macOS deployment target, or empty on other platforms
+    required: false
+    default: ""
+  release_tag:
+    description: Alpha tag to package
+    required: false
+    default: ""
+  package:
+    description: Build the release archive for release-tag
+    required: true
+
+runs:
+  using: composite
+  steps:
+    - name: Install Rust stable
+      uses: dtolnay/rust-toolchain@d915a31d3cb64096b97269d1c7dd6373c82e7d31
+      with:
+        toolchain: stable
+
+    - name: Configure OpenSSL
+      if: inputs.openssl == 'brew'
+      shell: bash
+      run: |
+        openssl_prefix=$(brew --prefix openssl@3)
+        echo "CPATH=$openssl_prefix/include" >> "$GITHUB_ENV"
+        echo "LIBRARY_PATH=$openssl_prefix/lib" >> "$GITHUB_ENV"
+
+    - name: Install OpenSSL development files
+      if: inputs.openssl == 'apt'
+      shell: bash
+      run: sudo apt-get update && sudo apt-get install -y libssl-dev
+
+    - name: Install Clang and OpenSSL
+      if: inputs.openssl == 'clang64'
+      uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c # v2.34.0
+      with:
+        msystem: CLANG64
+        update: true
+        install: >-
+          mingw-w64-clang-x86_64-toolchain
+          mingw-w64-clang-x86_64-openssl
+
+    - name: Test native thread runtime
+      if: inputs.runtime == 'true'
+      shell: bash
+      run: |
+        clang -std=c11 -Wall -Wextra -Werror -O2 -pthread tests/stdlib_thread/runtime.c -o "$RUNNER_TEMP/ak-thread-runtime"
+        "$RUNNER_TEMP/ak-thread-runtime"
+
+    - name: Test
+      if: runner.os != 'Windows'
+      shell: bash
+      run: |
+        clang --version
+        cargo +stable test --locked
+
+    - name: Test
+      if: runner.os == 'Windows'
+      shell: pwsh
+      run: |
+        clang --version
+        cargo +stable test --locked
+
+    - name: Check native lowering and adapters with AddressSanitizer and UBSan
+      if: inputs.sanitizers == 'true'
+      shell: bash
+      env:
+        AK_TEST_SANITIZERS: address,undefined
+        ASAN_OPTIONS: detect_leaks=1:detect_stack_use_after_return=1
+      run: |
+        cargo +stable test --locked --test byte_views
+        cargo +stable test --locked --test cli task_driver_replays_allocation_failure_and_timer_wakes
+        cargo +stable test --locked --test stdlib checks_owned_and_scoped_native_thread_transfers
+        cargo +stable test --locked --test stdlib generated_scoped_thread_retries_after_native_create_failure
+        clang -std=c11 -Wall -Wextra -Werror -O2 -g -pthread -fsanitize=address,undefined -fno-sanitize-recover=all tests/stdlib_thread/runtime.c -o "$RUNNER_TEMP/ak-thread-runtime-asan"
+        "$RUNNER_TEMP/ak-thread-runtime-asan"
+
+    - name: Check native thread runtime for races
+      if: inputs.sanitizers == 'true'
+      shell: bash
+      env:
+        TSAN_OPTIONS: halt_on_error=1
+        AK_TEST_SANITIZERS: thread
+      run: |
+        cargo +stable test --locked --test stdlib checks_owned_and_scoped_native_thread_transfers
+        cargo +stable test --locked --test stdlib generated_scoped_thread_retries_after_native_create_failure
+        clang -std=c11 -Wall -Wextra -Werror -O1 -g -pthread -fsanitize=thread tests/stdlib_thread/runtime.c -o "$RUNNER_TEMP/ak-thread-runtime-tsan"
+        "$RUNNER_TEMP/ak-thread-runtime-tsan"
+
+    - name: Build compiler and run Hello World
+      if: runner.os != 'Windows'
+      shell: bash
+      run: |
+        cargo +stable build --release --locked
+        target/release/ak build --release examples/hello.ak -o target/release/hello
+        test "$(target/release/hello)" = 'Hello, World!'
+
+    - name: Build compiler and run Hello World
+      if: runner.os == 'Windows'
+      shell: pwsh
+      run: |
+        cargo +stable build --release --locked
+        target/release/ak.exe build --release examples/hello.ak -o target/release/hello.exe
+        $output = & (Resolve-Path 'target/release/hello.exe')
+        if ($output -ne 'Hello, World!') { throw "Unexpected Hello World output: $output" }
+
+    - name: Package tagged compiler
+      if: inputs.package == 'true' && inputs.archive == 'tar.gz'
+      shell: bash
+      env:
+        RELEASE_TAG: ${{ inputs.release_tag }}
+        RUST_TARGET: ${{ inputs.target }}
+        DEPLOYMENT_TARGET: ${{ inputs.deployment_target }}
+      run: |
+        set -euo pipefail
+        tag=$RELEASE_TAG
+        target=$RUST_TARGET
+        version=$(cargo +stable metadata --locked --no-deps --format-version 1 |
+          jq -er '.packages[] | select(.name == "akrilogos") | .version')
+        if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-alpha\.[0-9]+$ || "$tag" != "v$version" ]]; then
+          echo "Expected an alpha tag matching Cargo version $version, got $tag" >&2
+          exit 1
+        fi
+        if [[ -n "${DEPLOYMENT_TARGET:-}" ]]; then
+          export MACOSX_DEPLOYMENT_TARGET="$DEPLOYMENT_TARGET"
+        fi
+        cargo +stable build --release --locked --target "$target"
+        package="akrilogos-$tag-$target"
+        mkdir -p "dist/$package"
+        install -m755 "target/$target/release/ak" "dist/$package/ak"
+        install -m644 LICENSE README.md "dist/$package/"
+        test "$("dist/$package/ak" --version)" = "ak $version"
+        "dist/$package/ak" build --release examples/hello.ak -o target/release/packaged-hello
+        test "$(target/release/packaged-hello)" = 'Hello, World!'
+        (
+          cd dist
+          tar -czf "$package.tar.gz" "$package"
+          if command -v sha256sum >/dev/null 2>&1; then
+            sha256sum "$package.tar.gz" > "$package.tar.gz.sha256"
+          else
+            shasum -a 256 "$package.tar.gz" > "$package.tar.gz.sha256"
+          fi
+        )
+
+    - name: Package tagged compiler
+      if: inputs.package == 'true' && inputs.archive == 'zip'
+      shell: pwsh
+      env:
+        RELEASE_TAG: ${{ inputs.release_tag }}
+        RUST_TARGET: ${{ inputs.target }}
+      run: |
+        $ErrorActionPreference = 'Stop'
+        $tag = $env:RELEASE_TAG
+        $target = $env:RUST_TARGET
+        if ([string]::IsNullOrWhiteSpace($tag) -or [string]::IsNullOrWhiteSpace($target)) {
+          throw 'RELEASE_TAG and RUST_TARGET are required'
+        }
+        $version = (cargo +stable metadata --locked --no-deps --format-version 1 | ConvertFrom-Json).packages |
+          Where-Object name -eq 'akrilogos' |
+          Select-Object -ExpandProperty version
+        if ($tag -notmatch '^v\d+\.\d+\.\d+-alpha\.\d+$' -or $tag -ne "v$version") {
+          throw "Expected an alpha tag matching Cargo version $version, got $tag"
+        }
+        $package = "akrilogos-$tag-$target"
+        $packageDirectory = "dist/$package"
+        New-Item -ItemType Directory -Force $packageDirectory | Out-Null
+        Copy-Item target/release/ak.exe, LICENSE, README.md $packageDirectory
+        $compiler = Join-Path (Resolve-Path $packageDirectory) 'ak.exe'
+        $compilerVersion = & $compiler --version
+        if ($compilerVersion -ne "ak $version") { throw "Unexpected compiler version: $compilerVersion" }
+        & $compiler build --release examples/hello.ak -o target/release/packaged-hello.exe
+        if ((& (Resolve-Path 'target/release/packaged-hello.exe')) -ne 'Hello, World!') {
+          throw 'Packaged compiler failed the Hello World check'
+        }
+        Compress-Archive -Path $packageDirectory -DestinationPath "dist/$package.zip"
+        $hash = (Get-FileHash "dist/$package.zip" -Algorithm SHA256).Hash.ToLowerInvariant()
+        "$hash  $package.zip" | Set-Content "dist/$package.zip.sha256" -NoNewline

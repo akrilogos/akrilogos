@@ -15,284 +15,150 @@ on:
 permissions:
   contents: read
 
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'pull_request' && github.head_ref || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
 jobs:
-  macos:
-    name: Test and build on macOS (${{ matrix.target }})
+  build:
+    name: ${{ matrix.name }}
+    if: github.event_name != 'workflow_dispatch'
     strategy:
       fail-fast: false
       matrix:
         include:
-          - runner: macos-15
+          # macos-15 is deprecated. Deployment target stays 15.0 so the
+          # packaged compiler still runs on macOS 15 and later.
+          - name: Test and build on macOS (aarch64-apple-darwin)
+            runner: macos-26
             target: aarch64-apple-darwin
-          - runner: macos-15-intel
+            openssl: brew
+            runtime: true
+            deployment_target: "15.0"
+            archive: tar.gz
+            artifact: aarch64-apple-darwin
+          - name: Test and build on macOS (x86_64-apple-darwin)
+            runner: macos-26-intel
             target: x86_64-apple-darwin
+            openssl: brew
+            runtime: true
+            deployment_target: "15.0"
+            archive: tar.gz
+            artifact: x86_64-apple-darwin
+          - name: Test and build on Linux x86-64
+            runner: ubuntu-26.04
+            target: x86_64-unknown-linux-gnu
+            openssl: apt
+            runtime: true
+            sanitizers: true
+            archive: tar.gz
+            artifact: linux-x86-64
+          - name: Test and build on Linux arm64
+            runner: ubuntu-26.04-arm
+            target: aarch64-unknown-linux-gnu
+            openssl: apt
+            runtime: true
+            archive: tar.gz
+            artifact: linux-arm64
+          # windows-2025 is the current x64 image. Native codegen uses CLANG64;
+          # MINGW64 is deprecated. The Rust host binary remains windows-msvc.
+          - name: Test and build on Windows x86-64
+            runner: windows-2025
+            target: x86_64-pc-windows-msvc
+            openssl: clang64
+            archive: zip
+            artifact: windows-x86-64
     runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          ref: ${{ inputs.macos_tag && format('refs/tags/{0}', inputs.macos_tag) || github.ref }}
-      - name: Configure OpenSSL
-        run: |
-          openssl_prefix=$(brew --prefix openssl@3)
-          echo "CPATH=$openssl_prefix/include" >> "$GITHUB_ENV"
-          echo "LIBRARY_PATH=$openssl_prefix/lib" >> "$GITHUB_ENV"
-      - name: Test native thread runtime
-        run: |
-          clang -std=c11 -Wall -Wextra -Werror -O2 -pthread tests/stdlib_thread/runtime.c -o "$RUNNER_TEMP/ak-thread-runtime"
-          "$RUNNER_TEMP/ak-thread-runtime"
-      - name: Test
-        run: |
-          clang --version
-          cargo +stable test --locked
-      - name: Build compiler and run Hello World
-        run: |
-          cargo +stable build --release --locked
-          target/release/ak build --release examples/hello.ak -o target/release/hello
-          test "$(target/release/hello)" = 'Hello, World!'
-
-      - name: Package tagged compiler
-        if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
-        env:
-          RELEASE_TAG: ${{ inputs.macos_tag || github.ref_name }}
-          RUST_TARGET: ${{ matrix.target }}
-          MACOSX_DEPLOYMENT_TARGET: '15.0'
-        run: |
-          set -euo pipefail
-          version=$(cargo +stable metadata --locked --no-deps --format-version 1 |
-            jq -er '.packages[] | select(.name == "akrilogos") | .version')
-          if [[ ! "$RELEASE_TAG" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-alpha\.[0-9]+$ || "$RELEASE_TAG" != "v$version" ]]; then
-            echo "Expected an alpha tag matching Cargo version $version, got $RELEASE_TAG" >&2
-            exit 1
-          fi
-
-          cargo +stable build --release --locked --target "$RUST_TARGET"
-          package="akrilogos-$RELEASE_TAG-$RUST_TARGET"
-          mkdir -p "dist/$package"
-          install -m755 "target/$RUST_TARGET/release/ak" "dist/$package/ak"
-          install -m644 LICENSE README.md "dist/$package/"
-          test "$("dist/$package/ak" --version)" = "ak $version"
-          "dist/$package/ak" build --release examples/hello.ak -o target/release/packaged-hello
-          test "$(target/release/packaged-hello)" = 'Hello, World!'
-          cd dist
-          tar -czf "$package.tar.gz" "$package"
-          shasum -a 256 "$package.tar.gz" > "$package.tar.gz.sha256"
-
-      - name: Upload release files
-        if: github.ref_type == 'tag' || github.event_name == 'workflow_dispatch'
-        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+      - uses: ./.github/actions/test-and-package
         with:
-          name: ${{ matrix.target }}
+          target: ${{ matrix.target }}
+          openssl: ${{ matrix.openssl }}
+          runtime: ${{ matrix.runtime || false }}
+          sanitizers: ${{ matrix.sanitizers || false }}
+          archive: ${{ matrix.archive }}
+          deployment_target: ${{ matrix.deployment_target }}
+          release_tag: ${{ github.ref_name }}
+          package: ${{ github.ref_type == 'tag' }}
+      - name: Upload release files
+        if: github.ref_type == 'tag'
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ${{ matrix.artifact }}
           path: |
-            dist/*.tar.gz
-            dist/*.tar.gz.sha256
+            dist/*.${{ matrix.archive }}
+            dist/*.${{ matrix.archive }}.sha256
           if-no-files-found: error
 
-  linux:
-    name: Test and build on Linux x86-64
-    if: github.event_name != 'workflow_dispatch'
-    runs-on: ubuntu-26.04
+  macos-rebuild:
+    name: ${{ matrix.name }}
+    if: github.event_name == 'workflow_dispatch'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - name: Test and build on macOS (aarch64-apple-darwin)
+            runner: macos-26
+            target: aarch64-apple-darwin
+            openssl: brew
+            runtime: true
+            deployment_target: "15.0"
+            archive: tar.gz
+            artifact: aarch64-apple-darwin
+          - name: Test and build on macOS (x86_64-apple-darwin)
+            runner: macos-26-intel
+            target: x86_64-apple-darwin
+            openssl: brew
+            runtime: true
+            deployment_target: "15.0"
+            archive: tar.gz
+            artifact: x86_64-apple-darwin
+    runs-on: ${{ matrix.runner }}
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - name: Install OpenSSL development files
-        run: sudo apt-get update && sudo apt-get install -y libssl-dev
-      - name: Test native thread runtime
-        run: |
-          clang -std=c11 -Wall -Wextra -Werror -O2 -pthread tests/stdlib_thread/runtime.c -o "$RUNNER_TEMP/ak-thread-runtime"
-          "$RUNNER_TEMP/ak-thread-runtime"
-      - name: Test
-        run: |
-          clang --version
-          cargo +stable test --locked
-
-      - name: Check native lowering and adapters with AddressSanitizer and UBSan
-        env:
-          AK_TEST_SANITIZERS: address,undefined
-          ASAN_OPTIONS: detect_leaks=1:detect_stack_use_after_return=1
-        run: |
-          cargo +stable test --locked --test byte_views
-          cargo +stable test --locked --test cli task_driver_replays_allocation_failure_and_timer_wakes
-          cargo +stable test --locked --test stdlib checks_owned_and_scoped_native_thread_transfers
-          cargo +stable test --locked --test stdlib generated_scoped_thread_retries_after_native_create_failure
-          clang -std=c11 -Wall -Wextra -Werror -O2 -g -pthread -fsanitize=address,undefined -fno-sanitize-recover=all tests/stdlib_thread/runtime.c -o "$RUNNER_TEMP/ak-thread-runtime-asan"
-          "$RUNNER_TEMP/ak-thread-runtime-asan"
-
-      - name: Check native thread runtime for races
-        env:
-          TSAN_OPTIONS: halt_on_error=1
-          AK_TEST_SANITIZERS: thread
-        run: |
-          cargo +stable test --locked --test stdlib checks_owned_and_scoped_native_thread_transfers
-          cargo +stable test --locked --test stdlib generated_scoped_thread_retries_after_native_create_failure
-          clang -std=c11 -Wall -Wextra -Werror -O1 -g -pthread -fsanitize=thread tests/stdlib_thread/runtime.c -o "$RUNNER_TEMP/ak-thread-runtime-tsan"
-          "$RUNNER_TEMP/ak-thread-runtime-tsan"
-
-      - name: Build compiler
-        run: cargo +stable build --release --locked
-
-      - name: Run Hello World
-        run: |
-          target/release/ak build --release examples/hello.ak -o target/release/hello
-          test "$(target/release/hello)" = 'Hello, World!'
-
-      - name: Package tagged compiler
-        if: github.ref_type == 'tag'
-        shell: bash
-        run: |
-          version=$(cargo +stable metadata --locked --no-deps --format-version 1 |
-            jq -er '.packages[] | select(.name == "akrilogos") | .version')
-          if [[ ! "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-alpha\.[0-9]+$ || "$GITHUB_REF_NAME" != "v$version" ]]; then
-            echo "Expected an alpha tag matching Cargo version $version, got $GITHUB_REF_NAME" >&2
-            exit 1
-          fi
-
-          package="akrilogos-$GITHUB_REF_NAME-x86_64-unknown-linux-gnu"
-          install -Dm755 target/release/ak "dist/$package/ak"
-          install -m644 LICENSE README.md "dist/$package/"
-          cd dist
-          tar -czf "$package.tar.gz" "$package"
-          sha256sum "$package.tar.gz" > "$package.tar.gz.sha256"
-
+          ref: ${{ format('refs/tags/{0}', inputs.macos_tag) }}
+      - uses: ./.github/actions/test-and-package
+        with:
+          target: ${{ matrix.target }}
+          openssl: ${{ matrix.openssl }}
+          runtime: ${{ matrix.runtime }}
+          sanitizers: false
+          archive: ${{ matrix.archive }}
+          deployment_target: ${{ matrix.deployment_target }}
+          release_tag: ${{ inputs.macos_tag }}
+          package: true
       - name: Upload release files
-        if: github.ref_type == 'tag'
-        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: linux-x86-64
+          name: ${{ matrix.artifact }}
           path: |
-            dist/*.tar.gz
-            dist/*.tar.gz.sha256
-          if-no-files-found: error
-
-  linux-arm64:
-    name: Test and build on Linux arm64
-    if: github.event_name != 'workflow_dispatch'
-    runs-on: ubuntu-26.04-arm
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          persist-credentials: false
-      - name: Install OpenSSL development files
-        run: sudo apt-get update && sudo apt-get install -y libssl-dev
-      - name: Test native thread runtime
-        run: |
-          clang -std=c11 -Wall -Wextra -Werror -O2 -pthread tests/stdlib_thread/runtime.c -o "$RUNNER_TEMP/ak-thread-runtime"
-          "$RUNNER_TEMP/ak-thread-runtime"
-      - name: Test
-        run: |
-          clang --version
-          cargo +stable test --locked
-      - name: Build compiler and run Hello World
-        run: |
-          cargo +stable build --release --locked
-          target/release/ak build --release examples/hello.ak -o target/release/hello
-          test "$(target/release/hello)" = 'Hello, World!'
-
-      - name: Package tagged compiler
-        if: github.ref_type == 'tag'
-        shell: bash
-        run: |
-          version=$(cargo +stable metadata --locked --no-deps --format-version 1 |
-            jq -er '.packages[] | select(.name == "akrilogos") | .version')
-          if [[ ! "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-alpha\.[0-9]+$ || "$GITHUB_REF_NAME" != "v$version" ]]; then
-            echo "Expected an alpha tag matching Cargo version $version, got $GITHUB_REF_NAME" >&2
-            exit 1
-          fi
-
-          package="akrilogos-$GITHUB_REF_NAME-aarch64-unknown-linux-gnu"
-          install -Dm755 target/release/ak "dist/$package/ak"
-          install -m644 LICENSE README.md "dist/$package/"
-          test "$("dist/$package/ak" --version)" = "ak $version"
-          "dist/$package/ak" build --release examples/hello.ak -o target/release/packaged-hello
-          test "$(target/release/packaged-hello)" = 'Hello, World!'
-          cd dist
-          tar -czf "$package.tar.gz" "$package"
-          sha256sum "$package.tar.gz" > "$package.tar.gz.sha256"
-
-      - name: Upload release files
-        if: github.ref_type == 'tag'
-        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
-        with:
-          name: linux-arm64
-          path: |
-            dist/*.tar.gz
-            dist/*.tar.gz.sha256
-          if-no-files-found: error
-
-  windows:
-    name: Test and build on Windows x86-64
-    runs-on: windows-2025
-    steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
-        with:
-          persist-credentials: false
-      - name: Install native build tools
-        uses: msys2/setup-msys2@40677d36a502eb2cf0fb808cc9dec31bf6152630 # v2
-        with:
-          msystem: MINGW64
-          update: true
-          install: >-
-            mingw-w64-x86_64-clang
-            mingw-w64-x86_64-toolchain
-            mingw-w64-x86_64-openssl
-      - name: Test
-        run: |
-          clang --version
-          cargo +stable test --locked
-      - name: Build compiler and run Hello World
-        run: |
-          cargo +stable build --release --locked
-          target/release/ak.exe build --release examples/hello.ak -o target/release/hello.exe
-          $output = & (Resolve-Path 'target/release/hello.exe')
-          if ($output -ne 'Hello, World!') { throw "Unexpected Hello World output: $output" }
-
-      - name: Package tagged compiler
-        if: github.ref_type == 'tag'
-        env:
-          RELEASE_TAG: ${{ github.ref_name }}
-        run: |
-          $version = (cargo +stable metadata --locked --no-deps --format-version 1 | ConvertFrom-Json).packages | Where-Object name -eq 'akrilogos' | Select-Object -ExpandProperty version
-          if ($env:RELEASE_TAG -notmatch '^v\d+\.\d+\.\d+-alpha\.\d+$' -or $env:RELEASE_TAG -ne "v$version") {
-            throw "Expected an alpha tag matching Cargo version $version, got $env:RELEASE_TAG"
-          }
-
-          $package = "akrilogos-$env:RELEASE_TAG-x86_64-pc-windows-msvc"
-          $packageDirectory = "dist/$package"
-          New-Item -ItemType Directory -Force $packageDirectory | Out-Null
-          Copy-Item target/release/ak.exe, LICENSE, README.md $packageDirectory
-          $compiler = Join-Path (Resolve-Path $packageDirectory) 'ak.exe'
-          $compilerVersion = & $compiler --version
-          if ($compilerVersion -ne "ak $version") { throw "Unexpected compiler version: $compilerVersion" }
-          & $compiler build --release examples/hello.ak -o target/release/packaged-hello.exe
-          if ((& (Resolve-Path 'target/release/packaged-hello.exe')) -ne 'Hello, World!') { throw 'Packaged compiler failed the Hello World check' }
-          Compress-Archive -Path $packageDirectory -DestinationPath "dist/$package.zip"
-          $hash = (Get-FileHash "dist/$package.zip" -Algorithm SHA256).Hash.ToLowerInvariant()
-          "$hash  $package.zip" | Set-Content "dist/$package.zip.sha256" -NoNewline
-
-      - name: Upload release files
-        if: github.ref_type == 'tag'
-        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
-        with:
-          name: windows-x86-64
-          path: |
-            dist/*.zip
-            dist/*.zip.sha256
+            dist/*.${{ matrix.archive }}
+            dist/*.${{ matrix.archive }}.sha256
           if-no-files-found: error
 
   release:
     name: Publish GitHub prerelease
-    if: github.ref_type == 'tag' && github.event_name == 'push'
-    needs: [macos, linux, linux-arm64, windows]
+    needs: [build, macos-rebuild]
+    if: >-
+      always() &&
+      github.ref_type == 'tag' &&
+      github.event_name == 'push' &&
+      needs.build.result == 'success' &&
+      needs.macos-rebuild.result == 'skipped'
     runs-on: ubuntu-26.04
     permissions:
       contents: write
     steps:
-      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
-      - uses: actions/download-artifact@37930b1c2abaa49bbe596cd826c3c89aef350131 # v7
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           path: dist
           merge-multiple: true

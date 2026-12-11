@@ -1,0 +1,5 @@
+# actionlint 1.7.12 does not list the GitHub-hosted Ubuntu 26.04 images yet.
+self-hosted-runner:
+  labels:
+    - ubuntu-26.04
+    - ubuntu-26.04-arm
