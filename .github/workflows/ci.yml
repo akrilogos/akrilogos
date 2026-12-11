@@ -189,10 +189,101 @@ jobs:
           target/release/ak build --release examples/hello.ak -o target/release/hello
           test "$(target/release/hello)" = 'Hello, World!'
 
+      - name: Package tagged compiler
+        if: github.ref_type == 'tag'
+        shell: bash
+        run: |
+          version=$(cargo +stable metadata --locked --no-deps --format-version 1 |
+            jq -er '.packages[] | select(.name == "akrilogos") | .version')
+          if [[ ! "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-alpha\.[0-9]+$ || "$GITHUB_REF_NAME" != "v$version" ]]; then
+            echo "Expected an alpha tag matching Cargo version $version, got $GITHUB_REF_NAME" >&2
+            exit 1
+          fi
+
+          package="akrilogos-$GITHUB_REF_NAME-aarch64-unknown-linux-gnu"
+          install -Dm755 target/release/ak "dist/$package/ak"
+          install -m644 LICENSE README.md "dist/$package/"
+          test "$("dist/$package/ak" --version)" = "ak $version"
+          "dist/$package/ak" build --release examples/hello.ak -o target/release/packaged-hello
+          test "$(target/release/packaged-hello)" = 'Hello, World!'
+          cd dist
+          tar -czf "$package.tar.gz" "$package"
+          sha256sum "$package.tar.gz" > "$package.tar.gz.sha256"
+
+      - name: Upload release files
+        if: github.ref_type == 'tag'
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: linux-arm64
+          path: |
+            dist/*.tar.gz
+            dist/*.tar.gz.sha256
+          if-no-files-found: error
+
+  windows:
+    name: Test and build on Windows x86-64
+    runs-on: windows-2025
+    steps:
+      - uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6
+        with:
+          persist-credentials: false
+      - name: Install native build tools
+        uses: msys2/setup-msys2@40677d36a502eb2cf0fb808cc9dec31bf6152630 # v2
+        with:
+          msystem: MINGW64
+          update: true
+          install: >-
+            mingw-w64-x86_64-clang
+            mingw-w64-x86_64-toolchain
+            mingw-w64-x86_64-openssl
+      - name: Test
+        run: |
+          clang --version
+          cargo +stable test --locked
+      - name: Build compiler and run Hello World
+        run: |
+          cargo +stable build --release --locked
+          target/release/ak.exe build --release examples/hello.ak -o target/release/hello.exe
+          $output = & (Resolve-Path 'target/release/hello.exe')
+          if ($output -ne 'Hello, World!') { throw "Unexpected Hello World output: $output" }
+
+      - name: Package tagged compiler
+        if: github.ref_type == 'tag'
+        env:
+          RELEASE_TAG: ${{ github.ref_name }}
+        run: |
+          $version = (cargo +stable metadata --locked --no-deps --format-version 1 | ConvertFrom-Json).packages | Where-Object name -eq 'akrilogos' | Select-Object -ExpandProperty version
+          if ($env:RELEASE_TAG -notmatch '^v\d+\.\d+\.\d+-alpha\.\d+$' -or $env:RELEASE_TAG -ne "v$version") {
+            throw "Expected an alpha tag matching Cargo version $version, got $env:RELEASE_TAG"
+          }
+
+          $package = "akrilogos-$env:RELEASE_TAG-x86_64-pc-windows-msvc"
+          $packageDirectory = "dist/$package"
+          New-Item -ItemType Directory -Force $packageDirectory | Out-Null
+          Copy-Item target/release/ak.exe, LICENSE, README.md $packageDirectory
+          $compiler = Join-Path (Resolve-Path $packageDirectory) 'ak.exe'
+          $compilerVersion = & $compiler --version
+          if ($compilerVersion -ne "ak $version") { throw "Unexpected compiler version: $compilerVersion" }
+          & $compiler build --release examples/hello.ak -o target/release/packaged-hello.exe
+          if ((& (Resolve-Path 'target/release/packaged-hello.exe')) -ne 'Hello, World!') { throw 'Packaged compiler failed the Hello World check' }
+          Compress-Archive -Path $packageDirectory -DestinationPath "dist/$package.zip"
+          $hash = (Get-FileHash "dist/$package.zip" -Algorithm SHA256).Hash.ToLowerInvariant()
+          "$hash  $package.zip" | Set-Content "dist/$package.zip.sha256" -NoNewline
+
+      - name: Upload release files
+        if: github.ref_type == 'tag'
+        uses: actions/upload-artifact@b7c566a772e6b6bfb58ed0dc250532a479d7789f # v6
+        with:
+          name: windows-x86-64
+          path: |
+            dist/*.zip
+            dist/*.zip.sha256
+          if-no-files-found: error
+
   release:
     name: Publish GitHub prerelease
     if: github.ref_type == 'tag' && github.event_name == 'push'
-    needs: [macos, linux, linux-arm64]
+    needs: [macos, linux, linux-arm64, windows]
     runs-on: ubuntu-26.04
     permissions:
       contents: write
@@ -211,7 +302,7 @@ jobs:
           GH_TOKEN: ${{ github.token }}
         run: |
           cd dist
-          sha256sum -c -- *.tar.gz.sha256
+          sha256sum -c -- *.sha256
           gh release create "$GITHUB_REF_NAME" \
             --verify-tag --prerelease --latest=false --notes-from-tag \
-            -- *.tar.gz *.tar.gz.sha256
+            -- *.tar.gz *.tar.gz.sha256 *.zip *.zip.sha256
