@@ -26,7 +26,8 @@ fn options() -> CheckOptions {
 
 #[test]
 fn checks_examples_directly_from_the_spec() {
-    let examples: Vec<_> = include_str!("../docs/syntax.md")
+    let spec = include_str!("../docs/syntax.md").replace("\r\n", "\n");
+    let examples: Vec<_> = spec
         .split("```ak\n")
         .skip(1)
         .map(|example| example.split_once("```").unwrap().0)

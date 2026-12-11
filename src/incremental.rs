@@ -587,7 +587,11 @@ mod tests {
         let now = SystemTime::now();
         for (fingerprint, seconds) in [(b"a", 30), (b"b", 20), (b"c", 10)] {
             let path = directory.join(cache.entry_name("object", fingerprint));
-            File::open(path)
+            // Windows rejects timestamp updates on a read-only handle.
+            OpenOptions::new()
+                .read(true)
+                .write(true)
+                .open(&path)
                 .unwrap()
                 .set_times(FileTimes::new().set_modified(now - Duration::from_secs(seconds)))
                 .unwrap();
