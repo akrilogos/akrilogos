@@ -18,6 +18,7 @@ mod build;
 mod build_cache;
 mod manifest;
 mod native_adapter;
+mod platform;
 
 #[derive(Parser)]
 #[command(
@@ -235,6 +236,19 @@ fn check(
     } else {
         None
     };
+
+    if !json && package.is_none() && !no_incremental {
+        if let Some(cache) = open_build_cache(file, None, false) {
+            if Project::cached_check(file, &cache) {
+                if explain_incremental {
+                    eprintln!("incremental: reused project check");
+                }
+                cache.save();
+                println!("checked {}", file.display());
+                return Ok(0);
+            }
+        }
+    }
 
     let (project, mut cache) = load_build_project(file, package, no_incremental)?;
     let diagnostics = match &mut cache {

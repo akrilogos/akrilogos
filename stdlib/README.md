@@ -66,7 +66,7 @@ Replace `T` with `f32` or `f64`. Arguments and numeric results use that type. Tr
 | `eq_T(a, b)`, `lt_T(a, b)` | IEEE equality and strict less-than. Both return false for unordered operands |
 | `is_nan_T(x)`, `is_inf_T(x)`, `signbit_T(x)` | Test for NaN, either infinity, or a set sign bit, respectively |
 
-`clamp_T`, `eq_T`, `lt_T`, and `is_nan_T` are effect-free. The other floating-point functions use the system `libm` and declare `effects(foreign)`. On Linux x86-64, `build` links `libm` automatically. Domain and range results follow `libm`. For example, `ln_T(0)` yields negative infinity and `sqrt_T` of a negative number yields NaN.
+`clamp_T`, `eq_T`, `lt_T`, and `is_nan_T` are effect-free. The other floating-point functions use the system `libm` and declare `effects(foreign)`. On Linux x86-64 and Windows x86-64 GNU, `build` links the math library automatically. Domain and range results follow `libm`. For example, `ln_T(0)` yields negative infinity and `sqrt_T` of a negative number yields NaN.
 
 ```text
 use std::math::round_f64;
@@ -97,7 +97,7 @@ The input is a `u32` character code. The following classification functions retu
 
 ## `std::io`
 
-Native builds support Linux x86-64. Read, write, and flush functions require callers to declare `effects(block, foreign, io, nondeterministic)`. Buffered reads also require `allocate`.
+Native builds support Linux x86-64 and Windows x86-64 GNU. Read, write, and flush functions require callers to declare `effects(block, foreign, io, nondeterministic)`. Buffered reads also require `allocate`.
 
 The native `main` entry point can accept `own Stdin`, `own Stdout`, and `own Stderr`, at most one of each, passed in parameter order. A program passes read or write permissions to downstream functions through shared borrows, then consumes the handles with `release_stdin`, `release_stdout`, or `release_stderr`. Consumption requires `foreign`. The C runtime manages the underlying streams. Callers that need to confirm successful output should call `flush_output` or `flush_error` before consuming the handle.
 
@@ -348,7 +348,7 @@ The same integer operations are available for `u8`, `u16`, `u32`, and `usize`. P
 
 ## `std::net`
 
-The native network library provides blocking TCP and UDP on Linux x86-64. Both use `SocketAddress` for IPv4 and IPv6 endpoints. Create empty owned handles with `empty_address`, `empty_tcp_stream`, `empty_tcp_listener`, and `empty_udp_socket`. Opening and binding require an empty socket handle. On failure it can be retried. Close consumes the handle even if closing reports an error. Use `release_address` to consume an address handle.
+The native network library provides blocking TCP and UDP on Linux x86-64 and Windows x86-64 GNU. Both use `SocketAddress` for IPv4 and IPv6 endpoints. Create empty owned handles with `empty_address`, `empty_tcp_stream`, `empty_tcp_listener`, and `empty_udp_socket`. Opening and binding require an empty socket handle. On failure it can be retried. Close consumes the handle even if closing reports an error. Use `release_address` to consume an address handle.
 
 | Address operation | Result |
 | --- | --- |
@@ -502,11 +502,11 @@ Both map types provide `contains`, `clear` and `capacity` with their respective 
 | `Deque[T]` | `empty_deque`, `release_deque`, `deque_len`, `deque_push_front`, `deque_push_back`, `deque_pop_front`, and `deque_pop_back`. Insertions take an allocator and pops write into an output parameter. |
 | `BinaryHeap[T]` | `empty_binary_heap`, `release_binary_heap`, `binary_heap_len`, `binary_heap_push`, `binary_heap_peek`, and `binary_heap_pop`. Push takes a `u64` priority and a value. Peek and pop write out the largest priority and its value, with unspecified order for ties. |
 
-Native builds support Linux x86-64. When manually linking a program that uses `std::base64`, `std::bytes`, `std::collections`, `std::fmt`, `std::fs`, `std::io`, or `std::unicode` and was generated with `build --emit-llvm`, pass the C adapter to Clang as well. [io.c](io.c)
+Native builds support Linux x86-64 and Windows x86-64 with the GNU ABI. Windows builds require Clang and MinGW-w64. The standard adapters for `std::io`, `std::fs`, `std::process`, `std::thread`, `std::net`, `std::http`, and `std::task` compile for both targets. `std::crypto`, `std::compress`, and `std::http_client` also require target-compatible OpenSSL, zlib, and libcurl development files. When manually linking a program generated with `build --emit-llvm`, pass its C adapters and required libraries to Clang. [io.c](io.c)
 
 ## `std::process`
 
-On Linux x86-64, programs can start child processes by path. The first argument serves as both the executable path and `argv[0]`. Other arguments are passed in the order they were added. Empty arguments and arguments containing spaces are supported. The path resolves relative to the current working directory. The child inherits the current environment and standard streams. Arguments are passed directly to the executable. The caller controls PATH lookup and shell expansion.
+On Linux x86-64 and Windows x86-64 with MinGW-w64, programs can start child processes by path. The first argument serves as both the executable path and `argv[0]`. Other arguments are passed in the order they were added. Empty arguments and arguments containing spaces are supported. The path resolves relative to the current working directory. The child inherits the current environment and standard streams. Arguments are passed directly to the executable. The caller controls PATH lookup and shell expansion.
 
 | Interface | Result |
 | --- | --- |
@@ -514,19 +514,19 @@ On Linux x86-64, programs can start child processes by path. The first argument 
 | `push_arg(command, allocator, arg)` | Copies the borrowed `ByteBuffer` into the command. Returns `Added`, `ContainsNul`, or `AllocationFailed`. On failure, the original argument list is preserved |
 | `release_command(move(command))` | Releases the argument list. The list can be released once the spawn call returns |
 | `empty_child()` | Returns an empty `own Child` |
-| `spawn(command, child)` | Takes a shared borrow of the command and an exclusive borrow of the child handle. Returns `Started`, `AlreadyRunning`, `InvalidProgram`, or `Failed(u32)` with a POSIX error code. On failure, the original handle is preserved |
-| `spawn_in(command, child, directory)` | Like `spawn`, with a borrowed `ByteBuffer` specifying the child's working directory. A relative executable path resolves from that directory. Returns `Failed(EINVAL)` for an empty path or a path containing NUL, and `Failed(ENOSYS)` if libc lacks the spawn directory action |
-| `wait(move(child))` | Consumes the handle and waits for the child to exit. Returns `Empty`, `Exited(u32)`, `Signaled(u32)`, or `Failed(u32)` with a POSIX error code |
+| `spawn(command, child)` | Takes a shared borrow of the command and an exclusive borrow of the child handle. Returns `Started`, `AlreadyRunning`, `InvalidProgram`, or `Failed(u32)` with a POSIX error code on Linux or a Win32 error code on Windows. On failure, the original handle is preserved |
+| `spawn_in(command, child, directory)` | Like `spawn`, with a borrowed `ByteBuffer` specifying the child's working directory. A relative executable path resolves from that directory. Returns a platform error for an empty path or a path containing NUL |
+| `wait(move(child))` | Consumes the handle and waits for the child to exit. Returns `Empty`, `Exited(u32)`, `Signaled(u32)`, or `Failed(u32)` with the platform error code |
 | `try_wait(child)` | Takes an exclusive borrow. Returns `ChildPoll::Running` immediately if the child is still running. Otherwise reports `Empty`, `Exited(u32)`, `Signaled(u32)`, or `Failed(u32)` |
 | `kill(child)` | Takes an exclusive borrow, sends `SIGKILL` to a running child, and waits for it to exit. Returns the child's exit status as `ChildExit`, including its original exit status if it already finished |
 
-`try_wait` and `kill` clear the handle after reaping the child or if the OS reports `ECHILD`. Other failures leave it available for retry. An empty handle can be reused with `spawn` or `spawn_in`. `AlreadyRunning` means the handle still holds a previously started child, including a child that has exited and is awaiting collection.
+`try_wait` and `kill` clear the handle after reaping the child. Other failures leave it available for retry. Windows reports process termination through its exit code and does not produce `Signaled`. `kill` terminates a Windows child process. An empty handle can be reused with `spawn` or `spawn_in`. `AlreadyRunning` means the handle still holds a previously started child, including a child that has exited and is awaiting collection.
 
 `spawn` and `spawn_in` require `effects(allocate, block, foreign, io, nondeterministic, spawn)`. `wait` and `kill` require `effects(block, foreign, nondeterministic, release, sync)`. `try_wait` requires `effects(foreign, nondeterministic, release, sync)`.
 
 ## `std::thread`
 
-On native Linux and macOS targets, use `&worker` to turn an effect-free Akrilogos function into a thread entry point. It takes one `u32` by value and returns one `u32`. A caller can start multiple threads with independent handles before the first join.
+On native Linux, macOS, and Windows x86-64 GNU targets, use `&worker` to turn an effect-free Akrilogos function into a thread entry point. It takes one `u32` by value and returns one `u32`. A caller can start multiple threads with independent handles before the first join.
 
 | Interface | Result |
 | --- | --- |

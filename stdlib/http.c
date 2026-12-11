@@ -7,7 +7,12 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#define close closesocket
+#define SHUT_WR SD_SEND
+#else
 #include <unistd.h>
+#endif
 
 void ak_std_truncate_bytes(ByteBuffer **slot, uint32_t length);
 
@@ -40,20 +45,20 @@ struct HttpHead {
 };
 
 typedef struct {
-    int fd;
+    AkSocket fd;
 } HttpListener;
 
 enum ConnectionState { AWAITING_REQUEST, READY_TO_RESPOND, SPENT };
 
 typedef struct {
-    int fd;
+    AkSocket fd;
     enum ConnectionState state;
     int head_only;
 } HttpConnection;
 
 typedef struct {
     Slice pending;
-    int fd;
+    AkSocket fd;
     uint8_t buffer[READ_SIZE];
 } Reader;
 
@@ -180,10 +185,10 @@ static int split_field(Slice line, Slice *name, Slice *value) {
 }
 
 static enum Result fill(Reader *reader) {
-    if (reader->pending.length != 0 || reader->fd < 0) {
+    if (reader->pending.length != 0 || reader->fd == (AkSocket)-1) {
         return COMPLETE;
     }
-    ssize_t count = ak_net_tcp_read(reader->fd, reader->buffer, sizeof(reader->buffer));
+    intptr_t count = ak_net_tcp_read(reader->fd, reader->buffer, sizeof(reader->buffer));
     if (count < 0) {
         return IO_ERROR;
     }
@@ -546,7 +551,7 @@ static enum Result receive(Reader *reader, int response, int head_only, HttpHead
 
     uint32_t original = ak_std_byte_len(body);
     result = read_body(reader, &head, head_only, body, allocator, limit);
-    if (result == COMPLETE && reader->fd < 0 && reader->pending.length != 0) {
+    if (result == COMPLETE && reader->fd == (AkSocket)-1 && reader->pending.length != 0) {
         result = INVALID_MESSAGE;
     }
     if (result == COMPLETE) {
@@ -726,7 +731,7 @@ uint32_t ak_std_http_format_response(ByteBuffer **output, const Allocator *const
     return append_message(output, allocator, parts, sizeof(parts) / sizeof(parts[0]), payload, 1);
 }
 
-static enum Result open_socket(const StaticStr *host, uint32_t port, int server, int *output) {
+static enum Result open_socket(const StaticStr *host, uint32_t port, int server, AkSocket *output) {
     switch (ak_net_tcp_open_host(host, port, server, output)) {
     case NET_OK:
         return COMPLETE;
@@ -741,10 +746,10 @@ static enum Result open_socket(const StaticStr *host, uint32_t port, int server,
     }
 }
 
-static enum Result send_all(int fd, Slice bytes) {
+static enum Result send_all(AkSocket fd, Slice bytes) {
     while (bytes.length) {
         size_t count = bytes.length < 65536 ? bytes.length : 65536;
-        ssize_t sent = ak_net_tcp_write(fd, bytes.bytes, count);
+        intptr_t sent = ak_net_tcp_write(fd, bytes.bytes, count);
         if (sent <= 0) {
             return IO_ERROR;
         }
@@ -779,7 +784,8 @@ uint32_t ak_std_http_fetch(const StaticStr *host, uint32_t port, ByteBuffer *con
                            HttpHead **head, ByteBuffer **body, const Allocator *const *allocator,
                            uint32_t limit) {
     Slice wire = buffer(request);
-    int head_only, fd;
+    int head_only;
+    AkSocket fd;
     enum Result result = validate_wire(wire, 0, 0, &head_only);
     if (result != COMPLETE) {
         return result;
@@ -809,7 +815,7 @@ uint32_t ak_std_http_listen(HttpListener **listener, const StaticStr *host, uint
     if (*listener != NULL) {
         return INVALID_STATE;
     }
-    int fd;
+    AkSocket fd;
     enum Result result = open_socket(host, port, 1, &fd);
     if (result != COMPLETE) {
         return result;
@@ -844,8 +850,8 @@ uint32_t ak_std_http_accept(HttpListener *const *listener, HttpConnection **conn
     if (*listener == NULL || *connection != NULL) {
         return INVALID_STATE;
     }
-    int fd = ak_net_tcp_accept((*listener)->fd);
-    if (fd < 0) {
+    AkSocket fd = ak_net_tcp_accept((*listener)->fd);
+    if (fd == (AkSocket)-1) {
         return IO_ERROR;
     }
     HttpConnection *opened = malloc(sizeof(*opened));

@@ -534,7 +534,7 @@ fn write_lock(path: &Path, contents: &str) -> Result<(), String> {
             Err(error) => return Err(path_error(&candidate, error)),
         }
     };
-    if let Err(error) = fs::rename(&temporary, path) {
+    if let Err(error) = crate::platform::replace_file(&temporary, path) {
         let _ = fs::remove_file(&temporary);
         return Err(path_error(path, error));
     }

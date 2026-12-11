@@ -26,9 +26,22 @@ pub(crate) fn function_key<'a>(
     tokens: impl ExactSizeIterator<Item = &'a [u8]> + Clone,
 ) -> Option<Key> {
     // Token count is a deterministic estimate of checking and lowering cost.
-    let heavy = tokens.len() >= MIN_FUNCTION_TOKENS
-        || tokens.clone().map(<[u8]>::len).sum::<usize>() >= MIN_FUNCTION_TOKEN_BYTES;
-    heavy.then(|| digest(tokens))
+    let token_count = tokens.len();
+    if token_count < MIN_FUNCTION_TOKENS {
+        let token_bytes = tokens.clone().map(<[u8]>::len).sum::<usize>();
+        if token_bytes < MIN_FUNCTION_TOKEN_BYTES {
+            return None;
+        }
+    }
+
+    // Hash one packed buffer instead of making two SHA updates per token.
+    let estimated_bytes_per_token = 16;
+    let mut encoded = Vec::with_capacity(token_count.saturating_mul(estimated_bytes_per_token));
+    for token in tokens {
+        encoded.extend_from_slice(&(token.len() as u64).to_le_bytes());
+        encoded.extend_from_slice(token);
+    }
+    Some(Sha256::digest(encoded).into())
 }
 
 pub(crate) fn digest(parts: impl IntoIterator<Item = impl AsRef<[u8]>>) -> Key {
@@ -537,7 +550,7 @@ fn publish(path: &Path, temporary: &Path, payload: &[u8]) -> io::Result<()> {
         file.write_all(&digest([name, payload]))?;
         file.write_all(payload)?;
         drop(file);
-        fs::rename(temporary, path)
+        crate::platform::replace_file(temporary, path)
     })();
     if result.is_err() {
         let _ = remove_if_present(temporary);

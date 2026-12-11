@@ -23,38 +23,41 @@ pub struct Token {
     pub span: Span,
 }
 
-const KEYWORDS: &[&str] = &[
-    "pub",
-    "extern",
-    "unsafe",
-    "fn",
-    "enum",
-    "mod",
-    "use",
-    "crate",
-    "from",
-    "effects",
-    "comptime",
-    "own",
-    "mut",
-    "unit",
-    "let",
-    "var",
-    "if",
-    "match",
-    "else",
-    "loop",
-    "while",
-    "break",
-    "continue",
-    "return",
-    "region",
-    "move",
-    "borrow",
-    "borrow_mut",
-    "true",
-    "false",
-];
+fn keyword(name: &str) -> Option<&'static str> {
+    match name {
+        "pub" => Some("pub"),
+        "extern" => Some("extern"),
+        "unsafe" => Some("unsafe"),
+        "fn" => Some("fn"),
+        "enum" => Some("enum"),
+        "mod" => Some("mod"),
+        "use" => Some("use"),
+        "crate" => Some("crate"),
+        "from" => Some("from"),
+        "effects" => Some("effects"),
+        "comptime" => Some("comptime"),
+        "own" => Some("own"),
+        "mut" => Some("mut"),
+        "unit" => Some("unit"),
+        "let" => Some("let"),
+        "var" => Some("var"),
+        "if" => Some("if"),
+        "match" => Some("match"),
+        "else" => Some("else"),
+        "loop" => Some("loop"),
+        "while" => Some("while"),
+        "break" => Some("break"),
+        "continue" => Some("continue"),
+        "return" => Some("return"),
+        "region" => Some("region"),
+        "move" => Some("move"),
+        "borrow" => Some("borrow"),
+        "borrow_mut" => Some("borrow_mut"),
+        "true" => Some("true"),
+        "false" => Some("false"),
+        _ => None,
+    }
+}
 
 pub const INTEGER_TYPES: &[&str] = &["u8", "u16", "u32", "u64", "usize"];
 pub const FLOAT_TYPES: &[&str] = &["f32", "f64"];
@@ -132,7 +135,7 @@ pub(crate) fn lex_with_comments(
                     pos += 1;
                 }
                 let name = &source[start + 1..pos];
-                if KEYWORDS.contains(&name) {
+                if keyword(name).is_some() {
                     TokenKind::Invalid
                 } else {
                     TokenKind::Lifetime(name.into())
@@ -143,7 +146,7 @@ pub(crate) fn lex_with_comments(
                     pos += 1;
                 }
                 let name = &source[start..pos];
-                match KEYWORDS.iter().find(|&&keyword| keyword == name) {
+                match keyword(name) {
                     Some(keyword) => TokenKind::Keyword(keyword),
                     None => TokenKind::Ident(name.into()),
                 }

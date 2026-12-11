@@ -20,9 +20,19 @@ use crate::{
 };
 
 const MIN_CACHED_SOURCE_BYTES: usize = 4096;
+const MAX_CACHED_PARSE_SOURCE_BYTES: usize = 256 * 1024;
 const PROJECT_CHECK_SLOT: Key = [0; 32];
 const MODULE_IR_SLOT: Key = [0; 32];
 const EXECUTABLE_IR_SLOT: Key = [1; 32];
+const PROJECT_INPUTS_SLOT: Key = [0; 32];
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct CachedProjectInput {
+    path: PathBuf,
+    canonical: Option<PathBuf>,
+    module_key: Key,
+    source_key: Key,
+}
 
 /// A package named in a manifest, already resolved to its `src/lib.ak`.
 #[derive(Clone, Debug)]
@@ -84,6 +94,30 @@ impl Project {
 
     pub fn load_incremental(root: &Path, cache: &mut IncrementalCache) -> io::Result<Self> {
         Self::load_with_dependencies(root, &[], Some(cache))
+    }
+
+    /// Reuse a successful standalone build after verifying its cached source set.
+    #[doc(hidden)]
+    pub fn cached_ir(
+        root: &Path,
+        output: &Path,
+        mode: CompileMode,
+        cache: &IncrementalCache,
+    ) -> Option<String> {
+        let snapshot = verified_cached_snapshot(root, Some(output), cache)?;
+        let ir_slot = match mode {
+            CompileMode::Module => MODULE_IR_SLOT,
+            CompileMode::Executable => EXECUTABLE_IR_SLOT,
+        };
+        cache.read("project-ir", &ir_slot, &snapshot)
+    }
+
+    /// Reuse a successful standalone check after verifying its cached source set.
+    #[doc(hidden)]
+    pub fn cached_check(root: &Path, cache: &IncrementalCache) -> bool {
+        verified_cached_snapshot(root, None, cache)
+            .and_then(|snapshot| cache.read::<()>("project-check", &PROJECT_CHECK_SLOT, &snapshot))
+            .is_some()
     }
 
     pub fn load_with_dependencies(
@@ -235,7 +269,10 @@ impl Project {
         let source_key = cache.as_ref().map(|_| digest([source.as_bytes()]));
         let (program, function_keys) = if let Some(cache) = cache {
             let parse_key = source_key
-                .filter(|_| source.len() >= MIN_CACHED_SOURCE_BYTES)
+                .filter(|_| {
+                    (MIN_CACHED_SOURCE_BYTES..=MAX_CACHED_PARSE_SOURCE_BYTES)
+                        .contains(&source.len())
+                })
                 .map(|source_key| key((file, source_key)));
             if let Some(parsed) = parse_key.and_then(|key| cache.read("parse", &module_key, &key)) {
                 parsed
@@ -673,6 +710,29 @@ impl Project {
         Some(key(sources))
     }
 
+    fn store_cached_inputs(&self, cache: &mut IncrementalCache) {
+        let inputs = self
+            .files
+            .iter()
+            .map(|file| {
+                Some(CachedProjectInput {
+                    path: file.path.clone(),
+                    canonical: file.canonical.clone(),
+                    module_key: file.module_key,
+                    source_key: file.source_key?,
+                })
+            })
+            .collect::<Option<Vec<_>>>();
+        if let Some(inputs) = inputs {
+            cache.store(
+                "project-inputs",
+                &PROJECT_INPUTS_SLOT,
+                &PROJECT_INPUTS_SLOT,
+                inputs,
+            );
+        }
+    }
+
     pub fn check_incremental(&self, cache: &mut IncrementalCache) -> Diagnostics {
         let snapshot = self.snapshot_key();
         if snapshot
@@ -687,6 +747,7 @@ impl Project {
         }
         if let Some(key) = snapshot {
             cache.store("project-check", &PROJECT_CHECK_SLOT, &key, ());
+            self.store_cached_inputs(cache);
         }
         Diagnostics::default()
     }
@@ -713,6 +774,7 @@ impl Project {
         if let Some(snapshot) = snapshot {
             cache.store("project-check", &PROJECT_CHECK_SLOT, &snapshot, ());
             cache.store("project-ir", &ir_slot, &snapshot, &ir);
+            self.store_cached_inputs(cache);
         }
         Ok(ir)
     }
@@ -819,6 +881,45 @@ impl Project {
             .collect::<Vec<_>>();
         Ok(diagnostics.report_sources(&sources))
     }
+}
+
+fn verified_cached_snapshot(
+    root: &Path,
+    output: Option<&Path>,
+    cache: &IncrementalCache,
+) -> Option<Key> {
+    let cached: Vec<CachedProjectInput> =
+        cache.read("project-inputs", &PROJECT_INPUTS_SLOT, &PROJECT_INPUTS_SLOT)?;
+    if cached.first()?.path != root {
+        return None;
+    }
+    let output = output.and_then(|path| path.canonicalize().ok());
+    let mut snapshot = Vec::with_capacity(cached.len());
+    for input in cached {
+        if let Some(output) = &output {
+            if input.canonical.as_ref() == Some(output)
+                || input
+                    .path
+                    .canonicalize()
+                    .is_ok_and(|source| source == *output)
+            {
+                return None;
+            }
+        }
+        if let Some(canonical) = &input.canonical {
+            if input.path.canonicalize().ok().as_ref() != Some(canonical) {
+                return None;
+            }
+            let bytes = fs::read(&input.path).ok()?;
+            if digest([bytes.as_slice()]) != input.source_key {
+                return None;
+            }
+        } else if !input.path.starts_with("<stdlib>") {
+            return None;
+        }
+        snapshot.push((input.module_key, input.source_key));
+    }
+    Some(key(snapshot))
 }
 
 struct StandardModule {

@@ -3,20 +3,282 @@
 #endif
 
 #include <errno.h>
-#include <dirent.h>
 #include <fcntl.h>
 #include <sys/stat.h>
-#include <unistd.h>
 #include <locale.h>
 #include <math.h>
 #include <inttypes.h>
-#include <signal.h>
-#include <spawn.h>
 #include <stdint.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#ifdef _WIN32
+#include <windows.h>
+#include <direct.h>
+#include <io.h>
+#include <process.h>
+#include <sys/types.h>
+#include <stdarg.h>
+#include <wchar.h>
+#include <wctype.h>
+#define off_t __int64
+struct dirent {
+    char d_name[1024];
+};
+typedef struct DIR {
+    HANDLE handle;
+    WIN32_FIND_DATAW entry;
+    struct dirent utf8_entry;
+    int first;
+} DIR;
+static wchar_t *utf8_to_wide(const char *text) {
+    int length = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text, -1, NULL, 0);
+    if (length == 0) {
+        return NULL;
+    }
+    wchar_t *wide = malloc((size_t)length * sizeof(*wide));
+    if (wide == NULL ||
+        MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, text, -1, wide, length) == 0) {
+        free(wide);
+        return NULL;
+    }
+    return wide;
+}
+static int windows_errno(DWORD error) {
+    switch (error) {
+    case ERROR_FILE_NOT_FOUND: case ERROR_PATH_NOT_FOUND: return ENOENT;
+    case ERROR_ACCESS_DENIED: return EACCES;
+    case ERROR_ALREADY_EXISTS: case ERROR_FILE_EXISTS: return EEXIST;
+    case ERROR_DIRECTORY: return ENOTDIR;
+    case ERROR_DIR_NOT_EMPTY: return ENOTEMPTY;
+    case ERROR_DISK_FULL: return ENOSPC;
+    case ERROR_NOT_ENOUGH_MEMORY: case ERROR_OUTOFMEMORY: return ENOMEM;
+    case ERROR_INVALID_PARAMETER: return EINVAL;
+    default: return EIO;
+    }
+}
+static FILE *ak_fopen_utf8(const char *path, const char *mode) {
+    wchar_t *wide_path = utf8_to_wide(path);
+    wchar_t *wide_mode = utf8_to_wide(mode);
+    FILE *file = wide_path != NULL && wide_mode != NULL ? _wfopen(wide_path, wide_mode) : NULL;
+    free(wide_path);
+    free(wide_mode);
+    return file;
+}
+static int ak_open_utf8(const char *path, int flags, ...) {
+    int mode = 0;
+    if ((flags & _O_CREAT) != 0) {
+        va_list arguments;
+        va_start(arguments, flags);
+        mode = va_arg(arguments, int);
+        va_end(arguments);
+    }
+    wchar_t *wide_path = utf8_to_wide(path);
+    if (wide_path == NULL) {
+        errno = EINVAL;
+        return -1;
+    }
+    int result = _wopen(wide_path, flags, mode);
+    free(wide_path);
+    return result;
+}
+static int ak_stat_utf8(const char *path, struct stat *metadata) {
+    wchar_t *wide_path = utf8_to_wide(path);
+    if (wide_path == NULL) {
+        errno = EINVAL;
+        return -1;
+    }
+    struct _stat64 wide_metadata;
+    int result = _wstat64(wide_path, &wide_metadata);
+    int error = errno;
+    free(wide_path);
+    if (result != 0) {
+        errno = error;
+        return -1;
+    }
+    memset(metadata, 0, sizeof(*metadata));
+    metadata->st_mode = wide_metadata.st_mode;
+    metadata->st_size = wide_metadata.st_size;
+    metadata->st_mtime = wide_metadata.st_mtime;
+    metadata->st_dev = wide_metadata.st_dev;
+    metadata->st_ino = wide_metadata.st_ino;
+    return 0;
+}
+static int ak_unlink_utf8(const char *path) {
+    wchar_t *wide = utf8_to_wide(path);
+    if (wide == NULL) { errno = EINVAL; return -1; }
+    int result = _wunlink(wide);
+    free(wide);
+    return result;
+}
+static int ak_rmdir_utf8(const char *path) {
+    wchar_t *wide = utf8_to_wide(path);
+    if (wide == NULL) { errno = EINVAL; return -1; }
+    int result = _wrmdir(wide);
+    free(wide);
+    return result;
+}
+static int ak_mkdir_utf8(const char *path, int mode) {
+    (void)mode;
+    wchar_t *wide = utf8_to_wide(path);
+    if (wide == NULL) { errno = EINVAL; return -1; }
+    int result = _wmkdir(wide);
+    free(wide);
+    return result;
+}
+static int ak_rename_utf8(const char *source, const char *destination) {
+    wchar_t *wide_source = utf8_to_wide(source);
+    wchar_t *wide_destination = utf8_to_wide(destination);
+    if (wide_source == NULL || wide_destination == NULL) {
+        free(wide_source);
+        free(wide_destination);
+        errno = EINVAL;
+        return -1;
+    }
+    int result = _wrename(wide_source, wide_destination);
+    free(wide_source);
+    free(wide_destination);
+    return result;
+}
+static DIR *ak_opendir_utf8(const char *path) {
+    wchar_t *wide_path = utf8_to_wide(path);
+    if (wide_path == NULL) {
+        errno = EINVAL;
+        return NULL;
+    }
+    size_t length = wcslen(wide_path);
+    int needs_separator = length != 0 && wide_path[length - 1] != L'\\' && wide_path[length - 1] != L'/';
+    wchar_t *pattern = malloc((length + (size_t)needs_separator + 2) * sizeof(*pattern));
+    if (pattern == NULL) {
+        free(wide_path);
+        errno = ENOMEM;
+        return NULL;
+    }
+    memcpy(pattern, wide_path, length * sizeof(*pattern));
+    if (needs_separator) {
+        pattern[length++] = L'\\';
+    }
+    pattern[length++] = L'*';
+    pattern[length] = L'\0';
+    free(wide_path);
+    DIR *directory = calloc(1, sizeof(*directory));
+    if (directory == NULL) {
+        free(pattern);
+        errno = ENOMEM;
+        return NULL;
+    }
+    directory->handle = FindFirstFileW(pattern, &directory->entry);
+    DWORD error = GetLastError();
+    free(pattern);
+    if (directory->handle == INVALID_HANDLE_VALUE) {
+        free(directory);
+        errno = windows_errno(error);
+        return NULL;
+    }
+    directory->first = 1;
+    return directory;
+}
+static struct dirent *ak_readdir_utf8(DIR *directory) {
+    if (!directory->first && !FindNextFileW(directory->handle, &directory->entry)) {
+        errno = 0;
+        return NULL;
+    }
+    directory->first = 0;
+    int length = WideCharToMultiByte(CP_UTF8, WC_ERR_INVALID_CHARS, directory->entry.cFileName,
+                                     -1, directory->utf8_entry.d_name,
+                                     sizeof(directory->utf8_entry.d_name), NULL, NULL);
+    if (length == 0) {
+        errno = EILSEQ;
+        return NULL;
+    }
+    return &directory->utf8_entry;
+}
+static int ak_closedir_utf8(DIR *directory) {
+    BOOL closed = FindClose(directory->handle);
+    DWORD error = closed ? ERROR_SUCCESS : GetLastError();
+    free(directory);
+    if (!closed) {
+        errno = windows_errno(error);
+        return -1;
+    }
+    return 0;
+}
+#define opendir ak_opendir_utf8
+#define readdir ak_readdir_utf8
+#define closedir ak_closedir_utf8
+#define rename ak_rename_utf8
+#define fopen ak_fopen_utf8
+#define fileno _fileno
+#define flockfile _lock_file
+#define funlockfile _unlock_file
+#define getc_unlocked getc
+#define O_CLOEXEC 0
+#define O_NONBLOCK 0
+#define fsync _commit
+#define mkdir ak_mkdir_utf8
+#define rmdir ak_rmdir_utf8
+#define unlink ak_unlink_utf8
+#define open ak_open_utf8
+#define close _close
+#define read _read
+#define write _write
+#define stat(path, metadata) ak_stat_utf8((path), (metadata))
+#define lstat(path, metadata) ak_stat_utf8((path), (metadata))
+#ifndef S_ISLNK
+#define S_ISLNK(mode) 0
+#endif
+typedef intptr_t ssize_t;
+static int ak_fseeko(FILE *stream, off_t offset, int origin) {
+    return _fseeki64(stream, offset, origin);
+}
+static off_t ak_ftello(FILE *stream) {
+    return (off_t)_ftelli64(stream);
+}
+static int ak_ftruncate(int file, off_t length) {
+    errno_t error = _chsize_s(file, length);
+    if (error != 0) {
+        errno = error;
+        return -1;
+    }
+    return 0;
+}
+#define fseeko ak_fseeko
+#define ftello ak_ftello
+#define ftruncate ak_ftruncate
+typedef _locale_t locale_t;
+#define LC_NUMERIC_MASK LC_NUMERIC
+#define newlocale(mask, name, base) _create_locale((mask), (name))
+#define strtof_l(text, end, locale) _strtof_l((text), (end), (locale))
+#define strtod_l(text, end, locale) _strtod_l((text), (end), (locale))
+#define freelocale(locale) _free_locale(locale)
+#define WNOHANG 1
+#define SIGKILL 9
+#else
+#include <dirent.h>
+#include <unistd.h>
+#include <signal.h>
+#include <spawn.h>
 #include <sys/wait.h>
+#endif
+
+#ifdef _WIN32
+static const void *find_bytes(const void *haystack, size_t haystack_length,
+                              const void *needle, size_t needle_length) {
+    if (needle_length == 0) {
+        return haystack;
+    }
+    if (needle_length > haystack_length) {
+        return NULL;
+    }
+    const uint8_t *bytes = haystack;
+    for (size_t offset = 0; offset <= haystack_length - needle_length; ++offset) {
+        if (memcmp(bytes + offset, needle, needle_length) == 0) {
+            return bytes + offset;
+        }
+    }
+    return NULL;
+}
+#endif
 #ifdef __APPLE__
 #include <xlocale.h>
 #endif
@@ -270,7 +532,11 @@ uint32_t ak_std_find_bytes(ByteBuffer *const *slot, uint32_t offset, uint32_t co
         return 1;
     }
     const uint8_t *start = (*slot)->bytes + offset;
+#ifdef _WIN32
+    const uint8_t *found = find_bytes(start, count, (*needle)->bytes + needle_offset, needle_count);
+#else
     const uint8_t *found = memmem(start, count, (*needle)->bytes + needle_offset, needle_count);
+#endif
     if (found == NULL) {
         return 1;
     }
@@ -1740,7 +2006,11 @@ typedef struct {
 
 typedef struct {
     void (*release)(void *);
+#ifdef _WIN32
+    HANDLE process;
+#else
     pid_t pid;
+#endif
 } Child;
 
 Command *ak_std_empty_command(void) {
@@ -1810,6 +2080,116 @@ void ak_std_release_command(Command *command) {
     }
 }
 
+#ifdef _WIN32
+static char *quoted_command_line(char *const *arguments, size_t length) {
+    size_t capacity = 1;
+    for (size_t i = 0; i < length; ++i) {
+        size_t argument = strlen(arguments[i]);
+        if (argument > (SIZE_MAX - capacity - 3) / 2) {
+            return NULL;
+        }
+        capacity += argument * 2 + 3;
+    }
+    char *line = malloc(capacity);
+    if (line == NULL) {
+        return NULL;
+    }
+    char *cursor = line;
+    for (size_t i = 0; i < length; ++i) {
+        if (i != 0) {
+            *cursor++ = ' ';
+        }
+        *cursor++ = '"';
+        size_t slashes = 0;
+        for (const char *character = arguments[i];; ++character) {
+            if (*character == '\\') {
+                ++slashes;
+                continue;
+            }
+            if (*character == '"') {
+                for (size_t count = 0; count < slashes * 2 + 1; ++count) {
+                    *cursor++ = '\\';
+                }
+                *cursor++ = '"';
+            } else if (*character == '\0') {
+                for (size_t count = 0; count < slashes * 2; ++count) {
+                    *cursor++ = '\\';
+                }
+                break;
+            } else {
+                for (size_t count = 0; count < slashes; ++count) {
+                    *cursor++ = '\\';
+                }
+                *cursor++ = *character;
+            }
+            slashes = 0;
+        }
+        *cursor++ = '"';
+    }
+    *cursor = '\0';
+    return line;
+}
+
+static uint32_t spawn_child(const Command *command, Child **child_slot,
+                            const ByteBuffer *directory, int change_directory) {
+    if (*child_slot != NULL) {
+        return UINT32_MAX;
+    }
+    if (command == NULL || command->length == 0 || command->argv[0][0] == '\0') {
+        return UINT32_MAX - 1;
+    }
+    if (change_directory &&
+        (directory == NULL || directory->length == 0 ||
+         memchr(directory->bytes, 0, directory->length) != NULL)) {
+        return ERROR_INVALID_PARAMETER;
+    }
+    Child *child = command->allocator.resize(NULL, sizeof(*child));
+    if (child == NULL) {
+        return ERROR_NOT_ENOUGH_MEMORY;
+    }
+    char *line = quoted_command_line(command->argv, command->length);
+    char *working_directory = NULL;
+    if (change_directory) {
+        working_directory = malloc((size_t)directory->length + 1);
+        if (working_directory != NULL) {
+            memcpy(working_directory, directory->bytes, directory->length);
+            working_directory[directory->length] = '\0';
+        }
+    }
+    wchar_t *application_wide = line == NULL ? NULL : utf8_to_wide(command->argv[0]);
+    wchar_t *line_wide = line == NULL ? NULL : utf8_to_wide(line);
+    wchar_t *directory_wide = working_directory == NULL ? NULL : utf8_to_wide(working_directory);
+    if (line == NULL || application_wide == NULL || line_wide == NULL ||
+        (change_directory && (working_directory == NULL || directory_wide == NULL))) {
+        free(line);
+        free(working_directory);
+        free(application_wide);
+        free(line_wide);
+        free(directory_wide);
+        command->allocator.release(child);
+        return ERROR_NOT_ENOUGH_MEMORY;
+    }
+    STARTUPINFOW startup_wide = {.cb = sizeof(startup_wide)};
+    PROCESS_INFORMATION process;
+    BOOL started = CreateProcessW(application_wide, line_wide, NULL, NULL, TRUE,
+                                  0, NULL, directory_wide, &startup_wide, &process);
+    DWORD error = started ? ERROR_SUCCESS : GetLastError();
+    free(line);
+    free(working_directory);
+    free(application_wide);
+    free(line_wide);
+    free(directory_wide);
+    if (!started) {
+        command->allocator.release(child);
+        return error;
+    }
+    CloseHandle(process.hThread);
+    child->release = command->allocator.release;
+    child->process = process.hProcess;
+    *child_slot = child;
+    return 0;
+}
+#else
 extern char **environ;
 
 // Keep the runtime linkable with libcs that predate the spawn chdir action.
@@ -1869,6 +2249,7 @@ static uint32_t spawn_child(const Command *command, Child **child_slot,
     *child_slot = child;
     return 0;
 }
+#endif
 
 uint32_t ak_std_spawn_child(Command *const *command, Child **child) {
     return spawn_child(*command, child, NULL, 0);
@@ -1890,6 +2271,9 @@ enum ChildStatus {
 static void release_child(Child **slot) {
     Child *child = *slot;
     *slot = NULL;
+#ifdef _WIN32
+    CloseHandle(child->process);
+#endif
     child->release(child);
 }
 
@@ -1898,6 +2282,20 @@ static uint32_t wait_child(Child **slot, uint32_t *output, int options) {
     if (child == NULL) {
         return CHILD_EMPTY;
     }
+#ifdef _WIN32
+    DWORD state = WaitForSingleObject(child->process, options ? 0 : INFINITE);
+    if (state == WAIT_TIMEOUT) {
+        return CHILD_RUNNING;
+    }
+    DWORD exit_code;
+    if (state != WAIT_OBJECT_0 || !GetExitCodeProcess(child->process, &exit_code)) {
+        *output = GetLastError();
+        return CHILD_FAILED;
+    }
+    *output = exit_code;
+    release_child(slot);
+    return CHILD_EXITED;
+#else
     for (;;) {
         int status;
         pid_t waited = waitpid(child->pid, &status, options);
@@ -1925,6 +2323,7 @@ static uint32_t wait_child(Child **slot, uint32_t *output, int options) {
             return CHILD_SIGNALED;
         }
     }
+#endif
 }
 
 uint32_t ak_std_wait_child(Child *child, uint32_t *output) {
@@ -1944,10 +2343,21 @@ uint32_t ak_std_kill_child(Child **child, uint32_t *output) {
     if (result != CHILD_RUNNING) {
         return result;
     }
+#ifdef _WIN32
+    if (!TerminateProcess((*child)->process, SIGKILL)) {
+        DWORD error = GetLastError();
+        if (error == ERROR_ACCESS_DENIED) {
+            return wait_child(child, output, 0);
+        }
+        *output = error;
+        return CHILD_FAILED;
+    }
+#else
     if (kill((*child)->pid, SIGKILL) == -1 && errno != ESRCH) {
         *output = (uint32_t)errno;
         return CHILD_FAILED;
     }
+#endif
     return wait_child(child, output, 0);
 }
 
@@ -2596,8 +3006,12 @@ static uint32_t append_float(ByteBuffer **slot, const Allocator *const *allocato
     if (locale == (locale_t)0) {
         return 3;
     }
+#ifndef _WIN32
     locale_t previous = uselocale(locale);
     int count = snprintf(NULL, 0, format, (int)precision, value);
+#else
+    int count = _scprintf_l(format, locale, (int)precision, value);
+#endif
     uint32_t status = 0;
     if (count < 0 || (uint32_t)count > UINT32_MAX - length) {
         status = 2;
@@ -2606,12 +3020,18 @@ static uint32_t append_float(ByteBuffer **slot, const Allocator *const *allocato
         if (text == NULL) {
             status = 3;
         } else {
+#ifdef _WIN32
+            _snprintf_l(text, (size_t)count + 1, format, locale, (int)precision, value);
+#else
             snprintf(text, (size_t)count + 1, format, (int)precision, value);
+#endif
             status = ak_std_append_raw(slot, allocator, (const uint8_t *)text, (uint32_t)count);
             free(text);
         }
     }
+#ifndef _WIN32
     uselocale(previous);
+#endif
     freelocale(locale);
     return status;
 }
@@ -2748,7 +3168,10 @@ static uint32_t fs_error(int error) {
     case EISDIR: return FS_IS_DIRECTORY;
     case ENOTEMPTY: return FS_DIRECTORY_NOT_EMPTY;
     case EINVAL: case ENAMETOOLONG: case ELOOP: return FS_INVALID_PATH;
-    case ENOSPC: case EDQUOT: return FS_NO_SPACE;
+    case ENOSPC: return FS_NO_SPACE;
+#if defined(EDQUOT) && EDQUOT != ENOSPC
+    case EDQUOT: return FS_NO_SPACE;
+#endif
     case EROFS: return FS_READ_ONLY;
     case EXDEV: return FS_CROSS_DEVICE;
     case EOVERFLOW: case EFBIG: return FS_OUT_OF_RANGE;
@@ -2772,8 +3195,40 @@ static int mkdir_if_missing(const char *name) {
 }
 
 static int mkdir_parents(char *name) {
-    for (char *separator = name + 1; *separator != '\0'; ++separator) {
-        if (*separator == '/' && separator[-1] != '/') {
+    char *start = name + 1;
+#ifdef _WIN32
+    if (((name[0] >= 'A' && name[0] <= 'Z') || (name[0] >= 'a' && name[0] <= 'z')) &&
+        name[1] == ':') {
+        start = name + 2;
+        if (*start == '/' || *start == '\\') {
+            ++start;
+        }
+    } else if ((name[0] == '/' || name[0] == '\\') &&
+               (name[1] == '/' || name[1] == '\\')) {
+        start = name + 2;
+        while (*start != '\0' && *start != '/' && *start != '\\') {
+            ++start;
+        }
+        if (*start != '\0') {
+            ++start;
+        }
+        while (*start != '\0' && *start != '/' && *start != '\\') {
+            ++start;
+        }
+        if (*start != '\0') {
+            ++start;
+        }
+    }
+#endif
+    for (char *separator = start; *separator != '\0'; ++separator) {
+#ifdef _WIN32
+        int path_separator = *separator == '/' || *separator == '\\';
+        int previous_separator = separator[-1] == '/' || separator[-1] == '\\';
+#else
+        int path_separator = *separator == '/';
+        int previous_separator = separator[-1] == '/';
+#endif
+        if (path_separator && !previous_separator) {
             *separator = '\0';
             int error = mkdir_if_missing(name);
             *separator = '/';
@@ -2908,19 +3363,34 @@ uint32_t ak_std_path_metadata(ByteBuffer *const *path, uint32_t *kind,
     }
     struct stat metadata;
     error = lstat(name, &metadata) == 0 ? 0 : errno;
+#ifdef _WIN32
+    wchar_t *wide_name = utf8_to_wide(name);
+    DWORD attributes = wide_name == NULL ? INVALID_FILE_ATTRIBUTES : GetFileAttributesW(wide_name);
+    free(wide_name);
+#endif
     free(name);
     if (error != 0) {
         return fs_error(error);
     }
     mode_t mode = metadata.st_mode;
+#ifdef _WIN32
+    *kind = attributes != INVALID_FILE_ATTRIBUTES &&
+                    (attributes & FILE_ATTRIBUTE_REPARSE_POINT) != 0
+                ? 2
+                : S_ISREG(mode) ? 0 : S_ISDIR(mode) ? 1 : 3;
+#else
     *kind = S_ISREG(mode) ? 0 : S_ISDIR(mode) ? 1 : S_ISLNK(mode) ? 2 : 3;
+#endif
     *size = (uint64_t)metadata.st_size;
-#ifdef __APPLE__
+#ifdef _WIN32
+    double seconds = (double)metadata.st_mtime;
+#elif defined(__APPLE__)
     struct timespec timestamp = metadata.st_mtimespec;
+    double seconds = (double)timestamp.tv_sec + (double)timestamp.tv_nsec / 1e9;
 #else
     struct timespec timestamp = metadata.st_mtim;
-#endif
     double seconds = (double)timestamp.tv_sec + (double)timestamp.tv_nsec / 1e9;
+#endif
     memcpy(modified, &seconds, sizeof(seconds));
     return FS_COMPLETE;
 }
@@ -3043,7 +3513,10 @@ static uint32_t io_error(int error) {
     case EINTR: return IO_INTERRUPTED;
     case EAGAIN: return IO_WOULD_BLOCK;
     case EPIPE: return IO_BROKEN_PIPE;
-    case ENOSPC: case EDQUOT: return IO_NO_SPACE;
+    case ENOSPC: return IO_NO_SPACE;
+#if defined(EDQUOT) && EDQUOT != ENOSPC
+    case EDQUOT: return IO_NO_SPACE;
+#endif
     case ENOMEM: return IO_ALLOCATION;
     default: return IO_FAILED;
     }

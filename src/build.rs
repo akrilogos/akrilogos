@@ -9,7 +9,7 @@ use std::{
     time::Instant,
 };
 
-use akrilogos::{CompileMode, IncrementalCache};
+use akrilogos::{CompileMode, IncrementalCache, Project};
 
 use crate::{
     load_build_sources,
@@ -82,9 +82,9 @@ pub(super) fn build(options: BuildOptions, emit_llvm: bool) -> Result<Option<Pat
                 directory.push(target.triple);
             }
             let directory = directory.join(profile);
-            directory.join(format!("{}{}", package.name, output_suffix(mode)))
+            directory.join(format!("{}{}", package.name, output_suffix(mode, target)))
         }
-        (None, None) => default_output(&source, mode),
+        (None, None) => default_output(&source, mode, target),
     };
     let parent = output
         .parent()
@@ -151,6 +151,35 @@ pub(super) fn build(options: BuildOptions, emit_llvm: bool) -> Result<Option<Pat
                 .map_err(|error| format!("restoring cached executable: {error}"))?;
             let result = publish_output(&path, output, package.as_ref());
             timings.phase("restore executable");
+            return result;
+        }
+    }
+
+    if emit_llvm
+        && target.is_none()
+        && package.is_none()
+        && c_sources.is_empty()
+        && libraries.is_empty()
+    {
+        validate_output(&output)?;
+        if let Some(ir) = cache
+            .as_ref()
+            .and_then(|cache| Project::cached_ir(&source, &output, mode, cache))
+        {
+            timings.phase("verified project cache");
+            if fs::symlink_metadata(&output)
+                .is_ok_and(|metadata| metadata.is_file() && metadata.len() == ir.len() as u64)
+                && fs::read(&output).is_ok_and(|existing| existing == ir.as_bytes())
+            {
+                up_to_date(&output, None);
+                timings.phase("existing LLVM IR");
+                return Ok(Some(output));
+            }
+            let scratch = BuildDir::new(&resolve(parent)?)?;
+            let path = scratch.0.join("program.ll");
+            fs::write(&path, ir).map_err(|error| format!("writing LLVM IR: {error}"))?;
+            let result = publish_output(&path, output, None);
+            timings.phase("cached LLVM IR output");
             return result;
         }
     }
@@ -248,6 +277,12 @@ pub(super) fn build(options: BuildOptions, emit_llvm: bool) -> Result<Option<Pat
     let zlib = project.needs_zlib();
     let libm = project.needs_libm();
     let libcrypto = project.needs_libcrypto();
+    let windows_target = target.is_some_and(|target| target.triple.contains("windows"))
+        || target.is_none() && host_target.contains("windows");
+    let winsock = windows_target
+        && adapters
+            .iter()
+            .any(|(name, _)| matches!(*name, "std-net.c" | "std-http.c" | "std-http-client.c"));
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     let trace = build_key
         .as_ref()
@@ -266,7 +301,7 @@ pub(super) fn build(options: BuildOptions, emit_llvm: bool) -> Result<Option<Pat
         });
     let executable = scratch
         .0
-        .join(format!("program{}", env::consts::EXE_SUFFIX));
+        .join(format!("program{}", executable_suffix(target)));
     timings.phase("native input preparation");
     let (object, precompiled) = thread::scope(|scope| {
         let precompiled = (!cross_target && !NATIVE_ADAPTERS.is_empty() && !adapters.is_empty())
@@ -322,6 +357,9 @@ pub(super) fn build(options: BuildOptions, emit_llvm: bool) -> Result<Option<Pat
     }
     if curl && !libraries.iter().any(|library| library == "curl") {
         clang.arg("-lcurl");
+    }
+    if winsock && !libraries.iter().any(|library| library == "ws2_32") {
+        clang.arg("-lws2_32");
     }
     clang.arg("-o").arg(&executable);
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
@@ -422,7 +460,8 @@ fn publish_output(
     package: Option<&crate::manifest::Package>,
 ) -> Result<Option<PathBuf>, String> {
     // Publish only after the entire build has succeeded.
-    fs::rename(artifact, &output).map_err(|error| format!("{}: {error}", output.display()))?;
+    crate::platform::replace_file(artifact, &output)
+        .map_err(|error| format!("{}: {error}", output.display()))?;
     if let Some(package) = package {
         eprintln!("       Built {} ({})", package.name, output.display());
     }
@@ -454,6 +493,9 @@ fn parse_target(triple: &str) -> Result<Target, String> {
         "aarch64-apple-darwin" => Ok(Target {
             triple: "aarch64-apple-darwin",
         }),
+        "x86_64-pc-windows-gnu" => Ok(Target {
+            triple: "x86_64-pc-windows-gnu",
+        }),
         _ => Err(format!("unsupported target `{triple}`")),
     }
 }
@@ -464,6 +506,7 @@ fn host_target() -> &'static str {
         ("linux", "aarch64", _) => "aarch64-unknown-linux-gnu",
         ("macos", "x86_64", _) => "x86_64-apple-darwin",
         ("macos", "aarch64", _) => "aarch64-apple-darwin",
+        ("windows", "x86_64", _) => "x86_64-pc-windows-gnu",
         _ => "unsupported-host",
     }
 }
@@ -621,15 +664,23 @@ fn precompiled_adapters(
     })
 }
 
-fn output_suffix(mode: CompileMode) -> &'static str {
+fn output_suffix(mode: CompileMode, target: Option<Target>) -> &'static str {
     match mode {
         CompileMode::Module => ".ll",
-        CompileMode::Executable => env::consts::EXE_SUFFIX,
+        CompileMode::Executable => executable_suffix(target),
     }
 }
 
-fn default_output(source: &Path, mode: CompileMode) -> PathBuf {
-    let extension = output_suffix(mode).trim_start_matches('.');
+fn executable_suffix(target: Option<Target>) -> &'static str {
+    match target {
+        Some(target) if target.triple.contains("windows") => ".exe",
+        Some(_) => "",
+        None => env::consts::EXE_SUFFIX,
+    }
+}
+
+fn default_output(source: &Path, mode: CompileMode, target: Option<Target>) -> PathBuf {
+    let extension = output_suffix(mode, target).trim_start_matches('.');
     let output = source.with_extension(extension);
     if output == source {
         let mut file_name = source.file_name().unwrap().to_os_string();
@@ -726,6 +777,27 @@ fn read['r, T: Copy](view: &'r T) -> T {
 "#;
 
     #[test]
+    fn recognizes_windows_targets_and_executable_suffix() {
+        let windows = parse_target("x86_64-pc-windows-gnu").unwrap();
+        assert_eq!(
+            host_target().starts_with("x86_64-pc-windows-"),
+            cfg!(windows)
+        );
+        assert_eq!(
+            output_suffix(CompileMode::Executable, Some(windows)),
+            ".exe"
+        );
+        assert_eq!(
+            default_output(
+                Path::new("program.ak"),
+                CompileMode::Executable,
+                Some(windows)
+            ),
+            PathBuf::from("program.exe")
+        );
+    }
+
+    #[test]
     fn bundled_objects_match_clang_and_reject_changed_sources() {
         let dir = BuildDir::new(&env::temp_dir()).unwrap();
         let source = dir.0.join("hello.ak");
@@ -802,7 +874,7 @@ fn read['r, T: Copy](view: &'r T) -> T {
                 args.push("--release".into());
             }
             assert_eq!(run(&args), Ok(0));
-            let executable = default_output(&source, CompileMode::Executable);
+            let executable = default_output(&source, CompileMode::Executable, None);
             assert_eq!(Command::new(executable).status().unwrap().code(), Some(42));
         }
     }
@@ -847,7 +919,7 @@ fn main() -> u32 {
 "#,
         )
         .unwrap();
-        let executable = default_output(&source, CompileMode::Executable);
+        let executable = default_output(&source, CompileMode::Executable, None);
         for options in [vec![], vec!["--release".into()]] {
             let mut args = vec![source.to_str().unwrap().into()];
             args.extend(options);
@@ -920,7 +992,7 @@ uint32_t test_bridge_check(uint64_t wide, size_t length, const uint8_t *byte) {
             root.clone(),
         ];
         assert_eq!(run(&args), Ok(0));
-        let executable = default_output(Path::new(&root), CompileMode::Executable);
+        let executable = default_output(Path::new(&root), CompileMode::Executable, None);
         assert_eq!(Command::new(executable).status().unwrap().code(), Some(42));
 
         let mut overwrite = args;
@@ -1236,7 +1308,7 @@ fn main(output: own Stdout, error: own Stderr) -> u32 effects(block, foreign, io
 
         if Command::new("clang").arg("--version").output().is_ok() {
             assert_eq!(run(&[file]), Ok(0));
-            let executable = default_output(&root, CompileMode::Executable);
+            let executable = default_output(&root, CompileMode::Executable, None);
             assert_eq!(Command::new(executable).status().unwrap().code(), Some(42));
         }
 

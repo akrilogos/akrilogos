@@ -246,6 +246,41 @@ fn cheap_builds_leave_no_persistent_entries() {
 }
 
 #[test]
+fn cached_ir_checks_sources_and_rejects_source_output_paths() {
+    let project = Workspace::new("cached-ir-snapshot");
+    let root = project.0.join("main.ak");
+    let output = project.0.join("program.ll");
+    project.write(
+        "main.ak",
+        &format!(
+            "mod helper;\nuse helper::helper;\nfn main() -> u32 {{ {} return helper(); }}",
+            padding(300)
+        ),
+    );
+    project.write("helper.ak", "pub fn helper() -> u32 { return 1u32; }");
+
+    let (compiled, cache) = project.compile(CompileMode::Module);
+    cache.save();
+    let cache = IncrementalCache::open(Some(&project.0.join("cache")), &root);
+    assert_eq!(
+        Project::cached_ir(&root, &output, CompileMode::Module, &cache).as_deref(),
+        Some(compiled.as_str())
+    );
+    assert!(Project::cached_check(&root, &cache));
+    assert_eq!(
+        Project::cached_ir(&root, &root, CompileMode::Module, &cache),
+        None
+    );
+
+    project.write("helper.ak", "pub fn helper() -> u32 { return 2u32; }");
+    assert_eq!(
+        Project::cached_ir(&root, &output, CompileMode::Module, &cache),
+        None
+    );
+    assert!(!Project::cached_check(&root, &cache));
+}
+
+#[test]
 fn shifted_module_function_and_enum_indices_keep_cached_tasks() {
     let project = Workspace::new("shifted-indices");
     let main = "mod helper;\nuse helper::answer;\nfn main() -> u32 { return answer(); }";

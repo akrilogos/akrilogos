@@ -65,7 +65,7 @@ The prototype supports lazy `async fn`, cooperative `.await`, and resumable `cor
 
 `check` and `build` load the root file and its explicitly declared source modules. `build` first runs static checks, then compiles the source modules together into an executable for the host platform. Native builds require Clang 15 or later on PATH and system linking tools. `--release` enables LLVM's `-O2` optimization level. `--emit-llvm` emits the whole program as a single textual LLVM IR file. Use this mode to inspect a program without an entry point or pass the IR to Clang for linking when a compatible entry point exists. This mode runs without Clang installed. For standalone files, the default output goes beside the root file and uses its base name and the extension for the selected output type. Pass `-o` to choose an output path.
 
-Pass `--target <triple>` to cross-compile for `x86_64-unknown-linux-gnu`, `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-gnu`, `aarch64-unknown-linux-musl`, `x86_64-apple-darwin`, or `aarch64-apple-darwin`. Cross-compilation requires a Clang toolchain with the target's linker, system libraries, and SDK or sysroot available. Package outputs are stored under `target/<triple>/debug/` or `target/<triple>/release/`. `ak run` only runs host builds.
+Pass `--target <triple>` to cross-compile for `x86_64-unknown-linux-gnu`, `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-gnu`, `aarch64-unknown-linux-musl`, `x86_64-apple-darwin`, `aarch64-apple-darwin`, or `x86_64-pc-windows-gnu`. Windows builds use a Clang and MinGW-w64 toolchain with its system libraries and headers available. Other cross-compilation requires the target's linker, system libraries, and SDK or sysroot. Package outputs are stored under `target/<triple>/debug/` or `target/<triple>/release/`. `ak run` only runs host builds.
 
 The `main` entry point in the root file returns `unit` or `u32`. A `unit` result maps to exit status 0. The host system interprets a `u32` result as the process exit status. Programs that import `std::io` may also declare `own Stdin`, `own Stdout`, and `own Stderr` parameters on the entry point, with at most one of each. [Standard stream interfaces](stdlib/README.md#stdio)
 
@@ -101,7 +101,7 @@ The current backend supports core scalars, local variables, control flow, cross-
 
 ### Calling C Libraries
 
-64-bit Linux x86-64 or arm64 and macOS x86-64 or arm64 support C function declarations using `extern "c" fn`. Calls to these declarations require an explicit `unsafe { expr }` and the `foreign` effect. Native builds can use `--c-source <path>` multiple times to compile adapters and use `--link-lib <name>` to link libraries from the system search paths. Paths are relative to the current working directory. Supply the library name as it would appear after the `-l` linker option.
+64-bit Linux x86-64 or arm64, macOS x86-64 or arm64, and Windows x86-64 GNU support C function declarations using `extern "c" fn`. Calls to these declarations require an explicit `unsafe { expr }` and the `foreign` effect. Native builds can use `--c-source <path>` multiple times to compile adapters and use `--link-lib <name>` to link libraries from the system search paths. Paths are relative to the current working directory. Supply the library name as it would appear after the `-l` linker option.
 
 After installing the zlib development headers and library, build and run the CRC-32 example from the repository root. The program checks the results for empty input and for the byte `a` and exits with status 0 on success.
 
@@ -114,7 +114,7 @@ The example passes a single byte through a read-only borrow. The C adapter uses 
 
 ## Standard Library
 
-Use `use std::<module>::<function>;` to import from the standard library bundled with the compiler. For example, `use std::num::min_u32;` brings `min_u32` into the current file. On supported 64-bit Linux and macOS targets, `build` automatically links the native libraries required by imported standard library modules.
+Use `use std::<module>::<function>;` to import from the standard library bundled with the compiler. For example, `use std::num::min_u32;` brings `min_u32` into the current file. On supported 64-bit Linux, macOS, and Windows GNU targets, `build` automatically links the native libraries required by imported standard library modules.
 
 | Module | Interface |
 | --- | --- |

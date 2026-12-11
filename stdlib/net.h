@@ -1,8 +1,18 @@
 #ifndef AK_STD_NET_H
 #define AK_STD_NET_H
 
+#include <stddef.h>
 #include <stdint.h>
+#ifdef _WIN32
+#include <winsock2.h>
+#include <ws2tcpip.h>
+typedef SOCKET AkSocket;
+typedef int AkSockLen;
+#else
 #include <sys/socket.h>
+typedef int AkSocket;
+typedef socklen_t AkSockLen;
+#endif
 
 typedef struct ByteBuffer ByteBuffer;
 typedef struct Allocator Allocator;
@@ -14,7 +24,7 @@ typedef struct {
 
 typedef struct {
     struct sockaddr_storage storage;
-    socklen_t length;
+    AkSockLen length;
 } SocketAddress;
 
 enum NetStatus {
@@ -23,11 +33,11 @@ enum NetStatus {
     NET_TRUNCATED, NET_MESSAGE_TOO_LARGE
 };
 
-enum NetStatus ak_net_tcp_open_host(const StaticStr *host, uint32_t port, int server, int *fd);
-int ak_net_tcp_accept(int fd);
-ssize_t ak_net_tcp_read(int fd, uint8_t *data, size_t count);
-ssize_t ak_net_tcp_write(int fd, const uint8_t *data, size_t count);
-enum NetStatus ak_net_local_address(int fd, SocketAddress *output);
+enum NetStatus ak_net_tcp_open_host(const StaticStr *host, uint32_t port, int server, AkSocket *fd);
+AkSocket ak_net_tcp_accept(AkSocket fd);
+intptr_t ak_net_tcp_read(AkSocket fd, uint8_t *data, size_t count);
+intptr_t ak_net_tcp_write(AkSocket fd, const uint8_t *data, size_t count);
+enum NetStatus ak_net_local_address(AkSocket fd, SocketAddress *output);
 uint32_t ak_net_address_port(const SocketAddress *address);
 
 #endif

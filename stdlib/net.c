@@ -5,11 +5,34 @@
 #include "net.h"
 
 #include <errno.h>
+#ifdef _WIN32
+#include <windows.h>
+#include <winsock2.h>
+#include <ws2tcpip.h>
+#define AK_INVALID_SOCKET INVALID_SOCKET
+#define ak_socket_close closesocket
+static INIT_ONCE winsock_once = INIT_ONCE_STATIC_INIT;
+static BOOL CALLBACK initialize_winsock(PINIT_ONCE once, PVOID parameter, PVOID *context) {
+    (void)once;
+    (void)parameter;
+    (void)context;
+    WSADATA data;
+    return WSAStartup(MAKEWORD(2, 2), &data) == 0;
+}
+static int ensure_winsock(void) {
+    return InitOnceExecuteOnce(&winsock_once, initialize_winsock, NULL, NULL);
+}
+#else
 #include <netdb.h>
+#include <sys/uio.h>
+#include <unistd.h>
+#define AK_INVALID_SOCKET (-1)
+#define ak_socket_close close
+static int ensure_winsock(void) { return 1; }
+#endif
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
-#include <unistd.h>
 
 uint32_t ak_std_byte_len(ByteBuffer *const *slot);
 const uint8_t *ak_std_byte_data(ByteBuffer *const *slot);
@@ -18,7 +41,7 @@ uint8_t *ak_std_reserve_byte_tail(ByteBuffer **slot, const Allocator *const *all
 void ak_std_commit_byte_tail(ByteBuffer **slot, uint32_t count);
 
 typedef struct {
-    int fd;
+    AkSocket fd;
 } NetSocket;
 
 enum SocketOperation { TCP_CONNECT, TCP_LISTEN, UDP_BIND };
@@ -36,12 +59,19 @@ static const struct sockaddr *sockaddr_of(const SocketAddress *address) {
     return (const struct sockaddr *)&address->storage;
 }
 
-static int open_socket(const struct sockaddr *address, socklen_t length,
+static AkSocket open_socket(const struct sockaddr *address, AkSockLen length,
                        enum SocketOperation operation) {
     int type = operation == UDP_BIND ? SOCK_DGRAM : SOCK_STREAM;
-    int fd = socket(address->sa_family, type | SOCK_CLOEXEC, 0);
-    if (fd < 0) {
-        return -1;
+#ifdef _WIN32
+    if (!ensure_winsock()) {
+        return AK_INVALID_SOCKET;
+    }
+    AkSocket fd = socket(address->sa_family, type, 0);
+#else
+    AkSocket fd = socket(address->sa_family, type | SOCK_CLOEXEC, 0);
+#endif
+    if (fd == AK_INVALID_SOCKET) {
+        return AK_INVALID_SOCKET;
     }
 
     int opened;
@@ -52,14 +82,18 @@ static int open_socket(const struct sockaddr *address, socklen_t length,
     } else {
         if (operation == TCP_LISTEN) {
             int reuse = 1;
+#ifdef _WIN32
+            setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, (const char *)&reuse, sizeof(reuse));
+#else
             setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, sizeof(reuse));
+#endif
         }
         opened = bind(fd, address, length) == 0 &&
                  (operation == UDP_BIND || listen(fd, SOMAXCONN) == 0);
     }
     if (!opened) {
-        close(fd);
-        return -1;
+        ak_socket_close(fd);
+        return AK_INVALID_SOCKET;
     }
     return fd;
 }
@@ -74,6 +108,9 @@ static enum NetStatus resolve(const StaticStr *host, uint32_t port, int flags,
     snprintf(service, sizeof(service), "%u", port);
     struct addrinfo hints = {.ai_family = AF_UNSPEC, .ai_socktype = SOCK_STREAM,
                              .ai_protocol = IPPROTO_TCP, .ai_flags = AI_NUMERICSERV | flags};
+    if (!ensure_winsock()) {
+        return NET_IO_ERROR;
+    }
     int status = getaddrinfo(hostname, service, &hints, addresses);
     if (status == 0) {
         return NET_OK;
@@ -85,7 +122,7 @@ static enum NetStatus resolve(const StaticStr *host, uint32_t port, int flags,
 }
 
 enum NetStatus ak_net_tcp_open_host(const StaticStr *host, uint32_t port, int server,
-                                    int *output) {
+                                    AkSocket *output) {
     if (!server && port == 0) {
         return NET_INVALID_ADDRESS;
     }
@@ -97,8 +134,9 @@ enum NetStatus ak_net_tcp_open_host(const StaticStr *host, uint32_t port, int se
 
     status = NET_IO_ERROR;
     for (const struct addrinfo *address = addresses; address != NULL; address = address->ai_next) {
-        int fd = open_socket(address->ai_addr, address->ai_addrlen, server ? TCP_LISTEN : TCP_CONNECT);
-        if (fd >= 0) {
+        AkSocket fd = open_socket(address->ai_addr, (AkSockLen)address->ai_addrlen,
+                                  server ? TCP_LISTEN : TCP_CONNECT);
+        if (fd != AK_INVALID_SOCKET) {
             *output = fd;
             status = NET_OK;
             break;
@@ -108,33 +146,51 @@ enum NetStatus ak_net_tcp_open_host(const StaticStr *host, uint32_t port, int se
     return status;
 }
 
-int ak_net_tcp_accept(int fd) {
+#ifdef _WIN32
+AkSocket ak_net_tcp_accept(AkSocket fd) {
+    return accept(fd, NULL, NULL);
+}
+#else
+AkSocket ak_net_tcp_accept(AkSocket fd) {
     int accepted;
     do {
         accepted = accept4(fd, NULL, NULL, SOCK_CLOEXEC);
     } while (accepted < 0 && errno == EINTR);
     return accepted;
 }
+#endif
 
-ssize_t ak_net_tcp_read(int fd, uint8_t *data, size_t count) {
-    ssize_t received;
+intptr_t ak_net_tcp_read(AkSocket fd, uint8_t *data, size_t count) {
+    intptr_t received;
+#ifdef _WIN32
+    received = recv(fd, (char *)data, (int)count, 0);
+#else
     do {
         received = recv(fd, data, count, 0);
     } while (received < 0 && errno == EINTR);
+#endif
     return received;
 }
 
-ssize_t ak_net_tcp_write(int fd, const uint8_t *data, size_t count) {
-    ssize_t written;
+intptr_t ak_net_tcp_write(AkSocket fd, const uint8_t *data, size_t count) {
+    intptr_t written;
+#ifdef _WIN32
+    written = send(fd, (const char *)data, (int)count, 0);
+#else
     do {
         written = send(fd, data, count, MSG_NOSIGNAL);
     } while (written < 0 && errno == EINTR);
+#endif
     return written;
 }
 
-enum NetStatus ak_net_local_address(int fd, SocketAddress *output) {
+enum NetStatus ak_net_local_address(AkSocket fd, SocketAddress *output) {
     SocketAddress address = {.length = sizeof(address.storage)};
+#ifdef _WIN32
     if (getsockname(fd, (struct sockaddr *)&address.storage, &address.length) != 0) {
+#else
+    if (getsockname(fd, (struct sockaddr *)&address.storage, &address.length) != 0) {
+#endif
         return NET_IO_ERROR;
     }
     *output = address;
@@ -223,7 +279,7 @@ static uint32_t close_socket(NetSocket *socket) {
     if (socket == NULL) {
         return NET_OK;
     }
-    int result = close(socket->fd);
+    int result = ak_socket_close(socket->fd);
     free(socket);
     return result == 0 ? NET_OK : NET_IO_ERROR;
 }
@@ -240,13 +296,13 @@ uint32_t ak_std_net_close_udp_socket(NetSocket *socket) {
     return close_socket(socket);
 }
 
-static enum NetStatus save_socket(NetSocket **slot, int fd) {
-    if (fd < 0) {
+static enum NetStatus save_socket(NetSocket **slot, AkSocket fd) {
+    if (fd == AK_INVALID_SOCKET) {
         return NET_IO_ERROR;
     }
     NetSocket *socket = malloc(sizeof(*socket));
     if (socket == NULL) {
-        close(fd);
+        ak_socket_close(fd);
         return NET_ALLOCATION_FAILED;
     }
     socket->fd = fd;
@@ -273,7 +329,7 @@ uint32_t ak_std_net_tcp_connect_host(NetSocket **stream, const StaticStr *host, 
     if (*stream != NULL) {
         return NET_INVALID_STATE;
     }
-    int fd;
+    AkSocket fd;
     enum NetStatus status = ak_net_tcp_open_host(host, port, 0, &fd);
     return status == NET_OK ? save_socket(stream, fd) : status;
 }
@@ -291,8 +347,8 @@ uint32_t ak_std_net_tcp_accept(NetSocket *const *listener, NetSocket **stream) {
     if (accepted == NULL) {
         return NET_ALLOCATION_FAILED;
     }
-    int fd = ak_net_tcp_accept((*listener)->fd);
-    if (fd < 0) {
+    AkSocket fd = ak_net_tcp_accept((*listener)->fd);
+    if (fd == AK_INVALID_SOCKET) {
         free(accepted);
         return NET_IO_ERROR;
     }
@@ -340,7 +396,7 @@ uint32_t ak_std_net_tcp_read(NetSocket *const *stream, ByteBuffer **buffer,
     if (tail == NULL) {
         return NET_ALLOCATION_FAILED;
     }
-    ssize_t received = ak_net_tcp_read((*stream)->fd, tail, chunk);
+    intptr_t received = ak_net_tcp_read((*stream)->fd, tail, chunk);
     if (received <= 0) {
         return received == 0 ? NET_EOF : NET_IO_ERROR;
     }
@@ -365,7 +421,7 @@ uint32_t ak_std_net_tcp_write(NetSocket *const *stream, ByteBuffer *const *buffe
     if (length == 0) {
         return NET_OK;
     }
-    ssize_t written = ak_net_tcp_write((*stream)->fd, ak_std_byte_data(buffer) + offset, length);
+    intptr_t written = ak_net_tcp_write((*stream)->fd, ak_std_byte_data(buffer) + offset, length);
     if (written <= 0) {
         return NET_IO_ERROR;
     }
@@ -386,13 +442,22 @@ uint32_t ak_std_net_udp_send_to(NetSocket *const *socket, SocketAddress *const *
         return NET_OUT_OF_BOUNDS;
     }
     const uint8_t *data = length == 0 ? NULL : ak_std_byte_data(buffer) + offset;
-    ssize_t sent;
+    intptr_t sent;
+#ifdef _WIN32
+    sent = sendto((*socket)->fd, (const char *)data, (int)length, 0,
+                  sockaddr_of(*address), (*address)->length);
+#else
     do {
         sent = sendto((*socket)->fd, data, length, MSG_NOSIGNAL,
                       sockaddr_of(*address), (*address)->length);
     } while (sent < 0 && errno == EINTR);
+#endif
     if (sent < 0) {
+#ifdef _WIN32
+        return WSAGetLastError() == WSAEMSGSIZE ? NET_MESSAGE_TOO_LARGE : NET_IO_ERROR;
+#else
         return errno == EMSGSIZE ? NET_MESSAGE_TOO_LARGE : NET_IO_ERROR;
+#endif
     }
     *count = (uint32_t)sent;
     return NET_OK;
@@ -426,6 +491,22 @@ uint32_t ak_std_net_udp_recv_from(NetSocket *const *socket, SocketAddress **send
         }
     }
     SocketAddress peer = {0};
+#ifdef _WIN32
+    WSABUF payload = {.buf = (CHAR *)tail, .len = limit};
+    DWORD received = 0;
+    DWORD flags = 0;
+    int address_length = sizeof(peer.storage);
+    int result = WSARecvFrom((*socket)->fd, &payload, 1, &received, &flags,
+                             (struct sockaddr *)&peer.storage, &address_length, NULL, NULL);
+    int truncated = result == SOCKET_ERROR && WSAGetLastError() == WSAEMSGSIZE;
+    if (result == SOCKET_ERROR && !truncated) {
+        if (*sender == NULL) {
+            free(address);
+        }
+        return NET_IO_ERROR;
+    }
+    peer.length = address_length;
+#else
     struct iovec payload = {.iov_base = tail, .iov_len = limit};
     struct msghdr message = {.msg_name = &peer.storage, .msg_iov = &payload, .msg_iovlen = 1};
     ssize_t received;
@@ -440,9 +521,14 @@ uint32_t ak_std_net_udp_recv_from(NetSocket *const *socket, SocketAddress **send
         return NET_IO_ERROR;
     }
     peer.length = message.msg_namelen;
+#endif
     *address = peer;
     *sender = address;
     ak_std_commit_byte_tail(buffer, (uint32_t)received);
     *count = (uint32_t)received;
+#ifdef _WIN32
+    return truncated ? NET_TRUNCATED : NET_OK;
+#else
     return message.msg_flags & MSG_TRUNC ? NET_TRUNCATED : NET_OK;
+#endif
 }

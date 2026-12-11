@@ -8,6 +8,7 @@ mod formatter;
 mod incremental;
 pub mod lexer;
 pub mod parser;
+mod platform;
 mod project;
 
 pub use checker::{CheckOptions, UsizeWidth};
