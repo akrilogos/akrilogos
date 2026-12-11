@@ -26,6 +26,23 @@ const MODULE_IR_SLOT: Key = [0; 32];
 const EXECUTABLE_IR_SLOT: Key = [1; 32];
 const PROJECT_INPUTS_SLOT: Key = [0; 32];
 
+// Snapshot JSON uses `/`. Windows `Path::join` uses `\`, and `PathBuf`
+// equality compares those bytes, so replay has to use one spelling.
+fn slash_path(path: &Path) -> PathBuf {
+    let mut parts = Vec::new();
+    for component in path.components() {
+        match component {
+            std::path::Component::CurDir => {}
+            std::path::Component::ParentDir => parts.push(".."),
+            std::path::Component::Normal(part) => {
+                parts.push(part.to_str().unwrap_or(""));
+            }
+            std::path::Component::Prefix(_) | std::path::Component::RootDir => {}
+        }
+    }
+    PathBuf::from(parts.join("/"))
+}
+
 #[derive(serde::Serialize, serde::Deserialize)]
 struct CachedProjectInput {
     path: PathBuf,
@@ -144,20 +161,30 @@ impl Project {
     #[doc(hidden)]
     pub fn load_snapshot(
         root: &Path,
-        mut sources: BTreeMap<PathBuf, String>,
-        mut load_errors: BTreeMap<PathBuf, String>,
+        sources: BTreeMap<PathBuf, String>,
+        load_errors: BTreeMap<PathBuf, String>,
         usize_bits: UsizeWidth,
         dependencies: &[ExternalPackage],
     ) -> Result<Self, String> {
+        let root = slash_path(root);
+        let mut sources = sources
+            .into_iter()
+            .map(|(path, source)| (slash_path(&path), source))
+            .collect::<BTreeMap<_, _>>();
+        let mut load_errors = load_errors
+            .into_iter()
+            .map(|(path, error)| (slash_path(&path), error))
+            .collect::<BTreeMap<_, _>>();
         let source = sources
-            .remove(root)
+            .remove(&root)
             .ok_or("snapshot is missing its root source")?;
         let mut project = Self::new(usize_bits);
         let mut missing_input = None;
         let mut read_module = |path: &Path, _is_ancestor: &dyn Fn(&Path) -> bool| {
-            if let Some(source) = sources.remove(path) {
-                Ok((path.to_owned(), source))
-            } else if let Some(error) = load_errors.remove(path) {
+            let path = slash_path(path);
+            if let Some(source) = sources.remove(&path) {
+                Ok((path, source))
+            } else if let Some(error) = load_errors.remove(&path) {
                 Err(error)
             } else {
                 let error = format!(
@@ -168,7 +195,7 @@ impl Project {
                 Err(error)
             }
         };
-        project.load_root(root, root.to_owned(), source, &mut None, &mut read_module);
+        project.load_root(&root, root.clone(), source, &mut None, &mut read_module);
         project.load_external(
             0,
             dependencies,
