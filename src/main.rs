@@ -385,13 +385,15 @@ fn report_path(file: impl AsRef<Path>) -> Result<String, String> {
 }
 
 fn report_path_from(path: &Path, root: &Path) -> Result<String, String> {
+    let path = comparable_path(path);
+    let root = comparable_path(root);
     if !path.is_absolute() {
-        return normalize_relative(path);
+        return normalize_relative(&path);
     }
     if root.as_os_str().is_empty() || !root.is_absolute() {
         return Err("path is outside the current workspace".into());
     }
-    if let Ok(relative) = path.strip_prefix(root) {
+    if let Ok(relative) = path.strip_prefix(&root) {
         return normalize_relative(relative);
     }
     let mut ups = 0usize;
@@ -414,8 +416,53 @@ fn report_path_from(path: &Path, root: &Path) -> Result<String, String> {
             }
             return Ok(parts.join("/"));
         }
-        base = parent;
+        base = parent.to_path_buf();
     }
+}
+
+fn comparable_path(path: &Path) -> PathBuf {
+    if !path.is_absolute() {
+        return path.to_path_buf();
+    }
+    // Windows canonicalize keeps the \\?\ prefix and expands 8.3 names.
+    // JSON paths have to compare the same spelling on both sides.
+    // A missing module file cannot be canonicalized itself; walk up to the
+    // directory that does exist so it still matches the package root.
+    let plain = strip_windows_verbatim(path);
+    if let Ok(canonical) = plain.canonicalize() {
+        return strip_windows_verbatim(&canonical);
+    }
+    let mut suffix = Vec::new();
+    let mut cursor = plain.as_path();
+    while let Some(parent) = cursor.parent() {
+        if parent.as_os_str().is_empty() || parent == cursor {
+            break;
+        }
+        let Some(name) = cursor.file_name() else {
+            break;
+        };
+        suffix.push(name.to_os_string());
+        if let Ok(canonical) = parent.canonicalize() {
+            let mut combined = strip_windows_verbatim(&canonical);
+            for name in suffix.iter().rev() {
+                combined.push(name);
+            }
+            return combined;
+        }
+        cursor = parent;
+    }
+    plain
+}
+
+fn strip_windows_verbatim(path: &Path) -> PathBuf {
+    let text = path.as_os_str().to_string_lossy();
+    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{rest}"));
+    }
+    if let Some(rest) = text.strip_prefix(r"\\?\") {
+        return PathBuf::from(rest);
+    }
+    path.to_path_buf()
 }
 
 fn normalize_relative(path: &Path) -> Result<String, String> {
@@ -618,5 +665,24 @@ fn replay(snapshot: &str) -> Result<i32, String> {
         eprintln!("ak: replay differs from the expected report");
         print_json(&actual)?;
         Ok(1)
+    }
+}
+
+#[cfg(all(test, unix))]
+mod path_tests {
+    use super::report_path_from;
+    use std::{fs, process};
+
+    #[test]
+    fn missing_module_follows_the_canonical_parent() {
+        let root = std::env::temp_dir().join(format!("ak-path-{}", process::id()));
+        let real = root.join("real");
+        let link = root.join("link");
+        fs::create_dir_all(real.join("src")).unwrap();
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+        let missing = link.join("src").join("helper.ak");
+        let relative = report_path_from(&missing, &real).unwrap();
+        let _ = fs::remove_dir_all(&root);
+        assert_eq!(relative, "src/helper.ak");
     }
 }
