@@ -50,16 +50,6 @@ runs:
       shell: bash
       run: sudo apt-get update && sudo apt-get install -y libssl-dev
 
-    - name: Install Clang and OpenSSL
-      if: inputs.openssl == 'clang64'
-      uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c # v2.34.0
-      with:
-        msystem: CLANG64
-        update: true
-        install: >-
-          mingw-w64-clang-x86_64-toolchain
-          mingw-w64-clang-x86_64-openssl
-
     - name: Test native thread runtime
       if: inputs.runtime == 'true'
       shell: bash

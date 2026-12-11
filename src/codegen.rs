@@ -111,14 +111,15 @@ fn compile_module(
                     all(
                         target_os = "macos",
                         any(target_arch = "x86_64", target_arch = "aarch64")
-                    )
+                    ),
+                    all(target_os = "windows", target_arch = "x86_64")
                 )
             )) {
                 return Err(Diagnostics {
                     items: vec![Diagnostic::error(
                         function.span,
                         "C002",
-                        "C ABI imports currently target Linux x86-64 or arm64 and macOS x86-64 or arm64",
+                        "C ABI imports currently target Linux x86-64 or arm64, macOS x86-64 or arm64, and Windows x86-64",
                     )],
                 });
             }
