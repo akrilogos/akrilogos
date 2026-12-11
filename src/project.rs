@@ -24,12 +24,22 @@ const PROJECT_CHECK_SLOT: Key = [0; 32];
 const MODULE_IR_SLOT: Key = [0; 32];
 const EXECUTABLE_IR_SLOT: Key = [1; 32];
 
+/// A package named in a manifest, already resolved to its `src/lib.ak`.
+#[derive(Clone, Debug)]
+pub struct ExternalPackage {
+    pub name: String,
+    pub root: PathBuf,
+    pub dependencies: Vec<ExternalPackage>,
+}
+
 /// A root source file and the modules declared by its sources.
 pub struct Project {
     files: Vec<SourceFile>,
     diagnostics: Diagnostics,
     standard_modules: BTreeMap<String, usize>,
     module_load_errors: BTreeMap<PathBuf, String>,
+    packages: Vec<BTreeMap<String, usize>>,
+    stdlib_package: Option<usize>,
     usize_bits: UsizeWidth,
 }
 
@@ -42,6 +52,8 @@ struct SourceFile {
     module_key: Key,
     source_key: Option<Key>,
     parent: Option<usize>,
+    package: usize,
+    crate_root: usize,
     children: BTreeMap<String, ChildModule>,
 }
 
@@ -67,18 +79,30 @@ fn read_disk_module(
 
 impl Project {
     pub fn load(root: &Path) -> io::Result<Self> {
-        Self::load_with_cache(root, None)
+        Self::load_with_dependencies(root, &[], None)
     }
 
     pub fn load_incremental(root: &Path, cache: &mut IncrementalCache) -> io::Result<Self> {
-        Self::load_with_cache(root, Some(cache))
+        Self::load_with_dependencies(root, &[], Some(cache))
     }
 
-    fn load_with_cache(root: &Path, mut cache: Option<&mut IncrementalCache>) -> io::Result<Self> {
+    pub fn load_with_dependencies(
+        root: &Path,
+        dependencies: &[ExternalPackage],
+        mut cache: Option<&mut IncrementalCache>,
+    ) -> io::Result<Self> {
         let canonical = root.canonicalize()?;
         let source = fs::read_to_string(&canonical)?;
         let mut project = Self::new(CheckOptions::default().usize_bits);
         project.load_root(root, canonical, source, &mut cache, &mut read_disk_module);
+        project.load_external(
+            0,
+            dependencies,
+            &mut BTreeMap::new(),
+            &mut cache,
+            &mut read_disk_module,
+        );
+        project.load_standard_modules(&mut cache, &mut read_disk_module);
         Ok(project)
     }
 
@@ -89,13 +113,14 @@ impl Project {
         mut sources: BTreeMap<PathBuf, String>,
         mut load_errors: BTreeMap<PathBuf, String>,
         usize_bits: UsizeWidth,
+        dependencies: &[ExternalPackage],
     ) -> Result<Self, String> {
         let source = sources
             .remove(root)
             .ok_or("snapshot is missing its root source")?;
         let mut project = Self::new(usize_bits);
         let mut missing_input = None;
-        project.load_root(root, root.to_owned(), source, &mut None, &mut |path, _| {
+        let mut read_module = |path: &Path, _is_ancestor: &dyn Fn(&Path) -> bool| {
             if let Some(source) = sources.remove(path) {
                 Ok((path.to_owned(), source))
             } else if let Some(error) = load_errors.remove(path) {
@@ -108,7 +133,16 @@ impl Project {
                 missing_input.get_or_insert_with(|| error.clone());
                 Err(error)
             }
-        });
+        };
+        project.load_root(root, root.to_owned(), source, &mut None, &mut read_module);
+        project.load_external(
+            0,
+            dependencies,
+            &mut BTreeMap::new(),
+            &mut None,
+            &mut read_module,
+        );
+        project.load_standard_modules(&mut None, &mut read_module);
         if let Some(error) = missing_input {
             return Err(error);
         }
@@ -124,6 +158,8 @@ impl Project {
             diagnostics: Diagnostics::default(),
             standard_modules: BTreeMap::new(),
             module_load_errors: BTreeMap::new(),
+            packages: vec![BTreeMap::new()],
+            stdlib_package: None,
             usize_bits,
         }
     }
@@ -142,10 +178,10 @@ impl Project {
             Some(identity),
             source,
             (directory, None),
+            None,
             cache,
             read_module,
         );
-        self.load_standard_modules(cache, read_module);
     }
 
     fn load_file(
@@ -154,20 +190,47 @@ impl Project {
         canonical: Option<PathBuf>,
         source: String,
         (directory, parent): (&Path, Option<usize>),
+        dependency_package: Option<usize>,
         cache: &mut Option<&mut IncrementalCache>,
         read_module: &mut ModuleReader<'_>,
     ) -> usize {
         let file = self.files.len();
-        let module_key = if let Some(parent) = parent {
-            digest([
-                self.files[parent].module_key.as_slice(),
-                path.file_name().unwrap().as_encoded_bytes(),
-            ])
-        } else if canonical.is_none() {
-            digest([b"stdlib".as_slice(), path.as_os_str().as_encoded_bytes()])
-        } else {
-            digest([b"root"])
-        };
+        let inherited = parent.map(|parent| {
+            (
+                self.files[parent].package,
+                self.files[parent].crate_root,
+                self.files[parent].module_key,
+            )
+        });
+        let (package, crate_root, module_key) =
+            if let Some((package, crate_root, module_key)) = inherited {
+                (
+                    package,
+                    crate_root,
+                    digest([
+                        module_key.as_slice(),
+                        path.file_name().unwrap().as_encoded_bytes(),
+                    ]),
+                )
+            } else if canonical.is_none() {
+                (
+                    self.stdlib_package(),
+                    file,
+                    digest([b"stdlib".as_slice(), path.as_os_str().as_encoded_bytes()]),
+                )
+            } else if let Some(package) = dependency_package {
+                (
+                    package,
+                    file,
+                    digest([
+                        b"dependency".as_slice(),
+                        &package.to_le_bytes(),
+                        path.as_os_str().as_encoded_bytes(),
+                    ]),
+                )
+            } else {
+                (0, file, digest([b"root"]))
+            };
         let mut diagnostics = Diagnostics::default();
         let source_key = cache.as_ref().map(|_| digest([source.as_bytes()]));
         let (program, function_keys) = if let Some(cache) = cache {
@@ -201,6 +264,8 @@ impl Project {
             module_key,
             source_key,
             parent,
+            package,
+            crate_root,
             children: BTreeMap::new(),
         });
 
@@ -241,6 +306,7 @@ impl Project {
                         Some(canonical),
                         source,
                         (&stem, Some(file)),
+                        None,
                         cache,
                         read_module,
                     );
@@ -309,6 +375,7 @@ impl Project {
                 None,
                 module.source.into(),
                 (Path::new(""), None),
+                None,
                 cache,
                 read_module,
             );
@@ -323,6 +390,85 @@ impl Project {
         }
     }
 
+    fn load_external(
+        &mut self,
+        package: usize,
+        dependencies: &[ExternalPackage],
+        seen: &mut BTreeMap<PathBuf, usize>,
+        cache: &mut Option<&mut IncrementalCache>,
+        read_module: &mut ModuleReader<'_>,
+    ) {
+        for dependency in dependencies {
+            if let Some(&file) = seen.get(&dependency.root) {
+                self.packages[package].insert(dependency.name.clone(), file);
+                continue;
+            }
+            let directory = dependency.root.parent().unwrap_or(Path::new(""));
+            let loaded = read_module(&dependency.root, &|_| false);
+            let file = match loaded {
+                Ok((canonical, source)) => {
+                    let dep_package = self.packages.len();
+                    self.packages.push(BTreeMap::new());
+                    let file = self.load_file(
+                        dependency.root.clone(),
+                        Some(canonical),
+                        source,
+                        (directory, None),
+                        Some(dep_package),
+                        cache,
+                        read_module,
+                    );
+                    seen.insert(dependency.root.clone(), file);
+                    self.load_external(
+                        dep_package,
+                        &dependency.dependencies,
+                        seen,
+                        cache,
+                        read_module,
+                    );
+                    file
+                }
+                Err(error) => {
+                    self.diagnostics.push(Diagnostic::error(
+                        Span {
+                            file: 0,
+                            start: 0,
+                            end: 0,
+                        },
+                        "N001",
+                        format!("cannot load dependency `{}`: {error}", dependency.name),
+                    ));
+                    self.module_load_errors
+                        .insert(dependency.root.clone(), error);
+                    continue;
+                }
+            };
+            self.packages[package].insert(dependency.name.clone(), file);
+        }
+    }
+
+    fn stdlib_package(&mut self) -> usize {
+        if let Some(package) = self.stdlib_package {
+            return package;
+        }
+        let package = self.packages.len();
+        self.packages.push(BTreeMap::new());
+        self.stdlib_package = Some(package);
+        package
+    }
+
+    fn dependency_file(&self, caller: usize, import: &Import) -> Option<usize> {
+        if import.from_root {
+            return None;
+        }
+        let name = import.modules.first()?;
+        if self.files[caller].children.contains_key(name) {
+            return None;
+        }
+        let package = self.files[caller].package;
+        self.packages.get(package)?.get(name).copied()
+    }
+
     fn import_target(&self, caller: usize, import: &Import) -> Result<usize, String> {
         let (mut file, modules) = if self.is_standard_import(caller, import) {
             let [_, name, rest @ ..] = import.modules.as_slice() else {
@@ -334,9 +480,15 @@ impl Project {
                 .copied()
                 .ok_or_else(|| format!("unknown standard library module `{name}`"))?;
             (file, rest)
+        } else if let Some(file) = self.dependency_file(caller, import) {
+            (file, &import.modules[1..])
         } else {
             (
-                if import.from_root { 0 } else { caller },
+                if import.from_root {
+                    self.files[caller].crate_root
+                } else {
+                    caller
+                },
                 import.modules.as_slice(),
             )
         };

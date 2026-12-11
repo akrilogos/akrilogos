@@ -155,7 +155,14 @@ pub(super) fn build(options: BuildOptions, emit_llvm: bool) -> Result<Option<Pat
         }
     }
 
-    let project = load_build_sources(&source, cache.as_mut())?;
+    let project = load_build_sources(
+        &source,
+        package
+            .as_ref()
+            .map(|package| package.dependencies.as_slice())
+            .unwrap_or(&[]),
+        cache.as_mut(),
+    )?;
     timings.phase("source loading and parsing");
     let compiled = match &mut cache {
         Some(cache) => project.compile_incremental(mode, cache),
@@ -665,8 +672,6 @@ impl Drop for BuildDir {
 
 #[cfg(test)]
 mod tests {
-    use crate::load_project;
-
     use super::*;
     use akrilogos::compile_source;
     use clap::Parser;
@@ -1236,7 +1241,7 @@ fn main(output: own Stdout, error: own Stderr) -> u32 effects(block, foreign, io
         }
 
         fs::write(&root, "mod math; pub fn helper() -> u32 { return 21u32; }").unwrap();
-        let project = load_project(&root).unwrap();
+        let project = akrilogos::Project::load(&root).unwrap();
         assert_eq!(
             project.compile(CompileMode::Executable).unwrap_err().items[0].code,
             "C001"
@@ -1266,7 +1271,7 @@ fn main(output: own Stdout, error: own Stderr) -> u32 effects(block, foreign, io
             ("mod absent;", "mod absent;", "cannot load module"),
         ] {
             fs::write(&root, source).unwrap();
-            let project = load_project(&root).unwrap();
+            let project = akrilogos::Project::load(&root).unwrap();
             let diagnostics = project.check();
             let [diagnostic] = diagnostics.items.as_slice() else {
                 panic!("{diagnostics:?}")
@@ -1295,7 +1300,7 @@ fn main(output: own Stdout, error: own Stderr) -> u32 effects(block, foreign, io
         fs::write(&caller, caller_source).unwrap();
 
         let report = || {
-            let project = load_project(&root).unwrap();
+            let project = akrilogos::Project::load(&root).unwrap();
             let diagnostics = project.check();
             project
                 .report(&diagnostics, |path| {

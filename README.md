@@ -27,6 +27,16 @@ ak build --release
 
 `ak new` creates an `Ak.toml` manifest, a `src/main.ak` entry point, and a `.gitignore` for `target/`. By default, `ak check`, `ak build`, and `ak run` use the nearest `Ak.toml` in the current directory or its parents. Pass `--manifest-path <path>` to select a manifest explicitly. Package artifacts go under `target/debug/` or `target/release/` and use the name from `[package].name` in the manifest.
 
+A package can depend on other packages. There is no package index. A path dependency reads a live tree. A git dependency records a full 40-digit commit; `check` and `build` clone it under `target/git/` and record that checkout's content hash in `Ak.lock`. A later checkout of the same commit must hash to the recorded value.
+
+```toml
+[dependencies]
+math = { path = "../math" }
+http = { git = "https://example.com/http.git", rev = "0123456789abcdef0123456789abcdef01234567" }
+```
+
+Each dependency is a package with a public root at `src/lib.ak`. Import it by the manifest key, for example `use math::answer;`. A module declared in the current file with the same name takes precedence. Inside a dependency, `crate::` is that dependency's root.
+
 `ak run -- <args>` passes arguments to the program and runs it in the current working directory. Use `ak help <command>` for command options. The aliases `c`, `b`, and `r` stand for `check`, `build`, and `run`.
 
 The CLI also accepts standalone source files.

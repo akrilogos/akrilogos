@@ -114,6 +114,10 @@ Returning a reference requires `from(param, …)` after the result type to decla
 
 Standard library imports use the project commands `check` and `build`. Use a package snapshot to replay diagnostics involving standard library imports. [Standard library interfaces](../stdlib/README.md)
 
+### Package dependencies
+
+`use math::answer;` imports `answer` from the dependency whose manifest key is `math`, starting at that package's `src/lib.ak`. Only `pub` items and `pub mod` paths are visible. A `mod` declaration in the current file hides a dependency of the same name. `use crate::...` resolves to the root of the package that contains the file, including inside a dependency. [Package dependencies](../README.md#command-line)
+
 ## C Imports
 
 `extern "c" fn read_byte['r](byte: &'r u8) -> u32 effects(foreign);` declares a foreign function. The function name is used verbatim as the C linker symbol. Each project declares a given C symbol once, and `main` is reserved for the native entry point. A foreign declaration must include the `foreign` effect, and the caller's upper bound must cover all declared effects.

@@ -1,6 +1,6 @@
 use akrilogos::{
     check_source, check_source_with_options, format_source, CheckOptions, CheckTrace,
-    IncrementalCache, Project, UsizeWidth,
+    ExternalPackage, IncrementalCache, Project, UsizeWidth,
 };
 use clap::{Args, Parser, Subcommand};
 use serde_json::{json, Value};
@@ -203,7 +203,7 @@ fn run(command: Command) -> Result<i32, String> {
         Command::Snapshot { input } => {
             let (file, package) = input.resolve()?;
             let snapshot = match package {
-                Some(package) => snapshot_package(&file, package.root())?,
+                Some(package) => snapshot_package(&file, &package)?,
                 None => {
                     let path = report_path(&file)?;
                     let source = read(&file)?;
@@ -303,17 +303,19 @@ fn read(file: &Path) -> Result<String, String> {
     fs::read_to_string(file).map_err(|error| format!("{}: {error}", file.display()))
 }
 
-fn load_project(file: &Path) -> Result<Project, String> {
-    Project::load(file).map_err(|error| format!("{}: {error}", file.display()))
-}
-
 fn load_build_project(
     file: &Path,
     package: Option<&manifest::Package>,
     no_incremental: bool,
 ) -> Result<(Project, Option<IncrementalCache>), String> {
     let mut cache = open_build_cache(file, package, no_incremental);
-    let project = load_build_sources(file, cache.as_mut())?;
+    let project = load_build_sources(
+        file,
+        package
+            .map(|package| package.dependencies.as_slice())
+            .unwrap_or(&[]),
+        cache.as_mut(),
+    )?;
     Ok((project, cache))
 }
 
@@ -334,13 +336,11 @@ fn open_build_cache(
 
 fn load_build_sources(
     file: &Path,
+    dependencies: &[ExternalPackage],
     cache: Option<&mut IncrementalCache>,
 ) -> Result<Project, String> {
-    match cache {
-        Some(cache) => Project::load_incremental(file, cache)
-            .map_err(|error| format!("{}: {error}", file.display())),
-        None => load_project(file),
-    }
+    Project::load_with_dependencies(file, dependencies, cache)
+        .map_err(|error| format!("{}: {error}", file.display()))
 }
 
 fn user_cache_directory() -> Option<PathBuf> {
@@ -371,18 +371,54 @@ fn report_path(file: impl AsRef<Path>) -> Result<String, String> {
 }
 
 fn report_path_from(path: &Path, root: &Path) -> Result<String, String> {
-    let relative = if path.is_absolute() {
-        path.strip_prefix(root)
-            .map_err(|_| "path is outside the current workspace")?
-    } else {
-        path
-    };
+    if !path.is_absolute() {
+        return normalize_relative(path);
+    }
+    if root.as_os_str().is_empty() || !root.is_absolute() {
+        return Err("path is outside the current workspace".into());
+    }
+    if let Ok(relative) = path.strip_prefix(root) {
+        return normalize_relative(relative);
+    }
+    let mut ups = 0usize;
+    let mut base = root;
+    loop {
+        let Some(parent) = base
+            .parent()
+            .filter(|parent| !parent.as_os_str().is_empty())
+        else {
+            return Err("path is outside the current workspace".into());
+        };
+        ups += 1;
+        if ups > 32 {
+            return Err("path is outside the current workspace".into());
+        }
+        if let Ok(relative) = path.strip_prefix(parent) {
+            let mut parts = vec!["..".to_owned(); ups];
+            if !relative.as_os_str().is_empty() {
+                parts.push(normalize_relative(relative)?);
+            }
+            return Ok(parts.join("/"));
+        }
+        base = parent;
+    }
+}
+
+fn normalize_relative(path: &Path) -> Result<String, String> {
     let mut parts = Vec::new();
-    for component in relative.components() {
+    for component in path.components() {
         match component {
-            Component::Normal(part) => parts.push(part.to_str().ok_or("expected UTF-8 path")?),
+            Component::Normal(part) => {
+                parts.push(part.to_str().ok_or("expected UTF-8 path")?.to_owned())
+            }
             Component::CurDir => {}
-            Component::ParentDir if parts.pop().is_some() => {}
+            Component::ParentDir => {
+                if parts.last().is_some_and(|part| part != "..") {
+                    parts.pop();
+                } else {
+                    parts.push("..".to_owned());
+                }
+            }
             _ => return Err("path is outside the current workspace".into()),
         }
     }
@@ -392,9 +428,11 @@ fn report_path_from(path: &Path, root: &Path) -> Result<String, String> {
     Ok(parts.join("/"))
 }
 
-fn snapshot_package(file: &Path, root: &Path) -> Result<Value, String> {
+fn snapshot_package(file: &Path, package: &manifest::Package) -> Result<Value, String> {
+    let root = package.root();
     let path = report_path_from(file, root)?;
-    let project = load_project(file)?;
+    let project = Project::load_with_dependencies(file, &package.dependencies, None)
+        .map_err(|error| format!("{}: {error}", file.display()))?;
     let sources = project
         .source_inputs()
         .map(|(file, _, bytes)| {
@@ -407,14 +445,31 @@ fn snapshot_package(file: &Path, root: &Path) -> Result<Value, String> {
         .map(|(file, error)| Ok((report_path_from(file, root)?, error)))
         .collect::<Result<BTreeMap<_, _>, String>>()?;
     let expected = project.report(&project.check(), |file| report_path_from(file, root))?;
-    Ok(json!({
+    let mut snapshot = json!({
         "snapshot_version": 4,
         "path": path,
         "sources": sources,
         "module_load_errors": load_errors,
         "usize_bits": usize::BITS,
         "expected": expected,
-    }))
+    });
+    if !package.dependencies.is_empty() {
+        snapshot["dependencies"] = snapshot_dependencies(&package.dependencies, root)?;
+    }
+    Ok(snapshot)
+}
+
+fn snapshot_dependencies(dependencies: &[ExternalPackage], root: &Path) -> Result<Value, String> {
+    dependencies
+        .iter()
+        .map(|dependency| {
+            Ok(json!({
+                "name": dependency.name,
+                "root": report_path_from(&dependency.root, root)?,
+                "dependencies": snapshot_dependencies(&dependency.dependencies, root)?,
+            }))
+        })
+        .collect()
 }
 
 fn snapshot_path(path: &str) -> Result<PathBuf, String> {
@@ -423,6 +478,31 @@ fn snapshot_path(path: &str) -> Result<PathBuf, String> {
         return Err("snapshot path must be normalized and workspace-relative".into());
     }
     Ok(path_buf)
+}
+
+fn snapshot_external_packages(value: Option<&Value>) -> Result<Vec<ExternalPackage>, String> {
+    let Some(value) = value else {
+        return Ok(Vec::new());
+    };
+    let items = value
+        .as_array()
+        .ok_or("snapshot dependencies must be an array")?;
+    items
+        .iter()
+        .map(|dependency| {
+            let name = dependency["name"]
+                .as_str()
+                .ok_or("snapshot dependency is missing a name")?;
+            let root = dependency["root"]
+                .as_str()
+                .ok_or("snapshot dependency is missing a root")?;
+            Ok(ExternalPackage {
+                name: name.to_owned(),
+                root: snapshot_path(root)?,
+                dependencies: snapshot_external_packages(dependency.get("dependencies"))?,
+            })
+        })
+        .collect()
 }
 
 fn snapshot_inputs(value: &Value) -> Result<BTreeMap<PathBuf, String>, String> {
@@ -492,7 +572,9 @@ fn replay(snapshot: &str) -> Result<i32, String> {
     let actual = if version == 4 {
         let sources = snapshot_inputs(&snapshot["sources"])?;
         let load_errors = snapshot_inputs(&snapshot["module_load_errors"])?;
-        let project = Project::load_snapshot(&root, sources, load_errors, usize_bits)?;
+        let dependencies = snapshot_external_packages(snapshot.get("dependencies"))?;
+        let project =
+            Project::load_snapshot(&root, sources, load_errors, usize_bits, &dependencies)?;
         project.report(&project.check(), |file| {
             report_path_from(file, Path::new(""))
         })?

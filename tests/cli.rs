@@ -1522,3 +1522,211 @@ fn main() -> u32 effects(foreign, release) {
         );
     }
 }
+
+fn write_library(dir: &Path, source: &str) {
+    fs::create_dir_all(dir.join("src")).unwrap();
+    let name = dir.file_name().unwrap().to_str().unwrap();
+    fs::write(
+        dir.join("Ak.toml"),
+        format!("[package]\nname = \"{name}\"\nversion = \"0.1.0\"\n"),
+    )
+    .unwrap();
+    fs::write(dir.join("src/lib.ak"), source).unwrap();
+}
+
+fn find_git_checkout(root: &Path) -> Option<PathBuf> {
+    for entry in fs::read_dir(root).ok()? {
+        let path = entry.ok()?.path();
+        if path.join(".git").is_dir() {
+            return Some(path);
+        }
+        if path.is_dir() {
+            if let Some(checkout) = find_git_checkout(&path) {
+                return Some(checkout);
+            }
+        }
+    }
+    None
+}
+
+#[test]
+fn path_dependencies_import_public_items_and_replay_without_the_tree() {
+    let dir = TestDir::new("path-deps");
+    write_library(
+        &dir.0.join("codec"),
+        "pub fn base() -> u32 {\n    return 1u32;\n}\n",
+    );
+    write_library(&dir.0.join("math"), "");
+    fs::write(
+        dir.0.join("math/Ak.toml"),
+        "[package]\nname = \"math\"\nversion = \"0.1.0\"\n\n[dependencies]\ncodec = { path = \"../codec\" }\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.0.join("math/src/lib.ak"),
+        "mod secret;\npub mod extra;\nuse codec::base;\npub fn answer() -> u32 {\n    return base();\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.0.join("math/src/extra.ak"),
+        "use crate::answer;\npub fn from_root() -> u32 {\n    return answer();\n}\n",
+    )
+    .unwrap();
+    fs::write(
+        dir.0.join("math/src/secret.ak"),
+        "pub fn hidden() -> u32 {\n    return 7u32;\n}\n",
+    )
+    .unwrap();
+    let app = dir.0.join("app");
+    fs::create_dir_all(app.join("src")).unwrap();
+    fs::write(
+        app.join("Ak.toml"),
+        "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\nmath = { path = \"../math\" }\n",
+    )
+    .unwrap();
+    fs::write(
+        app.join("src/main.ak"),
+        "use math::extra::from_root;\nfn main() -> u32 {\n    return from_root();\n}\n",
+    )
+    .unwrap();
+
+    succeeded(ak(&app, &["check"]));
+    let lock = fs::read_to_string(app.join("Ak.lock")).unwrap();
+    assert!(lock.contains("path = \"../math\""), "{lock}");
+    assert!(lock.contains("via = \"math\""), "{lock}");
+    assert!(lock.contains("path = \"../codec\""), "{lock}");
+    succeeded(ak(&app, &["check"]));
+    assert_eq!(fs::read_to_string(app.join("Ak.lock")).unwrap(), lock);
+
+    fs::write(
+        app.join("src/main.ak"),
+        "use math::secret::hidden;\nfn main() -> u32 {\n    return hidden();\n}\n",
+    )
+    .unwrap();
+    let private = ak(&app, &["check", "--json", "--no-incremental"]);
+    assert_eq!(private.status.code(), Some(1));
+    let report: serde_json::Value = serde_json::from_slice(&private.stdout).unwrap();
+    assert!(
+        report["diagnostics"][0]["message"]
+            .as_str()
+            .unwrap()
+            .contains("private"),
+        "{report}"
+    );
+
+    fs::write(
+        app.join("src/main.ak"),
+        "use codec::base;\nfn main() -> u32 {\n    return base();\n}\n",
+    )
+    .unwrap();
+    assert_eq!(
+        ak(&app, &["check", "--no-incremental"]).status.code(),
+        Some(1)
+    );
+
+    fs::write(
+        app.join("src/main.ak"),
+        "use math::extra::from_root;\nfn main() -> u32 {\n    return from_root();\n}\n",
+    )
+    .unwrap();
+    let snapshot = ak(&app, &["snapshot"]);
+    assert!(snapshot.status.success(), "{:?}", snapshot.stderr);
+    fs::remove_dir_all(dir.0.join("math")).unwrap();
+    fs::remove_dir_all(dir.0.join("codec")).unwrap();
+    fs::write(dir.0.join("case.json"), &snapshot.stdout).unwrap();
+    succeeded(ak(&dir.0, &["replay", "case.json"]));
+}
+
+#[test]
+fn git_dependencies_pin_a_commit_and_its_content_hash() {
+    let dir = TestDir::new("git-deps");
+    let repo = dir.0.join("repo");
+    write_library(&repo, "pub fn answer() -> u32 {\n    return 42u32;\n}\n");
+    let git = |args: &[&str]| {
+        let output = Command::new("git")
+            .args(args)
+            .current_dir(&repo)
+            .env("GIT_AUTHOR_NAME", "ak")
+            .env("GIT_AUTHOR_EMAIL", "ak@example.com")
+            .env("GIT_COMMITTER_NAME", "ak")
+            .env("GIT_COMMITTER_EMAIL", "ak@example.com")
+            .output()
+            .unwrap();
+        assert!(
+            output.status.success(),
+            "{args:?}\n{}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+        output
+    };
+    git(&["init", "-b", "main"]);
+    git(&["add", "."]);
+    git(&["commit", "-m", "init"]);
+    let rev = String::from_utf8(git(&["rev-parse", "HEAD"]).stdout).unwrap();
+    let rev = rev.trim();
+    assert_eq!(rev.len(), 40);
+
+    let app = dir.0.join("app");
+    fs::create_dir_all(app.join("src")).unwrap();
+    fs::write(
+        app.join("Ak.toml"),
+        format!(
+            "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\nrepo = {{ git = \"{}\", rev = \"{rev}\" }}\n",
+            repo.display()
+        ),
+    )
+    .unwrap();
+    fs::write(
+        app.join("src/main.ak"),
+        "use repo::answer;\nfn main() -> u32 {\n    return answer();\n}\n",
+    )
+    .unwrap();
+    succeeded(ak(&app, &["check"]));
+    let lock = fs::read_to_string(app.join("Ak.lock")).unwrap();
+    assert!(lock.contains(&format!("rev = \"{rev}\"")), "{lock}");
+    let hash = lock
+        .lines()
+        .find_map(|line| line.strip_prefix("hash = \""))
+        .and_then(|line| line.strip_suffix('"'))
+        .unwrap()
+        .to_owned();
+    assert!(hash.starts_with("sha256:"), "{lock}");
+
+    let checkout = find_git_checkout(&app.join("target/git")).unwrap();
+    fs::write(checkout.join("src/lib.ak"), "tampered tracked source").unwrap();
+    fs::write(checkout.join("untracked.txt"), "tampered untracked file").unwrap();
+    fs::remove_file(app.join("Ak.lock")).unwrap();
+    succeeded(ak(&app, &["check"]));
+    assert!(!checkout.join("untracked.txt").exists());
+    assert_eq!(fs::read_to_string(app.join("Ak.lock")).unwrap(), lock);
+
+    succeeded(ak(&app, &["check"]));
+    assert_eq!(fs::read_to_string(app.join("Ak.lock")).unwrap(), lock);
+
+    let tampered = lock.replace(
+        &hash,
+        "sha256:0000000000000000000000000000000000000000000000000000000000000000",
+    );
+    fs::write(app.join("Ak.lock"), &tampered).unwrap();
+    let mismatch = ak(&app, &["check"]);
+    assert_eq!(mismatch.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&mismatch.stderr);
+    assert!(stderr.contains("Ak.lock"), "{stderr}");
+    assert_eq!(fs::read_to_string(app.join("Ak.lock")).unwrap(), tampered);
+
+    let short = dir.0.join("short");
+    fs::create_dir_all(short.join("src")).unwrap();
+    fs::write(
+        short.join("Ak.toml"),
+        "[package]\nname = \"short\"\nversion = \"0.1.0\"\n\n[dependencies]\nrepo = { git = \"https://example.invalid/repo.git\", rev = \"main\" }\n",
+    )
+    .unwrap();
+    fs::write(
+        short.join("src/main.ak"),
+        "fn main() -> unit { return unit; }\n",
+    )
+    .unwrap();
+    let branch = ak(&short, &["check"]);
+    assert_eq!(branch.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&branch.stderr).contains("40-digit"));
+}
