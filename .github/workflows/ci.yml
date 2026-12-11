@@ -73,6 +73,26 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+      - name: Install Clang and OpenSSL
+        if: matrix.openssl == 'clang64'
+        uses: msys2/setup-msys2@3c51bf698df1e37b2261f53cb67797b97761185c # v2.34.0
+        with:
+          msystem: CLANG64
+          update: true
+          location: D:\msys64
+          install: >-
+            mingw-w64-clang-x86_64-toolchain
+            mingw-w64-clang-x86_64-openssl
+      - name: Prefer the CLANG64 toolchain
+        if: matrix.openssl == 'clang64'
+        shell: pwsh
+        run: |
+          $bin = 'D:\msys64\clang64\bin'
+          $clang = Join-Path $bin 'clang.exe'
+          if (-not (Test-Path $clang)) { throw "CLANG64 clang was not installed at $clang" }
+          Add-Content -Path $env:GITHUB_PATH -Value $bin
+          $machine = & $clang -dumpmachine
+          if ($machine -notmatch 'windows-gnu') { throw "expected a MinGW clang, found $machine" }
       - uses: ./.github/actions/test-and-package
         with:
           target: ${{ matrix.target }}
