@@ -1,2 +1,5 @@
+# Keep checkouts in LF. Windows runners otherwise rewrite sources to CRLF.
+* text=auto eol=lf
+
 # Akrilogos uses .ak, which GitHub Linguist associates with Aiken.
-*.ak linguist-language=Text -linguist-detectable
+*.ak text eol=lf linguist-language=Text -linguist-detectable
