@@ -1672,7 +1672,7 @@ fn git_dependencies_pin_a_commit_and_its_content_hash() {
         app.join("Ak.toml"),
         format!(
             "[package]\nname = \"app\"\nversion = \"0.1.0\"\n\n[dependencies]\nrepo = {{ git = \"{}\", rev = \"{rev}\" }}\n",
-            repo.display()
+            repo.to_string_lossy().replace('\\', "/")
         ),
     )
     .unwrap();

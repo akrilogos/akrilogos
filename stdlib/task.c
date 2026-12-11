@@ -1,11 +1,18 @@
+#ifndef _WIN32
 #define _POSIX_C_SOURCE 200809L
+#endif
 
-#include <errno.h>
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
 #include <stdlib.h>
+#ifdef _WIN32
+#define WIN32_LEAN_AND_MEAN
+#include <windows.h>
+#else
+#include <errno.h>
 #include <time.h>
+#endif
 
 struct ak_task_allocator {
     void *(*allocate)(const struct ak_task_allocator *, size_t);
@@ -76,6 +83,38 @@ const struct ak_task_allocator *ak_task_runtime_entry_allocator(void) {
     return &allocator;
 }
 
+#ifdef _WIN32
+static uint64_t monotonic_nanos(const struct ak_task_clock *clock) {
+    LARGE_INTEGER frequency;
+    LARGE_INTEGER counter;
+    (void)clock;
+    if (!QueryPerformanceFrequency(&frequency) || !QueryPerformanceCounter(&counter) ||
+        frequency.QuadPart <= 0) {
+        abort();
+    }
+    uint64_t ticks = (uint64_t)counter.QuadPart;
+    uint64_t hz = (uint64_t)frequency.QuadPart;
+    return (ticks / hz) * 1000000000 + (ticks % hz) * 1000000000 / hz;
+}
+
+static void monotonic_wait(const struct ak_task_clock *clock, uint64_t deadline) {
+    uint64_t now = clock->now(clock);
+    if (now < deadline) {
+        uint64_t remaining = deadline - now;
+        uint64_t milliseconds = remaining / 1000000;
+        if (remaining % 1000000 != 0) {
+            milliseconds += 1;
+        }
+        if (milliseconds == 0) {
+            milliseconds = 1;
+        }
+        if (milliseconds > 0xffffffffull) {
+            milliseconds = 0xffffffffull;
+        }
+        Sleep((DWORD)milliseconds);
+    }
+}
+#else
 static uint64_t monotonic_nanos(const struct ak_task_clock *clock) {
     (void)clock;
     struct timespec now;
@@ -98,6 +137,7 @@ static void monotonic_wait(const struct ak_task_clock *clock, uint64_t deadline)
         }
     }
 }
+#endif
 
 const struct ak_task_clock *ak_task_runtime_entry_clock(void) {
     static const struct ak_task_clock clock = {monotonic_nanos, monotonic_wait};

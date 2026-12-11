@@ -385,13 +385,15 @@ fn report_path(file: impl AsRef<Path>) -> Result<String, String> {
 }
 
 fn report_path_from(path: &Path, root: &Path) -> Result<String, String> {
+    let path = comparable_path(path);
+    let root = comparable_path(root);
     if !path.is_absolute() {
-        return normalize_relative(path);
+        return normalize_relative(&path);
     }
     if root.as_os_str().is_empty() || !root.is_absolute() {
         return Err("path is outside the current workspace".into());
     }
-    if let Ok(relative) = path.strip_prefix(root) {
+    if let Ok(relative) = path.strip_prefix(&root) {
         return normalize_relative(relative);
     }
     let mut ups = 0usize;
@@ -414,8 +416,32 @@ fn report_path_from(path: &Path, root: &Path) -> Result<String, String> {
             }
             return Ok(parts.join("/"));
         }
-        base = parent;
+        base = parent.to_path_buf();
     }
+}
+
+fn comparable_path(path: &Path) -> PathBuf {
+    if !path.is_absolute() {
+        return path.to_path_buf();
+    }
+    // Windows canonicalize keeps the \\?\ prefix and expands 8.3 names.
+    // JSON paths have to compare the same spelling on both sides.
+    let plain = strip_windows_verbatim(path);
+    match plain.canonicalize() {
+        Ok(canonical) => strip_windows_verbatim(&canonical),
+        Err(_) => plain,
+    }
+}
+
+fn strip_windows_verbatim(path: &Path) -> PathBuf {
+    let text = path.as_os_str().to_string_lossy();
+    if let Some(rest) = text.strip_prefix(r"\\?\UNC\") {
+        return PathBuf::from(format!(r"\\{rest}"));
+    }
+    if let Some(rest) = text.strip_prefix(r"\\?\") {
+        return PathBuf::from(rest);
+    }
+    path.to_path_buf()
 }
 
 fn normalize_relative(path: &Path) -> Result<String, String> {
