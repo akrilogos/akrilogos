@@ -221,6 +221,10 @@ fn udp['a, 'p](allocator: &'a Allocator, payload: &'p ByteBuffer) -> u32 effects
                 result = 26;
                 break;
             }
+            if transferred(udp_send_to(borrow_mut['r](client), borrow['r](server_address), payload, 0, 1), 1) {} else {
+                result = 38;
+                break;
+            }
             if transferred(udp_send_to(borrow_mut['r](client), borrow['r](server_address), payload, 4, 0), 0) {} else {
                 result = 27;
                 break;
@@ -239,6 +243,10 @@ fn udp['a, 'p](allocator: &'a Allocator, payload: &'p ByteBuffer) -> u32 effects
             }
             if eq_u32(byte_at(borrow['r](buffer), 1), 98) {} else {
                 result = 31;
+                break;
+            }
+            if truncated(udp_recv_from(borrow_mut['r](server), borrow_mut['r](sender), borrow_mut['r](buffer), allocator, 0), 0) {} else {
+                result = 39;
                 break;
             }
             if transferred(udp_recv_from(borrow_mut['r](server), borrow_mut['r](sender), borrow_mut['r](buffer), allocator, 0), 0) {} else {

@@ -106,8 +106,16 @@ pub fn socket_recv(fd: u64, p: u64, n: u32, sender: u64) -> u64 effects(block, f
     // Darwin msghdr has a 32-bit iov count at 24 and msg_flags at 44.
     let msg = unsafe { raw_stack(48) };
     let iov = unsafe { raw_stack(16) };
-    put64(iov, p);
-    put64(at(iov, 8), wide(n));
+    // A zero-length iovec on Darwin can report even an empty datagram as
+    // truncated. Consume one byte privately so only nonempty packets exceed n.
+    if eq_u32(n, 0) and !primitive_eq_u64(sender, 0) {
+        let scratch = unsafe { raw_stack(1) };
+        put64(iov, scratch);
+        put64(at(iov, 8), 1);
+    } else {
+        put64(iov, p);
+        put64(at(iov, 8), wide(n));
+    }
     fill_bytes(msg, 0, 48);
     put64(msg, sender);
     put64(at(msg, 16), iov);
