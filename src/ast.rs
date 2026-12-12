@@ -55,6 +55,8 @@ pub enum Abi {
     C,
     System,
     Builtin,
+    // Trusted system declaration with a single trailing variadic argument.
+    SystemVararg,
 }
 
 #[derive(Clone, Debug, Deserialize, Serialize)]

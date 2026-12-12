@@ -426,6 +426,7 @@ impl Project {
         read_module: &mut ModuleReader<'_>,
     ) {
         let mut requested = BTreeSet::new();
+        let mut http_session = false;
         for (file, source) in self.files.iter().enumerate() {
             if source.program.needs_std_bytes {
                 requested.insert("bytes".into());
@@ -433,6 +434,19 @@ impl Project {
             for import in &source.program.imports {
                 if let [_, name, ..] = import.modules.as_slice() {
                     if self.is_standard_import(file, import) {
+                        // The optional HTTPS session API shares std::http's public
+                        // namespace. Keep its platform imports out of plain HTTP,
+                        // including whole-module IR and mixed C builds.
+                        http_session |= name == "http"
+                            && matches!(
+                                import.name.as_str(),
+                                "empty_client"
+                                    | "close_client"
+                                    | "open_client"
+                                    | "queue_request"
+                                    | "perform_requests"
+                                    | "take_response"
+                            );
                         requested.insert(name.clone());
                     }
                 }
@@ -446,10 +460,14 @@ impl Project {
                 continue;
             };
             let path = Path::new("<stdlib>").join(&name).with_extension("ak");
+            let mut source = module.source.to_owned();
+            if name == "http" && http_session {
+                source.push_str(include_str!("../stdlib/http/session.ak"));
+            }
             let file = self.load_file(
                 path,
                 None,
-                module.source.into(),
+                source,
                 (Path::new(""), None),
                 None,
                 cache,
@@ -898,21 +916,33 @@ impl Project {
         self.standard_modules.contains_key("crypto")
     }
 
+    pub fn needs_winsock(&self, ir: &str) -> bool {
+        self.target.windows()
+            && (self.calls_system_module(ir, "_socket_os")
+                || self.calls_system_module(ir, "_resolve"))
+    }
+
     pub fn needs_libcurl(&self, ir: &str) -> bool {
-        let Some(&file) = self.standard_modules.get("http") else {
+        self.calls_system_module(ir, "_http_client")
+    }
+
+    // A module can declare platform functions without reaching any of
+    // them. In particular, parsing HTTP in memory needs no socket library.
+    fn calls_system_module(&self, ir: &str, module: &str) -> bool {
+        use crate::ast::Abi;
+        let Some(&file) = self.standard_modules.get(module) else {
             return false;
         };
         let functions = &self.files[file].program.functions;
-        // Unused C declarations are emitted too. Only calls need the client adapter.
         ir.lines()
             .filter_map(|line| line.split_once("call ccc "))
             .filter_map(|(_, call)| call.split_once(" @"))
             .filter_map(|(_, target)| target.split_once('('))
             .any(|(symbol, _)| {
-                symbol.starts_with("ak_std_http_client_")
-                    && functions
-                        .iter()
-                        .any(|function| function.body.is_none() && function.name == symbol)
+                functions.iter().any(|function| {
+                    matches!(function.abi, Abi::System | Abi::SystemVararg)
+                        && function.name == symbol
+                })
             })
     }
 
@@ -985,10 +1015,28 @@ struct StandardModule {
 fn standard_module(name: &str, target: Target) -> Option<StandardModule> {
     const COMMON: (&str, &str) = ("std-runtime.c", include_str!("../stdlib/runtime.c"));
     const COMPRESS: (&str, &str) = ("std-compress.c", include_str!("../stdlib/compress.c"));
-    const NET: (&str, &str) = ("std-net.c", include_str!("../stdlib/net.c"));
-    const NET_HEADER: (&str, &str) = ("net.h", include_str!("../stdlib/net.h"));
     const RUNTIME: &[(&str, &str)] = &[COMMON];
     let (source, native_sources) = match name {
+        "_http_client" => (include_str!("../stdlib/http/client.ak"), &[][..]),
+        "_once" => (include_str!("../stdlib/sys/once.ak"), &[][..]),
+        "_http_tcp" => (include_str!("../stdlib/http/tcp.ak"), &[][..]),
+        "_http_parser" => (include_str!("../stdlib/http/parser.ak"), &[][..]),
+        "_http_format" => (include_str!("../stdlib/http/format.ak"), &[][..]),
+        "_http_fields" => (include_str!("../stdlib/http/fields.ak"), &[][..]),
+        "_socket" => (include_str!("../stdlib/sys/socket.ak"), &[][..]),
+        "_socket_os" if target.windows() => {
+            (include_str!("../stdlib/sys/windows_socket.ak"), &[][..])
+        }
+        "_socket_os" if target.triple.ends_with("-darwin") => {
+            (include_str!("../stdlib/sys/darwin_socket.ak"), &[][..])
+        }
+        "_resolve" if target.windows() || target.triple.ends_with("-darwin") => {
+            (include_str!("../stdlib/sys/system_resolve.ak"), &[][..])
+        }
+        "_socket_os" => (include_str!("../stdlib/sys/linux_socket.ak"), &[][..]),
+        "_dns" => (include_str!("../stdlib/sys/linux_dns.ak"), &[][..]),
+        "_ip" => (include_str!("../stdlib/sys/linux_ip.ak"), &[][..]),
+        "_resolve" => (include_str!("../stdlib/sys/linux_resolve.ak"), &[][..]),
         "_buffer" => (include_str!("../stdlib/sys/buffer.ak"), &[][..]),
         "_stream" => (include_str!("../stdlib/sys/stream.ak"), &[][..]),
         "_raw" => (include_str!("../stdlib/sys/raw.ak"), &[][..]),
@@ -1012,16 +1060,7 @@ fn standard_module(name: &str, target: Target) -> Option<StandardModule> {
         "fs" => (include_str!("../stdlib/fs.ak"), &[][..]),
         "hash" => (include_str!("../stdlib/hash.ak"), RUNTIME),
         "hex" => (include_str!("../stdlib/hex.ak"), RUNTIME),
-        "http" => (
-            include_str!("../stdlib/http.ak"),
-            &[
-                COMMON,
-                NET,
-                NET_HEADER,
-                ("http.h", include_str!("../stdlib/http.h")),
-                ("std-http.c", include_str!("../stdlib/http.c")),
-            ][..],
-        ),
+        "http" => (include_str!("../stdlib/http.ak"), &[][..]),
         "io" => (include_str!("../stdlib/io.ak"), &[][..]),
         "bytes" => (include_str!("../stdlib/bytes.ak"), &[][..]),
         "collections" => (include_str!("../stdlib/collections.ak"), RUNTIME),
@@ -1034,10 +1073,7 @@ fn standard_module(name: &str, target: Target) -> Option<StandardModule> {
             &[("std-math.c", include_str!("../stdlib/math.c"))][..],
         ),
         "mem" => (include_str!("../stdlib/mem.ak"), &[][..]),
-        "net" => (
-            include_str!("../stdlib/net.ak"),
-            &[COMMON, NET, NET_HEADER][..],
-        ),
+        "net" => (include_str!("../stdlib/net.ak"), &[][..]),
         "num" => (include_str!("../stdlib/num.ak"), &[][..]),
         "process" => (include_str!("../stdlib/process.ak"), RUNTIME),
         "thread" => (

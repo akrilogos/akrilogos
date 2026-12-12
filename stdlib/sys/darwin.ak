@@ -7,7 +7,7 @@ use std::_raw::wide;
 pub extern "system" fn __error() -> u64 effects(foreign);
 extern "system" fn read(fd: u32, data: u64, count: u64) -> u64 effects(block, foreign, io, nondeterministic);
 extern "system" fn write(fd: u32, data: u64, count: u64) -> u64 effects(block, foreign, io, nondeterministic);
-extern "system" fn open(path: u64, flags: u32, mode: u32) -> u32 effects(block, foreign, io, nondeterministic);
+extern "system-vararg" fn open(path: u64, flags: u32, mode: u32) -> u32 effects(block, foreign, io, nondeterministic);
 extern "system" fn close(fd: u32) -> u32 effects(block, foreign, io, nondeterministic);
 extern "system" fn lseek(fd: u32, offset: u64, origin: u32) -> u64 effects(block, foreign, io, nondeterministic);
 extern "system" fn fsync(fd: u32) -> u32 effects(block, foreign, io, nondeterministic);

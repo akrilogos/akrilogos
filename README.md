@@ -67,7 +67,7 @@ The prototype supports lazy `async fn`, cooperative `.await`, and resumable `cor
 
 Pass `--target <triple>` to cross-compile for `x86_64-unknown-linux-gnu`, `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-gnu`, `aarch64-unknown-linux-musl`, `x86_64-apple-darwin`, `aarch64-apple-darwin`, or `x86_64-pc-windows-gnu`. Combine `--target` with `--emit-llvm` to inspect the selected platform implementation without installing a cross toolchain. Package outputs are stored under `target/<triple>/debug/` or `target/<triple>/release/`. `ak run` only runs host builds.
 
-The compiler builds [standard streams](stdlib/io.ak), [byte buffers](stdlib/bytes.ak) and [files](stdlib/fs.ak) directly from Akrilogos. Programs without C imports, C sources, adapters or additional libraries use the compiler's own startup and memory routines on Linux and Windows. Linux produces a static executable using kernel system calls. Windows x86-64 GNU imports only Kernel32 and needs the MinGW-w64 import library. Cross-linking these executables uses LLD. macOS uses libSystem and requires the target SDK for linking. Mixed builds use the normal target toolchain and need the corresponding libraries and headers. [Native I/O and linking](docs/modules-and-abi.md#native-io-and-linking)
+The compiler builds [standard streams](stdlib/io.ak), [byte buffers](stdlib/bytes.ak), [files](stdlib/fs.ak), [sockets](stdlib/net.ak) and [HTTP/1.x](stdlib/http.ak) directly from Akrilogos. Programs without C imports, C sources, adapters or additional libraries use the compiler's own startup and memory routines on Linux and Windows. Linux produces a static executable using kernel system calls. Windows x86-64 GNU uses Kernel32 and, for networking, Winsock through the MinGW-w64 import libraries. Cross-linking these executables uses LLD. macOS uses libSystem and requires the target SDK for linking. Mixed builds use the normal target toolchain and need the corresponding libraries and headers. [Native I/O and linking](docs/modules-and-abi.md#native-io-and-linking)
 
 The `main` entry point in the root file returns `unit` or `u32`. A `unit` result maps to exit status 0. The host system interprets a `u32` result as the process exit status. Programs that import `std::io` may also declare `own Stdin`, `own Stdout`, and `own Stderr` parameters on the entry point, with at most one of each. [Standard stream interfaces](stdlib/README.md#stdio)
 
@@ -132,7 +132,7 @@ Use `use std::<module>::<function>;` to import from the standard library bundled
 | `std::unicode` | UTF-8 validation, code point counting, scalar iteration, and scalar encoding |
 | `std::fmt` | Checked unsigned integer parsing and formatting in bases 2 through 36 |
 | `std::net` | Blocking IPv4 and IPv6 TCP streams and UDP datagrams |
-| `std::http` | HTTP/1.x message parsing, HTTP/1.1 formatting, and TCP client and server interfaces |
+| `std::http` | HTTP/1.x parsing, HTTP/1.1 formatting, TCP client and server interfaces, and optional HTTP/2 and HTTP/3 sessions via libcurl |
 | `std::collections` | Dynamic arrays with sorting and binary search, and hash maps with scalar or string keys |
 | `std::io` | UTF-8 line output through standard stream handles, bulk reads, range writes, and short-write reporting |
 | `std::fs` | File creation and truncation, bounded reads, range writes, seeking, flush, and explicit close |

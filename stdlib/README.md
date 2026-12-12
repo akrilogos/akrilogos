@@ -348,7 +348,7 @@ The same integer operations are available for `u8`, `u16`, `u32`, and `usize`. P
 
 ## `std::net`
 
-The native network library provides blocking TCP and UDP on Linux x86-64 and Windows x86-64 GNU. Both use `SocketAddress` for IPv4 and IPv6 endpoints. Create empty owned handles with `empty_address`, `empty_tcp_stream`, `empty_tcp_listener`, and `empty_udp_socket`. Opening and binding require an empty socket handle. On failure it can be retried. Close consumes the handle even if closing reports an error. Use `release_address` to consume an address handle.
+The native network library provides blocking TCP and UDP on Linux and macOS (x86-64 and arm64) and Windows x86-64 GNU. All targets use `SocketAddress` for IPv4 and IPv6 endpoints. Create empty owned handles with `empty_address`, `empty_tcp_stream`, `empty_tcp_listener`, and `empty_udp_socket`. Opening and binding require an empty socket handle. On failure it can be retried. Close consumes the handle even if closing reports an error. Use `release_address` to consume an address handle.
 
 | Address operation | Result |
 | --- | --- |
@@ -377,9 +377,11 @@ The native network library provides blocking TCP and UDP on Linux x86-64 and Win
 
 Socket setup, address parsing and lookup, and close return `NetResult`. TCP and UDP transfers return `NetTransfer`. Reads and receives preserve the existing buffer prefix, and allocation failures occur before data is consumed. Failed operations preserve output addresses. Blocking operations declare `block`, and close also declares `release`.
 
+On Linux the [resolver](sys/linux_resolve.ak) recognizes dotted-decimal IPv4 and unbracketed IPv6, checks `/etc/hosts`, then uses the nameservers in `/etc/resolv.conf`. It tries A records before AAAA, follows aliases in a reply, and retries truncated UDP replies over TCP. It supports `search`, `domain`, `ndots`, `timeout`, `attempts`, `use-vc` and `no-aaaa`. It reads up to 8 KiB of resolver configuration and uses up to three nameservers. Linux name service switch plugins and custom `nsswitch.conf` policies are outside this implementation. Windows and macOS use the system resolver.
+
 ## `std::http`
 
-The HTTP/1.x API uses the blocking TCP implementation from `std::net`. It parses HTTP/1.0 and HTTP/1.1, formats HTTP/1.1, and handles one exchange per client or server connection. The multiplexed HTTPS client supports TLS over TCP for HTTP/2 and QUIC for HTTP/3.
+The [HTTP/1.x parser](http/parser.ak) and [formatter](http/format.ak) are implemented in Akrilogos. The [client and server](http/tcp.ak) share the blocking socket implementation with `std::net`. The API parses HTTP/1.0 and HTTP/1.1, formats HTTP/1.1, and handles one exchange per connection. The multiplexed HTTPS client supports TLS over TCP for HTTP/2 and QUIC for HTTP/3.
 
 | Interface | Behavior |
 | --- | --- |
@@ -405,7 +407,7 @@ Parsing, formatting, and copying fields declare `allocate` and `foreign`. Live T
 
 ### Multiplexed HTTPS client
 
-Native builds using this API link libcurl and require its development headers at version 7.88.0 or later. Both protocols require asynchronous DNS support (`AsynchDNS`). HTTP/2 requires libcurl 8.10.0 or later with HTTP/2 support. HTTP/3 requires an HTTP/3-enabled libcurl with a QUIC backend. Use `curl -V` to inspect the features of the curl installation linked against the same libcurl.
+The [multiplexed client](http/client.ak) calls the libcurl multi API directly. Native builds that reach these calls need a linkable libcurl library. The compiler does not require curl headers. Both protocols require asynchronous DNS support (`AsynchDNS`). HTTP/2 requires libcurl 8.10.0 or later with HTTP/2 support. HTTP/3 requires libcurl 7.88.0 or later with HTTP/3 and a QUIC backend. Use `curl -V` to inspect the features of the curl installation linked against the same libcurl.
 
 | Interface | Behavior |
 | --- | --- |
@@ -504,7 +506,7 @@ Both map types provide `contains`, `clear` and `capacity` with their respective 
 
 ## Native dependencies
 
-`std::io`, `std::bytes` and `std::fs` share the [platform modules](sys/) and require no C adapters. Other modules, including collections, codecs and processes, still use [runtime.c](runtime.c). `std::crypto`, `std::compress` and `std::http_client` require target-compatible OpenSSL, zlib and libcurl development files respectively. When linking `build --emit-llvm` output manually, supply the adapters and libraries required by the imported modules. [Native I/O and linking](../docs/modules-and-abi.md#native-io-and-linking)
+`std::io`, `std::bytes`, `std::fs`, `std::net` and HTTP/1.x in `std::http` share the [platform modules](sys/) and require no C adapters. Other modules, including collections, codecs and processes, still use [runtime.c](runtime.c). `std::crypto` and `std::compress` require target-compatible OpenSSL and zlib development files. The optional HTTP/2 and HTTP/3 session functions in `std::http` use libcurl. When linking `build --emit-llvm` output manually, supply the adapters and libraries required by the imported modules. [Native I/O and linking](../docs/modules-and-abi.md#native-io-and-linking)
 
 ## `std::process`
 

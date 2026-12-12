@@ -38,14 +38,9 @@ fn main() {
     if target == "x86_64-unknown-linux-gnu" && env::var("HOST").unwrap() == target {
         let directory = out.join("native-adapters");
         fs::create_dir_all(&directory).unwrap();
-        fs::copy("stdlib/net.h", directory.join("net.h")).unwrap();
-        fs::copy("stdlib/http.h", directory.join("http.h")).unwrap();
         let entries = thread::scope(|scope| {
             let jobs = [
                 ("runtime", "std-runtime.c"),
-                ("http", "std-http.c"),
-                ("http_client", "std-http-client.c"),
-                ("net", "std-net.c"),
                 ("crypto", "std-crypto.c"),
                 ("compress", "std-compress.c"),
                 ("math", "std-math.c"),
@@ -82,8 +77,8 @@ fn build_adapter(
     let mut dependencies = BTreeSet::new();
     let mut objects = Vec::new();
 
-    // Thread and HTTP client support pass -pthread to every C input.
-    let variants: &[bool] = if matches!(adapter, "thread" | "http_client") {
+    // Thread support passes -pthread to every C input.
+    let variants: &[bool] = if adapter == "thread" {
         &[true]
     } else {
         &[false, true]

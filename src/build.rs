@@ -259,9 +259,6 @@ pub(super) fn build(options: BuildOptions, emit_llvm: bool) -> Result<Option<Pat
     let ir_path = scratch.0.join("program.ll");
     let mut adapters = project.native_sources().collect::<Vec<_>>();
     let curl = project.needs_libcurl(&ir);
-    if curl {
-        adapters.push(("std-http-client.c", include_str!("../stdlib/http_client.c")));
-    }
     if ir
         .lines()
         .any(|line| line.starts_with("declare ") && line.contains("@ak_task_runtime_"))
@@ -272,7 +269,7 @@ pub(super) fn build(options: BuildOptions, emit_llvm: bool) -> Result<Option<Pat
         fs::write(scratch.0.join(name), source)
             .map_err(|error| format!("writing {name}: {error}"))?;
     }
-    let pthread = project.needs_pthreads() || curl;
+    let pthread = project.needs_pthreads();
     let zlib = project.needs_zlib();
     let libm = project.needs_libm();
     let libcrypto = project.needs_libcrypto();
@@ -285,19 +282,17 @@ pub(super) fn build(options: BuildOptions, emit_llvm: bool) -> Result<Option<Pat
         && !libm
         && !zlib
         && !libcrypto
+        && !curl
         && !project.has_c_imports();
     if standalone {
         crate::standalone::add_runtime(&mut ir, platform);
     }
     fs::write(&ir_path, &ir).map_err(|error| format!("writing LLVM IR: {error}"))?;
-    let winsock = platform.windows()
-        && adapters
-            .iter()
-            .any(|(name, _)| matches!(*name, "std-net.c" | "std-http.c" | "std-http-client.c"));
+    let winsock = project.needs_winsock(&ir);
     #[cfg(all(target_os = "linux", target_env = "gnu"))]
     let trace = build_key
         .as_ref()
-        .filter(|_| adapters.is_empty() && !libm && !pthread && !zlib && !libcrypto)
+        .filter(|_| adapters.is_empty() && !libm && !pthread && !zlib && !libcrypto && !curl)
         .and_then(|key| {
             let probe = build_cache.get_or_insert_with(|| {
                 let probe =

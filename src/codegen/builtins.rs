@@ -12,6 +12,7 @@ pub(super) enum Runtime {
     View,
     Move,
     Fill,
+    Once,
 }
 
 impl Runtime {
@@ -36,6 +37,7 @@ impl Runtime {
             Self::Allocator => "__akrt.allocator",
             Self::View => "__akrt.view",
             Self::Move => "llvm.memmove.p0.p0.i32",
+            Self::Once => "__akrt.once",
             Self::Fill => "llvm.memset.p0.i32",
         }
     }
@@ -174,6 +176,22 @@ impl FunctionIr<'_, '_> {
                 self.module.runtime.insert(stream);
                 Value::new("i64", format!("ptrtoint (ptr @{} to i64)", stream.symbol()))
             }
+            "raw_once" => {
+                self.module.runtime.insert(Runtime::Once);
+                Value::new("i64", "ptrtoint (ptr @__akrt.once to i64)".into())
+            }
+            name if name.starts_with("raw_callback_") => {
+                // A trusted declaration takes the address of a local function.
+                // Intern it like an ordinary call so cached fragments retain it.
+                let name = &name["raw_callback_".len()..];
+                let function = self.module.functions.find(callee.span.file, name).unwrap();
+                let id = self.module.intern(Instance {
+                    function,
+                    types: vec![],
+                    constants: vec![],
+                });
+                Value::new("i64", format!("ptrtoint (ptr @ak.{id} to i64)"))
+            }
             "raw_allocator" => {
                 self.module.runtime.insert(Runtime::Allocator);
                 // Keep the two callbacks reachable even in executable mode.
@@ -265,6 +283,13 @@ pub(super) fn emit_globals(module: &Module<'_>, ir: &mut String) {
                 writeln!(
                     ir,
                     "@{symbol} = internal global [{size} x i8] zeroinitializer, align 16"
+                )
+                .unwrap();
+            }
+            Runtime::Once => {
+                writeln!(
+                    ir,
+                    "@{symbol} = internal global [16 x i8] zeroinitializer, align 8"
                 )
                 .unwrap();
             }

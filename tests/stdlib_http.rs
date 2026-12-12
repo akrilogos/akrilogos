@@ -1,4 +1,6 @@
-#![cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#![cfg(any(target_os = "linux", target_os = "macos", windows))]
+#[path = "stdlib_http/codec.rs"]
+mod codec;
 
 use std::{
     fs,
@@ -6,6 +8,12 @@ use std::{
     net::{TcpListener, TcpStream},
     process::{Command, Stdio},
     time::{Duration, Instant},
+};
+
+const PROGRAM_NAME: &str = if cfg!(windows) {
+    "program.exe"
+} else {
+    "program"
 };
 
 #[test]
@@ -27,7 +35,7 @@ fn parses_and_exchanges_http_messages() {
     .unwrap();
     let built = Command::new(env!("CARGO_BIN_EXE_ak"))
         .current_dir(&directory)
-        .args(["build", "main.ak", "-o", "program"])
+        .args(["build", "main.ak", "-o", PROGRAM_NAME])
         .output()
         .unwrap();
     assert!(
@@ -36,7 +44,9 @@ fn parses_and_exchanges_http_messages() {
         String::from_utf8_lossy(&built.stderr)
     );
 
-    let mut program = Command::new(directory.join("program"))
+    #[cfg(target_os = "linux")]
+    codec::assert_standalone(&directory.join(PROGRAM_NAME));
+    let mut program = Command::new(directory.join(PROGRAM_NAME))
         .stdout(Stdio::piped())
         .spawn()
         .unwrap();
@@ -49,11 +59,15 @@ fn parses_and_exchanges_http_messages() {
         .unwrap_or_else(|_| panic!("program did not report a port: {:?}", program.wait()));
 
     let mut client = TcpStream::connect(("127.0.0.1", port)).unwrap();
-    let timeout = Some(Duration::from_secs(5));
-    client.set_read_timeout(timeout).unwrap();
-    client
-        .write_all(b"HEAD /resource HTTP/1.1\r\nHost: localhost\r\n\r\n")
-        .unwrap();
+    let timeout = Duration::from_secs(5);
+    client.set_read_timeout(Some(timeout)).unwrap();
+    // A line longer than the TCP read buffer must survive multiple reads.
+    let padding = "p".repeat(5000);
+    write!(
+        client,
+        "HEAD /resource HTTP/1.1\r\nX-Pad: {padding}\r\nHost: localhost\r\n\r\n"
+    )
+    .unwrap();
     let mut reply = Vec::new();
     client.read_to_end(&mut reply).unwrap();
     assert_eq!(
@@ -62,7 +76,7 @@ fn parses_and_exchanges_http_messages() {
     );
 
     upstream.set_nonblocking(true).unwrap();
-    let deadline = Instant::now() + timeout.unwrap();
+    let deadline = Instant::now() + timeout;
     let mut connection = loop {
         match upstream.accept() {
             Ok((connection, _)) => break connection,
@@ -75,7 +89,7 @@ fn parses_and_exchanges_http_messages() {
         }
     };
     connection.set_nonblocking(false).unwrap();
-    connection.set_read_timeout(timeout).unwrap();
+    connection.set_read_timeout(Some(timeout)).unwrap();
     let request =
         b"GET / HTTP/1.1\r\nHost: localhost\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
     let mut received = vec![0; request.len()];
@@ -84,9 +98,11 @@ fn parses_and_exchanges_http_messages() {
     connection
         .write_all(b"HTTP/1.1 103 Early Hints\r\n\r\nHTTP/1.1 200 OK\r\nTransfer-Encoding: chunked\r\nX-Test: one\r\nx-test: two\r\n")
         .unwrap();
-    connection
-        .write_all(b"\r\n3;name=\"value\"\r\na\0b\r\n0\r\nX-End: done\r\n\r\n")
-        .unwrap();
+    write!(
+        connection,
+        "\r\n3;name=\"{padding}\"\r\na\0b\r\n0\r\nX-End: {padding}\r\n\r\n"
+    )
+    .unwrap();
 
     assert_eq!(program.wait().unwrap().code(), Some(0));
     fs::remove_dir_all(directory).unwrap();
@@ -188,6 +204,14 @@ fn exchange['a](allocator: &'a Allocator, connection: own HttpConnection) -> u32
         outcome = result_code(receive_request['r, 'r, 'r, 'a](borrow_mut['r](channel), borrow_mut['r](head), borrow_mut['r](body), allocator, 0u32));
         let result: AppendBytes = append_str['r, 'a](borrow_mut['r](payload), allocator, "x");
     }
+    // HEAD forbids the payload on the wire. Failed validation sends no
+    // bytes and leaves the connection available for a corrected response.
+    region 'r {
+        let formatted = format_response['r, 'a, 'r](borrow_mut['r](wire), allocator, 200u32, "OK", "", borrow['r](payload), false);
+        let rejected = respond['r, 'r](borrow_mut['r](channel), borrow['r](wire));
+        if !(formatted is .Complete and rejected is .InvalidMessage) { outcome = 21u32; }
+        clear_bytes['r](borrow_mut['r](wire));
+    }
     region 'r {
         state = result_code(format_response['r, 'a, 'r](borrow_mut['r](wire), allocator, 200u32, "OK", "", borrow['r](payload), true));
     }
@@ -195,6 +219,9 @@ fn exchange['a](allocator: &'a Allocator, connection: own HttpConnection) -> u32
         if eq_u32(state, 0u32) {
             region 'r {
                 outcome = result_code(respond['r, 'r](borrow_mut['r](channel), borrow['r](wire)));
+                let repeated = respond['r, 'r](borrow_mut['r](channel), borrow['r](wire));
+                let read_again = receive_request['r, 'r, 'r, 'a](borrow_mut['r](channel), borrow_mut['r](head), borrow_mut['r](body), allocator, 0u32);
+                if !(repeated is .InvalidState and read_again is .InvalidState) { outcome = 22u32; }
             }
         } else { outcome = 16u32; }
     } else {}

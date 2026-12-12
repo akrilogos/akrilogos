@@ -233,7 +233,9 @@ pub(crate) fn check_functions(
         .as_ref()
         .map(|_| key((options.usize_bits as u8, &options.resource_types)));
     for (index, &function) in functions.definitions.iter().enumerate() {
-        if matches!(function.abi, Abi::C | Abi::System) && !foreign_symbols.insert(&function.name) {
+        if matches!(function.abi, Abi::C | Abi::System | Abi::SystemVararg)
+            && !foreign_symbols.insert(&function.name)
+        {
             diagnostics.push(Diagnostic::error(
                 function.span,
                 "C002",
@@ -558,7 +560,7 @@ impl FunctionCheck<'_> {
         }
 
         let function = self.function;
-        if matches!(function.abi, Abi::Builtin | Abi::System) {
+        if matches!(function.abi, Abi::Builtin | Abi::System | Abi::SystemVararg) {
             if !self.functions.is_standard(function.span.file) {
                 self.error(
                     function.span,
@@ -568,6 +570,13 @@ impl FunctionCheck<'_> {
             }
             if function.abi == Abi::Builtin {
                 return;
+            }
+            if function.abi == Abi::SystemVararg && function.params.len() < 2 {
+                self.error(
+                    function.span,
+                    "C002",
+                    "a variadic system declaration requires fixed and trailing arguments",
+                );
             }
         }
         if !function.effects.iter().any(|effect| effect == "foreign") {
@@ -622,27 +631,8 @@ impl FunctionCheck<'_> {
                 && matches!(&param.ty, Type::Plain(name)
                     if ThreadEntry::named(name).is_some_and(|entry|
                         entry.native_functions.contains(&function.name.as_str())));
-            let static_text = standard
-                && matches!(
-                    function.name.as_str(),
-                    "ak_std_http_append_header"
-                        | "ak_std_http_format_request"
-                        | "ak_std_http_format_response"
-                        | "ak_std_http_fetch"
-                        | "ak_std_http_listen"
-                        | "ak_std_http_client_open"
-                        | "ak_std_http_client_queue"
-                        | "ak_std_net_parse_address"
-                        | "ak_std_net_tcp_connect_host"
-                )
-                && param.ty == plain("Str");
             if param.comptime
-                || !(c_scalar(&param.ty)
-                    || byte_ref
-                    || resource
-                    || scalar_output
-                    || thread_entry
-                    || static_text)
+                || !(c_scalar(&param.ty) || byte_ref || resource || scalar_output || thread_entry)
             {
                 self.error(
                     param.span,

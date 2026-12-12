@@ -35,21 +35,34 @@ fn exchange['a](allocator: &'a Allocator) -> u32 effects(allocate, block, foreig
     var second: u32 = 0u32;
     var oversized: u32 = 0u32;
     var large_head: u32 = 0u32;
+    var large_body: u32 = 0u32;
     var reuse: u32 = 0u32;
+    var unchanged: u32 = 42u32;
     var failure: u32 = 0u32;
     region 'r {
         let opened = open_client['r](borrow_mut['r](client), HttpVersion::PROTOCOL, "cert.pem", 5000u32);
         if !(opened is .Complete) { failure = first_failure(failure, 1u32); }
-        let queued = queue_request['r, 'r, 'r](borrow_mut['r](client), "https://127.0.0.1:TEST_PORT/first", "GET", "", borrow['r](payload), 5u32, borrow_mut['r](first));
+        let url = "https://127.0.0.1:TEST_PORT/first";
+        let host = queue_request['r, 'r, 'r](borrow_mut['r](client), url, "GET", "hOsT: other\r\n", borrow['r](payload), 5u32, borrow_mut['r](unchanged));
+        let te = queue_request['r, 'r, 'r](borrow_mut['r](client), url, "GET", "TE: gzip\r\n", borrow['r](payload), 5u32, borrow_mut['r](unchanged));
+        let tunnel = queue_request['r, 'r, 'r](borrow_mut['r](client), url, "CONNECT", "", borrow['r](payload), 5u32, borrow_mut['r](unchanged));
+        if !(host is .InvalidMessage and te is .InvalidMessage and tunnel is .Unsupported) { failure = first_failure(failure, 26u32); }
+        if !eq_u32(unchanged, 42u32) { failure = first_failure(failure, 27u32); }
+        let queued = queue_request['r, 'r, 'r](borrow_mut['r](client), url, "GET", "TE: trailers\r\n", borrow['r](payload), 5u32, borrow_mut['r](first));
         if !(queued is .Complete) { failure = first_failure(failure, 2u32); }
+        if !eq_u32(first, 1u32) { failure = first_failure(failure, 28u32); }
     }
     region 'r {
         let a = append_byte['r, 'a](borrow_mut['r](payload), allocator, 97u32);
         let zero = append_byte['r, 'a](borrow_mut['r](payload), allocator, 0u32);
         let b = append_byte['r, 'a](borrow_mut['r](payload), allocator, 98u32);
+        let invalid = queue_request['r, 'r, 'r](borrow_mut['r](client), "https://127.0.0.1:TEST_PORT/second", "HEAD", "", borrow['r](payload), 0u32, borrow_mut['r](unchanged));
+        if !(invalid is .InvalidMessage and eq_u32(unchanged, 42u32)) { failure = first_failure(failure, 29u32); }
         let queued = queue_request['r, 'r, 'r](borrow_mut['r](client), "https://127.0.0.1:TEST_PORT/second", "POST", "X-Empty:\r\n", borrow['r](payload), 3u32, borrow_mut['r](second));
         if !(queued is .Complete) { failure = first_failure(failure, 3u32); }
     }
+    // The queue owns a copy even before the first transfer starts.
+    release_byte_buffer(move(payload));
     region 'r {
         let pending = take_response['r, 'r, 'r, 'a](borrow_mut['r](client), first, borrow_mut['r](head), borrow_mut['r](body), allocator);
         if !(pending is .InvalidState) { failure = first_failure(failure, 4u32); }
@@ -92,15 +105,22 @@ fn exchange['a](allocator: &'a Allocator) -> u32 effects(allocate, block, foreig
         if !eq_u32(status['r](borrow['r](head)), 201u32) { failure = first_failure(failure, 20u32); }
         if !eq_u32(byte_len['r](borrow['r](body)), 8u32) { failure = first_failure(failure, 21u32); }
     }
-    release_byte_buffer(move(payload));
     region 'r {
         let queued = queue_request['r, 'r, 'r](borrow_mut['r](client), "https://127.0.0.1:TEST_PORT/reuse", "HEAD", "", borrow['r](empty), 0u32, borrow_mut['r](reuse));
         if !(queued is .Complete) { failure = first_failure(failure, 22u32); }
+        let large = queue_request['r, 'r, 'r](borrow_mut['r](client), "https://127.0.0.1:TEST_PORT/large-body", "GET", "", borrow['r](empty), 24576u32, borrow_mut['r](large_body));
+        if !(large is .Complete) { failure = first_failure(failure, 30u32); }
         let ran = perform_requests['r](borrow_mut['r](client));
         if !(ran is .Complete) { failure = first_failure(failure, 23u32); }
         let received = take_response['r, 'r, 'r, 'a](borrow_mut['r](client), reuse, borrow_mut['r](head), borrow_mut['r](body), allocator);
         if !(received is .Complete) { failure = first_failure(failure, 24u32); }
         if !eq_u32(status['r](borrow['r](head)), 204u32) { failure = first_failure(failure, 25u32); }
+        let copied = take_response['r, 'r, 'r, 'a](borrow_mut['r](client), large_body, borrow_mut['r](head), borrow_mut['r](body), allocator);
+        if !(copied is .Complete and eq_u32(byte_len(borrow(body)), 24584)) { failure = first_failure(failure, 31u32); }
+        if !eq_u32(byte_at(borrow(body), 8), 97) or !eq_u32(byte_at(borrow(body), 12295), 97)
+            or !eq_u32(byte_at(borrow(body), 12296), 98) or !eq_u32(byte_at(borrow(body), 24583), 98) {
+            failure = first_failure(failure, 32u32);
+        }
     }
     close_client(move(client));
     release_head(move(head));

@@ -47,6 +47,10 @@ class Requests:
             self.reply(stream, b"200", b"too large")
         elif path == b"/large-head":
             self.send_headers(stream, [(b":status", b"200"), (b"x-big", b"x" * 16400)], True)
+        elif path == b"/large-body":
+            self.send_headers(stream, [(b":status", b"200")])
+            self.send_data(stream, b"a" * 12288, False)
+            self.send_data(stream, b"b" * 12288, True)
         else:
             status = b"204" if self.multiplexed and headers[b":method"] == b"HEAD" else b"400"
             self.send_headers(stream, [(b":status", status)], True)

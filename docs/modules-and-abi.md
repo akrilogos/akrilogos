@@ -30,18 +30,18 @@ An Akrilogos parameter of type `&'r mut [u8]` exposes exclusive permission and l
 
 ## Native I/O and linking
 
-The compiler selects [platform modules](../stdlib/sys/) for the requested target before checking imports. Only bundled modules may import `std::_*` or declare `extern "builtin"` and `extern "system"` functions. Ordinary programs use the typed standard library API with its ownership and effect checks. The internal primitives cover memory access, allocation callbacks, stream locks and calls into the operating system.
+The compiler selects [platform modules](../stdlib/sys/) for the requested target before checking imports. Only bundled modules may import `std::_*` or declare `extern "builtin"`, `extern "system"` and `extern "system-vararg"` functions. Ordinary programs use the typed standard library API with its ownership and effect checks. The internal primitives cover memory access, callbacks, locks and operating system calls. A system variadic declaration gives its last argument a concrete type for checking and lowers it as a variadic argument for the platform ABI.
 
 | Target | Platform interface | Executable with no C inputs, imports, adapters or extra libraries |
 | --- | --- | --- |
 | Linux x86-64 | `syscall` with the call number in RAX and up to six arguments in RDI, RSI, RDX, R10, R8 and R9 | Static ELF with a compiler-provided `_start` |
 | Linux arm64 | `svc #0` with the call number in X8 and up to six arguments in X0 through X5 | Static ELF with a compiler-provided `_start` |
-| Windows x86-64 GNU | Win32 functions using the Win64 ABI | Compiler-provided `mainCRTStartup` and Kernel32 |
+| Windows x86-64 GNU | Win32 functions using the Win64 ABI | Compiler-provided `mainCRTStartup`, Kernel32 and Winsock for sockets |
 | macOS x86-64 and arm64 | libSystem functions using the Darwin ABI | Normal system startup and libSystem |
 
 Linux wrappers interpret negative kernel errors directly. The other platforms translate system errors before the shared stream and filesystem code constructs result values. On normal return from the program entry point, pending stdout bytes get a final flush attempt. Programs that need to report a flush error should check it explicitly.
 
-The Linux and Windows standalone link supplies `memcpy`, `memmove` and `memset` for calls LLVM can introduce. Mixed builds use normal system startup and linking. `ak build --emit-llvm` emits a module with its target triple and leaves executable startup and memory helper symbols to the final link. Use `ak build --target aarch64-unknown-linux-gnu --emit-llvm examples/hello.ak -o hello.ll` to inspect the arm64 lowering.
+The Linux and Windows standalone link supplies `memcpy`, `memmove` and `memset` for calls LLVM can introduce. On Windows the standalone entry code also supplies the stack probe used for large local buffers. Mixed builds use normal system startup and linking. The optional [HTTP/2 and HTTP/3 client](../stdlib/README.md#multiplexed-https-client) links libcurl when its calls are reachable. `ak build --emit-llvm` emits a module with its target triple and leaves executable startup and memory helper symbols to the final link. Use `ak build --target aarch64-unknown-linux-gnu --emit-llvm examples/hello.ak -o hello.ll` to inspect the arm64 lowering.
 
 ## C Imports
 

@@ -34,16 +34,19 @@ fn generate_certificate(directory: &Path) {
     );
 }
 
-fn build_client(directory: &Path, template: &str, protocol: &str, port: &str) {
+fn build_client(directory: &Path, template: &str, protocol: &str, port: &str, release: bool) {
     let source = template
         .replace("PROTOCOL", protocol)
         .replace("TEST_PORT", port);
     fs::write(directory.join("main.ak"), source).unwrap();
-    let built = Command::new(env!("CARGO_BIN_EXE_ak"))
+    let mut command = Command::new(env!("CARGO_BIN_EXE_ak"));
+    command
         .current_dir(directory)
-        .args(["build", "main.ak", "-o", "program"])
-        .output()
-        .unwrap();
+        .args(["build", "main.ak", "-o", "program"]);
+    if release {
+        command.arg("--release");
+    }
+    let built = command.output().unwrap();
     assert!(
         built.status.success(),
         "{}",
@@ -77,21 +80,25 @@ fn multiplexes_http2_and_http3_on_a_single_connection() {
         let ports = ports.split_whitespace().collect::<Vec<_>>();
         assert_eq!(ports.len(), 2, "the HTTP fixture did not report both ports");
         for (protocol, port) in ["Http2", "Http3"].into_iter().zip(ports) {
-            build_client(
-                &directory,
-                include_str!("stdlib_http_client/main.ak"),
-                protocol,
-                port,
-            );
-            let run = Command::new(directory.join("program"))
-                .current_dir(&directory)
-                .output()
-                .unwrap();
-            assert!(
-                run.status.success(),
-                "{protocol} returned {:?}",
-                run.status.code()
-            );
+            for release in [false, true] {
+                build_client(
+                    &directory,
+                    include_str!("stdlib_http_client/main.ak"),
+                    protocol,
+                    port,
+                    release,
+                );
+                let run = Command::new(directory.join("program"))
+                    .current_dir(&directory)
+                    .env("no_proxy", "127.0.0.1")
+                    .output()
+                    .unwrap();
+                assert!(
+                    run.status.success(),
+                    "{protocol} (release={release}) returned {:?}",
+                    run.status.code()
+                );
+            }
         }
     });
     let _ = server.kill();
@@ -144,6 +151,7 @@ fn negotiates_hybrid_tls_and_connects_to_classical_only_peers() {
                         include_str!("stdlib_http_client/pqc/main.ak"),
                         protocol,
                         port,
+                        false,
                     );
                     let run = Command::new(directory.join("program"))
                         .current_dir(&directory)

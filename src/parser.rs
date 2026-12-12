@@ -307,6 +307,8 @@ impl<'a> Parser<'a> {
             Abi::Builtin
         } else if self.eat(TokenKind::StringLiteral("system".into())) {
             Abi::System
+        } else if self.eat(TokenKind::StringLiteral("system-vararg".into())) {
+            Abi::SystemVararg
         } else {
             self.expect(TokenKind::CAbi, "\"c\"")?;
             Abi::C

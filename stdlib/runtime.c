@@ -189,13 +189,6 @@ const uint8_t *ak_std_byte_data(ByteBuffer *const *slot) {
     return *slot == NULL ? NULL : (*slot)->bytes;
 }
 
-void ak_std_truncate_bytes(ByteBuffer **slot, uint32_t length) {
-    if (*slot != NULL && length <= (*slot)->length) {
-        (*slot)->length = length;
-    }
-}
-
-
 enum Base64Status {
     BASE64_COMPLETE, BASE64_OUT_OF_BOUNDS, BASE64_INVALID_ENCODING,
     BASE64_LIMIT_EXCEEDED, BASE64_ALLOCATION_FAILED

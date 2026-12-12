@@ -12,7 +12,29 @@ pub fn add_runtime(ir: &mut String, target: Target) {
             "define internal i32 @__akrt.entry()",
             1,
         );
+        // Win64 probes large frames before subtracting RAX from RSP.
+        // Touch each guard page in order, preserving the caller's registers.
         r#"
+module asm ".text"
+module asm ".globl ___chkstk_ms"
+module asm "___chkstk_ms:"
+module asm "  pushq %rax"
+module asm "  pushq %rcx"
+module asm "  leaq 24(%rsp), %rcx"
+module asm "1:"
+module asm "  cmpq $4096, %rax"
+module asm "  jbe 2f"
+module asm "  subq $4096, %rcx"
+module asm "  testb $0, (%rcx)"
+module asm "  subq $4096, %rax"
+module asm "  jmp 1b"
+module asm "2:"
+module asm "  subq %rax, %rcx"
+module asm "  testb $0, (%rcx)"
+module asm "  popq %rcx"
+module asm "  popq %rax"
+module asm "  retq"
+
 declare void @ExitProcess(i32) noreturn
 define void @mainCRTStartup() noreturn {
   %code = call i32 @__akrt.entry()

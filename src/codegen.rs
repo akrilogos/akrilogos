@@ -121,19 +121,10 @@ fn compile_module(
                 });
             }
             let result = foreign_result(&function.result);
-            let params = function
-                .params
-                .iter()
-                .map(|param| ir_type(&BTreeMap::new(), &param.ty))
-                .collect::<Vec<_>>();
+            let params = foreign_parameters(function);
             let symbol = native_symbol(function, functions.target);
-            if function.abi == Abi::System && symbol == "open" {
-                // Darwin arm64 passes variadic arguments on the stack.
-                writeln!(ir, "declare i32 @open(i64, i32, ...)").unwrap();
-            } else {
-                let abi = if function.abi == Abi::C { "ccc " } else { "" };
-                writeln!(ir, "declare {abi}{result} @{symbol}({})", params.join(", ")).unwrap();
-            }
+            let abi = if function.abi == Abi::C { "ccc " } else { "" };
+            writeln!(ir, "declare {abi}{result} @{symbol}({params})").unwrap();
         } else if (mode == CompileMode::Module || entry.is_some_and(|(root, _)| index == root))
             && type_arguments(function).next().is_none()
             && !function.params.iter().any(|param| param.comptime)
@@ -757,6 +748,21 @@ fn native_symbol(function: &Function, target: crate::Target) -> &str {
         };
     }
     &function.name
+}
+
+// Darwin arm64 passes variadic arguments on the stack. The trusted
+// declaration types the final argument for the checker and call site,
+// while LLVM needs the same variadic prototype on declaration and call.
+fn foreign_parameters(function: &Function) -> String {
+    let mut params = function
+        .params
+        .iter()
+        .map(|param| ir_type(&BTreeMap::new(), &param.ty))
+        .collect::<Vec<_>>();
+    if function.abi == Abi::SystemVararg {
+        *params.last_mut().expect("trailing system argument") = "...";
+    }
+    params.join(", ")
 }
 
 fn foreign_result(ty: &Type) -> IrType {
@@ -2447,10 +2453,10 @@ finished:
         if callee.body.is_none() {
             let abi_result = foreign_result(&callee.result);
             let symbol = native_symbol(callee, self.module.functions.target);
-            let variadic = if callee.abi == Abi::System && symbol == "open" {
-                " (i64, i32, ...)"
+            let variadic = if callee.abi == Abi::SystemVararg {
+                format!(" ({})", foreign_parameters(callee))
             } else {
-                ""
+                String::new()
             };
             let call = format!(
                 "call ccc {abi_result}{variadic} @{symbol}({})",
