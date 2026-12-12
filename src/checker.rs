@@ -54,10 +54,23 @@ const EFFECTS: &[&str] = &[
 ];
 
 pub(crate) fn thread_entry_type(name: &str) -> bool {
-    ThreadEntry::named(name).is_some()
+    name == "CBufferCallback" || ThreadEntry::named(name).is_some()
+}
+
+pub(crate) fn buffer_callback(function: &Function) -> bool {
+    matches!((&function.formals[..], &function.params[..]),
+        ([Formal::Lifetime(region)], [buffer, argument, context])
+        if function.body.is_some() && !function.kind.is_task() && function.effects.is_empty()
+        && !function.params.iter().any(|p| p.comptime)
+        && matches!(&buffer.ty, Type::ByteView { lifetime } if lifetime == region)
+        && argument.ty == plain("u32") && context.ty == plain("u64")
+        && function.result == plain("u32"))
 }
 
 fn worker_entry(function: &Function) -> Option<Type> {
+    if buffer_callback(function) {
+        return Some(plain("CBufferCallback"));
+    }
     ThreadEntry::for_function(function).map(|entry| plain(entry.name))
 }
 
@@ -152,15 +165,20 @@ fn scalar(name: &str) -> bool {
     name == "bool" || INTEGER_TYPES.contains(&name) || FLOAT_TYPES.contains(&name)
 }
 
+pub(crate) fn native_handle(ty: &TypeName) -> bool {
+    ty.name == "Native" && ty.args.len() == 1
+}
+
 fn resource_type(options: &CheckOptions, ty: &TypeName, copy: impl Fn(&str) -> bool) -> bool {
     let arity = match ty.name.as_str() {
         "ArrayList" | "StringHashMap" | "HashSet" | "Deque" | "BinaryHeap" => 1,
         "HashMap" => 2,
         _ => 0,
     };
-    options.resource_types.contains(&ty.name)
-        && ty.args.len() == arity
-        && ty.args.iter().all(|arg| copy(arg))
+    native_handle(ty)
+        || options.resource_types.contains(&ty.name)
+            && ty.args.len() == arity
+            && ty.args.iter().all(|arg| copy(arg))
 }
 
 pub fn check(program: &Program, diagnostics: &mut Diagnostics) {
@@ -193,7 +211,7 @@ pub(crate) fn check_functions(
     let mut inferred_types = Vec::with_capacity(functions.definitions.len());
     for decl in &functions.enums {
         if scalar(&decl.name)
-            || decl.name == "Str"
+            || matches!(decl.name.as_str(), "Str" | "Native")
             || thread_entry_type(&decl.name)
             || task_capability(&decl.name)
             || options.resource_types.contains(&decl.name)
@@ -449,7 +467,7 @@ impl FunctionCheck<'_> {
                 ),
                 Formal::Type { name, bound } => {
                     if scalar(name)
-                        || name == "Str"
+                        || matches!(name.as_str(), "Str" | "Native")
                         || thread_entry_type(name)
                         || task_capability(name)
                         || self.options.resource_types.contains(name)
@@ -613,9 +631,16 @@ impl FunctionCheck<'_> {
                 "C declarations cannot have type parameters",
             );
         }
-        // Only compiler-supplied adapters may transfer native resource handles.
+        // Standard resources retain their private slot ABI.
         for param in &function.params {
             let byte_ref = matches!(&param.ty, Type::Ref { mutable: false, target, .. } if target.name == "u8" && target.args.is_empty());
+            let extension = function.abi == Abi::C
+                && match &param.ty {
+                    Type::Own(name) | Type::Ref { target: name, .. } => native_handle(name),
+                    Type::ByteView { .. } => true,
+                    Type::Plain(name) => matches!(name.as_str(), "Str" | "CBufferCallback"),
+                    _ => false,
+                };
             let resource = standard
                 && match &param.ty {
                     Type::Own(name) | Type::Ref { target: name, .. } => self.resource_type(name),
@@ -625,29 +650,33 @@ impl FunctionCheck<'_> {
                     | Type::Task { .. }
                     | Type::TaskStep { .. } => false,
                 };
-            let scalar_output = standard
+            let scalar_output = (standard || function.abi == Abi::C)
                 && matches!(&param.ty, Type::Ref { mutable: true, target, .. } if matches!(target.name.as_str(), "u32" | "u64") && target.args.is_empty());
             let thread_entry = standard
                 && matches!(&param.ty, Type::Plain(name)
                     if ThreadEntry::named(name).is_some_and(|entry|
                         entry.native_functions.contains(&function.name.as_str())));
             if param.comptime
-                || !(c_scalar(&param.ty) || byte_ref || resource || scalar_output || thread_entry)
+                || !(c_scalar(&param.ty)
+                    || byte_ref
+                    || extension
+                    || resource
+                    || scalar_output
+                    || thread_entry)
             {
                 self.error(
                     param.span,
                     "C002",
-                    "C parameters require a runtime u32, u64, usize, f32, f64, or shared u8 reference",
+                    "unsupported C parameter (expected runtime scalar, byte reference, integer output, Str, mutable byte view, Native handle or CBufferCallback)",
                 );
             }
         }
-        let owned_result =
-            standard && matches!(&function.result, Type::Own(name) if self.resource_type(name));
+        let owned_result = matches!(&function.result, Type::Own(name) if (standard && self.resource_type(name)) || native_handle(name));
         if !(c_scalar(&function.result) || function.result == plain("unit") || owned_result) {
             self.error(
                 function.span,
                 "C002",
-                "C results require u32, u64, usize, f32, f64, or unit",
+                "C results require u32, u64, usize, f32, f64, own Native[Tag], or unit",
             );
         }
     }

@@ -97,7 +97,7 @@ A `loop` starts by executing its body. A `while` evaluates its `bool` condition 
 
 A `comptime for attempt in 1..16 { ... }` expands its body once for each value from 1 through 15. Both bounds are `u32` integer literals and the upper bound is exclusive. Each iteration has its own block scope and a read-only `u32` binding that can be passed to a `comptime` parameter. Equal bounds give zero iterations. A lower bound greater than the upper bound triggers `T002`. Within the body, `break` exits the loop, `continue` advances to the next iteration, and `return` exits the function. A range can contain up to 256 iterations, and nested loop expansion is limited to a product of 4096 iterations. For the nesting limit, count an empty range as one.
 
-The expression `&worker` resolves `worker` in the function namespace and produces a `ThreadEntry`. [Thread interface](../stdlib/README.md#stdthread)
+The expression `&worker` resolves `worker` in the function namespace and produces the entry type matching its signature, including `CBufferCallback`. [Thread interface](../stdlib/README.md#stdthread)
 
 Returning a reference requires `from(param, …)` after the result type to declare its possible origins. List them in parameter declaration order, once each. Omit `from` for nonreference results. Write `effects(name, …)` for a nonempty effect set, listing each effect name once in ascending ASCII order. Omitting `effects` denotes an empty set. [Local state and effects](language-core.md#local-state-and-effects) · [Borrowing and lifetimes](language-core.md#borrowing-and-lifetimes)
 
@@ -124,7 +124,7 @@ Standard library imports use the project commands `check` and `build`. Use a pac
 
 Every call to a C declaration must appear inside an `unsafe { expr }` expression. The expression yields the value of its operand and applies the ordinary type, ownership, borrow, and effect rules to it. For example, `return unsafe { read_byte['r](borrow['r](byte)) };` calls C using a live borrow. An ordinary Akrilogos wrapper can establish the C function's preconditions and make the call inside its own unsafe expression. Calling that wrapper follows the usual call rules.
 
-Parameters support runtime `u32`, `u64`, `usize`, `f32`, and `f64` values, as well as shared references to `u8` with explicit lifetimes. Results support the same numeric types and `unit`. Lifetime parameters are erased from machine code. [C boundary contract](modules-and-abi.md#c-imports)
+Parameters support runtime `u32`, `u64`, `usize`, `f32`, and `f64` values, as well as shared references to `u8` with explicit lifetimes. Additional parameters include `Str`, `&'r mut [u8]`, `&'r mut u32`, `&'r mut u64`, `CBufferCallback`, and owned or borrowed `Native[Tag]` handles. Results support the same numeric types, `own Native[Tag]` and `unit`. Lifetime parameters are erased from machine code. [C boundary contract](modules-and-abi.md#c-imports)
 
 ## Core Examples
 

@@ -163,8 +163,8 @@ fn exercise(input: own ByteBuffer) -> unit effects(foreign, release) {{
     );
     check(
         "extern \"c\" fn f['r](v: &'r mut [u8]) -> unit effects(foreign);",
-        "C002",
-        "v: &'r mut [u8]",
+        "",
+        "",
     );
 }
 
@@ -233,5 +233,32 @@ fn native_byte_view_reads_preserved_bytes_after_failed_growth_and_retry() {
         mode.as_deref(),
         &[std::path::Path::new("failure.c")],
         &["-Wl,--wrap=realloc", "-Wl,--wrap=free"],
+    );
+}
+
+#[test]
+fn native_buffer_callback_runs_on_a_joined_worker() {
+    if Command::new("clang").arg("--version").output().is_err() {
+        return;
+    }
+    let dir = TestDir::new("callback");
+    let root = dir.0.join("main.ak");
+    fs::write(&root, include_str!("byte_views/callback.ak")).unwrap();
+    fs::write(
+        dir.0.join("callback.c"),
+        include_str!("byte_views/callback.c"),
+    )
+    .unwrap();
+    let ir = Project::load(&root)
+        .unwrap()
+        .compile(akrilogos::CompileMode::Executable)
+        .unwrap();
+    fs::write(dir.0.join("main.ll"), ir).unwrap();
+    let mode = std::env::var("AK_TEST_SANITIZERS").ok();
+    sanitizers::run_with_link_flags(
+        &dir.0,
+        mode.as_deref(),
+        &[std::path::Path::new("callback.c")],
+        &[],
     );
 }

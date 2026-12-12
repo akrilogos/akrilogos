@@ -757,7 +757,11 @@ fn foreign_parameters(function: &Function) -> String {
     let mut params = function
         .params
         .iter()
-        .map(|param| ir_type(&BTreeMap::new(), &param.ty))
+        .map(|param| match &param.ty {
+            Type::ByteView { .. } if function.abi == Abi::C => "ptr, i32",
+            Type::Plain(name) if function.abi == Abi::C && name == "Str" => "ptr, i64",
+            _ => ir_type(&BTreeMap::new(), &param.ty),
+        })
         .collect::<Vec<_>>();
     if function.abi == Abi::SystemVararg {
         *params.last_mut().expect("trailing system argument") = "...";
@@ -1016,6 +1020,15 @@ impl<'a, 'm> FunctionIr<'a, 'm> {
         ir.push_str(&self.allocas);
         ir.push_str(&self.body);
         writeln!(ir, "}}\n").unwrap();
+        // Keep aggregate passing internal. The C entry uses only scalars.
+        if crate::checker::buffer_callback(self.function) {
+            writeln!(ir, "define internal ccc i32 @ak.{id}.callback(ptr %data, i32 %len, i32 %argument, i64 %context) {{
+  %base = insertvalue {BYTE_VIEW} poison, ptr %data, 0
+  %view = insertvalue {BYTE_VIEW} %base, i32 %len, 1
+  %status = call i32 @ak.{id}({BYTE_VIEW} %view, i32 %argument, i64 %context)
+  ret i32 %status
+}}").unwrap();
+        }
     }
 
     fn emit_task(mut self, id: usize, ir: &mut String) {
@@ -2174,7 +2187,14 @@ finished:
                     types: Vec::new(),
                     constants: Vec::new(),
                 });
-                Value::new("ptr", format!("@ak.{id}"))
+                let suffix =
+                    if crate::checker::buffer_callback(self.module.functions.definitions[function])
+                    {
+                        ".callback"
+                    } else {
+                        ""
+                    };
+                Value::new("ptr", format!("@ak.{id}{suffix}"))
             }
             ExprKind::Copy(place) if place.deref => {
                 let (ty, address) = self.dereference(&place.name);
@@ -2446,8 +2466,32 @@ finished:
             return self.builtin(callee, &args).with_kind(kind);
         }
         let mut runtime = Vec::new();
-        for (_, value, saved) in evaluated {
+        for (param, value, saved) in evaluated {
             let value = self.reload_spill(value, saved);
+            if callee.abi == Abi::C {
+                match &param.ty {
+                    Type::ByteView { .. } => {
+                        let (data, len) = self.view_parts(&value);
+                        runtime.push(format!("ptr {}, i32 {}", data.operand, len.operand));
+                        continue;
+                    }
+                    Type::Plain(name) if name == "Str" => {
+                        let len = self.load("i64", &value.operand);
+                        let data = self.instruction(
+                            "ptr",
+                            format_args!("getelementptr i64, ptr {}, i32 1", value.operand),
+                        );
+                        runtime.push(format!("ptr {}, i64 {}", data.operand, len.operand));
+                        continue;
+                    }
+                    Type::Ref { target, .. } if crate::checker::native_handle(target) => {
+                        let handle = self.load("ptr", &value.operand);
+                        runtime.push(format!("ptr {}", handle.operand));
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
             runtime.push(format!("{} {}", value.ty, value.operand));
         }
         if callee.body.is_none() {

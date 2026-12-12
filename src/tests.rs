@@ -1410,3 +1410,44 @@ fn distinguishes_thread_bounds_and_preserves_borrow_origins() {
         "&local",
     );
 }
+
+#[test]
+fn checks_native_ownership_and_callbacks() {
+    reject(
+        "fn leak(d: own Native[Reader]) -> unit { return unit; }",
+        "O003",
+        "return",
+    );
+    reject(
+        r#"extern "c" fn close(d: own Native[Writer]) -> unit effects(foreign);
+        fn f(d: own Native[Reader]) -> unit effects(foreign) {
+            return unsafe { close(move(d)) };
+        }"#,
+        "T001",
+        "move(d)",
+    );
+    reject(
+        r#"extern "c" fn close(d: own Native[Writer]) -> unit effects(foreign);
+        fn f(d: own Native[Writer]) -> unit effects(foreign) {
+            unsafe { close(move(d)) };
+            return unsafe { close(move(d)) };
+        }"#,
+        "O001",
+        "move(d)",
+    );
+    for signature in [
+        "records: u32, context: u64) -> u32 effects(block)",
+        "records: u32, context: u64) -> u32 effects(foreign)",
+        "records: u32, context: u64) -> u32 effects(allocate)",
+        "records: u32, context: u32) -> u32",
+    ] {
+        reject(
+            &format!(
+                "fn process['r](data: &'r mut [u8], {signature} {{ return records; }}
+            fn get() -> CBufferCallback {{ return &process; }}"
+            ),
+            "T001",
+            "&process",
+        );
+    }
+}

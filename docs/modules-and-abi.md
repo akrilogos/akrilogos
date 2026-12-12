@@ -26,7 +26,7 @@ Opaque types cross module boundaries only through handles or pointers with fully
 
 Native code in the prototype represents a payload-free enum with a 32-bit tag. If the largest variant has one field, the tag is followed by one 64-bit payload slot. For larger variants, the tag is followed by an aligned array of 64-bit slots sized to the largest variant’s field count. Fields occupy slots in declaration order. Tags are numbered from zero in variant declaration order. Reordering variants causes code that depends on the layout to be regenerated with the program. C imports use the types specified in the next section.
 
-An Akrilogos parameter of type `&'r mut [u8]` exposes exclusive permission and lifetime `'r` in its source signature. On the supported 64-bit targets, its layout entry is a pointer and a `u32` count passed by value as a `{ ptr, i32 }` aggregate using LLVM's default calling convention. C imports cannot declare view parameters or results. [Mutable byte views](mutable-byte-views.md#native-lowering)
+An Akrilogos parameter of type `&'r mut [u8]` exposes exclusive permission and lifetime `'r` in its source signature. On the supported 64-bit targets, its layout entry is a pointer and a `u32` count passed by value as a `{ ptr, i32 }` aggregate using LLVM's default calling convention. C imports expand view parameters into two arguments and cannot return views. [Mutable byte views](mutable-byte-views.md#native-lowering)
 
 ## Native I/O and linking
 
@@ -48,6 +48,21 @@ The Linux and Windows standalone link supplies `memcpy`, `memmove` and `memset` 
 On Linux and macOS x86-64 or arm64 and Windows x86-64 GNU, the prototype uses the target's C calling convention. Akrilogos `u32`, `u64`, and `usize` correspond to C `uint32_t`, `uint64_t`, and `size_t`, respectively. Akrilogos `f32` and `f64` correspond to C `float` and `double`. An Akrilogos return type of `unit` corresponds to C `void`. An `&'r u8` corresponds to `const uint8_t *`, with one readable byte guaranteed for the duration of the call.
 
 Binding authors must match the C declaration to the target symbol's actual signature. The C implementation or adapter may read only the promised object range, must honor the shared borrow's read-only permission, and must stop using the pointer when it returns. The declared upper bound on effects must cover the implementation's behavior. Akrilogos checks the caller's types, borrows, and effects and requires an explicit `unsafe { expr }` around raw C calls. Native integration tests verify the calling convention and data transfer on both sides. [C import syntax](syntax.md#c-imports)
+
+| Additional source parameter | C arguments in declaration order |
+| --- | --- |
+| `Str` | `const uint8_t *data, size_t len` in UTF-8 bytes, without a guaranteed terminator |
+| `&'r mut [u8]` | `uint8_t *data, uint32_t len` covering initialized bytes, possibly null when empty |
+| `&'r mut u32`, `&'r mut u64` | `uint32_t *`, `uint64_t *` for one initialized writable integer |
+| `own Native[Tag]` | `T *` transferred to C. A result transfers ownership to the caller. |
+| `&'r Native[Tag]`, `&'r mut Native[Tag]` | `const T *`, `T *` borrowed for the call. The adapter receives the handle directly. |
+| `CBufferCallback` | `uint32_t (*)(uint8_t *, uint32_t, uint32_t, uint64_t)` |
+
+Each handle tag is a single identifier. Choose a library-specific spelling. Equal spellings across modules denote the same tag. The C adapter defines the corresponding struct, its allocation, configuration and cleanup. Every exit must explicitly consume or transfer each owner, including a failed constructor's null handle. Provide a null-safe destructor and unwind partial initialization inside C. Handles have no implicit Send or Sync capability. For dependent native objects, one owner can enforce shutdown order. Keep raw declarations private and expose checked wrappers.
+
+For paths, reject embedded NUL and copy into terminated storage before calling a C string API. Copy borrowed input into owned storage if the library keeps it after return. Byte views can start at any byte boundary. For fixed-size records, divide the byte length by the record size and check the returned count against that capacity. Use aligned storage when required. Pass the count and status separately.
+
+Use `&process` for a synchronous function with signature `fn process['r](data: &'r mut [u8], argument: u32, context: u64) -> u32` and no effects. C may retain the function address for the lifetime of the loaded code. Each invocation supplies exclusive initialized storage for that call, its byte length, an adapter-defined argument and a context value. Concurrent calls require disjoint buffers. The adapter defines the return convention and owns any shared state. Stop and join callbacks before releasing that state. The checker excludes declared effects such as allocation, blocking, synchronization and foreign calls. It cannot prove execution deadlines or bound recursion.
 
 Standard library adapters bundled with the compiler can pass `Allocator`, `ByteBuffer` and other shared resources through private C declarations. Native code represents owned values as opaque pointers. A resource borrow passes the address of the slot that holds the owned value. The adapter stops accessing the slot before the call ends and updates the handle in the slot only through an exclusive borrow. Private adapters can also pass `uint32_t *` through `&'r mut u32` to write out a byte position or count during the call. [Standard library interfaces](../stdlib/README.md#stdbytes)
 

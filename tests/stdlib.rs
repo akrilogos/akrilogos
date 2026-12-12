@@ -517,7 +517,7 @@ fn decapsulate['d, 'a, 'c, 's](out: &'d mut ByteBuffer, allocator: &'a Allocator
             "C002",
         ),
         (
-            "use std::io::release_stderr; extern \"c\" fn set['r](value: &'r mut u32) -> unit effects(foreign);",
+            "use std::io::release_stderr; extern \"c\" fn set['r](value: &'r mut u16) -> unit effects(foreign);",
             "C002",
         ),
     ] {
