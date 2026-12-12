@@ -15,7 +15,19 @@ The language specification serves as the design baseline. [Design documents](doc
 
 ## Command Line
 
-The compiler executable is named `ak`. To install it from this repository, run `cargo install --path . --locked` and make sure Cargo's binary directory is on PATH.
+The compiler executable is named `ak`. Install the latest stable GitHub release on Linux or macOS with:
+
+```bash
+curl -fsSL https://raw.githubusercontent.com/akrilogos/akrilogos/main/install.sh | bash
+```
+
+On Windows, run this in PowerShell. Re-running either installer updates `ak` to the latest stable release.
+
+```powershell
+irm https://raw.githubusercontent.com/akrilogos/akrilogos/main/install.ps1 | iex
+```
+
+The installers verify the release archive's SHA-256 checksum and install `ak` to `~/.local/bin` on Unix or `~/.local\bin` on Windows. You can set `AK_INSTALL_DIR` on Unix or pass `-InstallDir` to the PowerShell script to choose another location. To build from this repository instead, run `cargo install --path . --locked` and make sure Cargo's binary directory is on PATH.
 
 ```bash
 ak new hello

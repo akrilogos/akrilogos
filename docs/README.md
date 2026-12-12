@@ -1,5 +1,7 @@
 # Design Documents
 
+[入门指南 Markdown 版](guide-zh.md)
+
 - [Design overview](overview.md) defines the core principles and trade-offs.
 - [Core syntax](syntax.md) defines the lexical rules, EBNF, and examples for the initial target subset.
 - [Core language model](language-core.md) defines values, resources, borrowing, effects, generics, and compile-time arguments.
