@@ -60,7 +60,6 @@ def build(directory, clang, profile):
         ("ak", ir),
         ("c", BENCHMARKS / "byte_views.c"),
         ("driver", BENCHMARKS / "byte_views_driver.c"),
-        ("stdlib", ROOT / "stdlib/io.c"),
     ):
         obj = directory / f"{name}.o"
         subprocess.run([clang, *flags, "-Wno-override-module", "-c", source, "-o", obj], check=True)
@@ -87,20 +86,9 @@ def run_cases(library, check_only):
     kernel_type = ctypes.CFUNCTYPE(u32, pointer, u32, u32)
     kernels = [kernel_type((name, library)) for name in ("ak_add_halves", "c_add_halves")]
 
-    library.ak_std_empty_byte_buffer.restype = pointer
-    library.ak_std_system_allocator.restype = pointer
-    library.ak_std_release_byte_buffer.argtypes = [pointer]
-    library.ak_std_release_byte_buffer.restype = None
-    library.ak_std_release_allocator.argtypes = [pointer]
-    library.ak_std_release_allocator.restype = None
-    library.ak_std_append_byte.argtypes = [ctypes.POINTER(pointer), ctypes.POINTER(pointer), u32]
-    library.ak_std_append_byte.restype = u32
-    library.ak_std_view_bytes_mut.argtypes = [ctypes.POINTER(pointer)]
-    library.ak_std_view_bytes_mut.restype = ByteView
-    library.time_add_halves.argtypes = [kernel_type, pointer, u32, ctypes.POINTER(u32)]
+    library.time_add_halves.argtypes = [kernel_type, ByteView, u32, ctypes.POINTER(u32)]
     library.time_add_halves.restype = ctypes.c_uint64
 
-    allocator = pointer(library.ak_std_system_allocator())
     order = random.Random(SEED)
     status = u32()
 
@@ -111,44 +99,35 @@ def run_cases(library, check_only):
             bytes((a + b) & 255 for a, b in zip(inputs[:at], inputs[at:])) + inputs[at:]
             if ok else inputs
         )
-        buffer = pointer(library.ak_std_empty_byte_buffer())
-        try:
-            for byte in inputs:
-                if library.ak_std_append_byte(ctypes.byref(buffer), ctypes.byref(allocator), byte):
-                    raise RuntimeError("could not prepare benchmark buffer")
-            view = library.ak_std_view_bytes_mut(ctypes.byref(buffer))
-            if view.length != length:
-                raise RuntimeError("buffer adapter returned the wrong length")
-            ratios = []
-            for _ in range(pairs):
-                measurements = [0, 0]
-                for index in order.sample(range(len(kernels)), k=len(kernels)):
-                    if length:
-                        ctypes.memmove(view.data, inputs, length)
-                    measurements[index] = library.time_add_halves(
-                        kernels[index], buffer, at, ctypes.byref(status)
-                    )
-                    output = ctypes.string_at(view.data, length) if length else b""
-                    if status.value != ok or output != expected:
-                        raise RuntimeError(f"kernel {index} gave the wrong result for length={length}, at={at}")
-                if collect_timings:
-                    ratios.append(measurements[0] / measurements[1])
-            return ratios
-        finally:
-            library.ak_std_release_byte_buffer(buffer)
+        # Keep the backing storage alive through both kernels. Empty views
+        # use a null pointer so an accidental access fails the behavior case.
+        storage = ctypes.create_string_buffer(length) if length else None
+        view = ByteView(ctypes.cast(storage, pointer), length)
+        ratios = []
+        for _ in range(pairs):
+            measurements = [0, 0]
+            for index in order.sample(range(len(kernels)), k=len(kernels)):
+                if length:
+                    ctypes.memmove(view.data, inputs, length)
+                measurements[index] = library.time_add_halves(
+                    kernels[index], view, at, ctypes.byref(status)
+                )
+                output = ctypes.string_at(view.data, length) if length else b""
+                if status.value != ok or output != expected:
+                    raise RuntimeError(f"kernel {index} gave the wrong result for length={length}, at={at}")
+            if collect_timings:
+                ratios.append(measurements[0] / measurements[1])
+        return ratios
 
-    try:
-        for inputs, at in (
-            (b"", 0), (b"", 1), (b"\xff\x02", 1), (b"abc", 1),
-            (b"abcd", 0), (b"abcd", 4), (b"abcd", 5), (b"abcd", (1 << 32) - 1),
-        ):
-            replay(inputs, at, 1)
-        if check_only:
-            return None
-        inputs = random.Random(SEED).randbytes(2 * HALF)
-        return replay(inputs, HALF, WARMUPS + SAMPLES, collect_timings=True)[WARMUPS:]
-    finally:
-        library.ak_std_release_allocator(allocator)
+    for inputs, at in (
+        (b"", 0), (b"", 1), (b"\xff\x02", 1), (b"abc", 1),
+        (b"abcd", 0), (b"abcd", 4), (b"abcd", 5), (b"abcd", (1 << 32) - 1),
+    ):
+        replay(inputs, at, 1)
+    if check_only:
+        return None
+    inputs = random.Random(SEED).randbytes(2 * HALF)
+    return replay(inputs, HALF, WARMUPS + SAMPLES, collect_timings=True)[WARMUPS:]
 
 
 def summarize(ratios):

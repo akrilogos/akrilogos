@@ -10,12 +10,14 @@ pub mod lexer;
 pub mod parser;
 mod platform;
 mod project;
+mod target;
 
 pub use checker::{CheckOptions, UsizeWidth};
 pub use codegen::{compile_source, CompileMode};
 pub use formatter::format_source;
 pub use incremental::{CheckTrace, IncrementalCache, IncrementalStats};
 pub use project::{ExternalPackage, Project};
+pub use target::Target;
 
 use ast::Program;
 use diagnostics::Diagnostics;

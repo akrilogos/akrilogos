@@ -144,8 +144,10 @@ impl BuildCache {
         project: &Project,
         executable: &Path,
         trace: &[u8],
+        standalone: bool,
     ) -> Option<()> {
         let mut inputs = BTreeSet::new();
+        let mut saw_object = false;
         let scratch = executable.parent()?;
         for line in std::str::from_utf8(trace).ok()?.lines() {
             let Some(attempt) = line.strip_prefix("attempt to open ") else {
@@ -156,11 +158,16 @@ impl BuildCache {
                 return None;
             }
             let path = std::path::absolute(path).ok()?;
-            if !path.starts_with(scratch) {
+            if path.starts_with(scratch) {
+                saw_object |=
+                    result == "succeeded" && path.extension().is_some_and(|ext| ext == "o");
+            } else {
                 inputs.insert((path, result == "succeeded"));
             }
         }
-        if inputs.is_empty() || !inputs.iter().any(|(_, found)| *found) {
+        // A freestanding link has no external startup objects or libraries.
+        // Still require evidence that we recognized the linker's trace.
+        if !(standalone && saw_object || inputs.iter().any(|(_, found)| *found)) {
             return None;
         }
         // The trace includes failed search candidates. If one appears before an

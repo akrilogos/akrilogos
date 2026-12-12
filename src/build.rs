@@ -9,7 +9,7 @@ use std::{
     time::Instant,
 };
 
-use akrilogos::{CompileMode, IncrementalCache, Project};
+use akrilogos::{CompileMode, IncrementalCache, Project, Target};
 
 use crate::{
     load_build_sources,
@@ -25,9 +25,9 @@ pub(super) fn run(options: BuildOptions, args: Vec<OsString>) -> Result<i32, Str
     if options
         .target
         .as_deref()
-        .map(parse_target)
+        .map(Target::parse)
         .transpose()?
-        .is_some_and(|target| target.triple != host_target())
+        .is_some_and(|target| target.triple != Target::host().triple)
     {
         return Err("`ak run` cannot execute a cross-compiled target".into());
     }
@@ -62,8 +62,8 @@ pub(super) fn build(options: BuildOptions, emit_llvm: bool) -> Result<Option<Pat
         timings,
         output,
     } = options;
-    let target = target.as_deref().map(parse_target).transpose()?;
-    let host_target = host_target();
+    let target = target.as_deref().map(Target::parse).transpose()?;
+    let host_target = Target::host().triple;
     let cross_target = target.is_some_and(|target| target.triple != host_target);
     let mut timings = BuildTimings::new(timings);
     let mode = if emit_llvm {
@@ -191,6 +191,7 @@ pub(super) fn build(options: BuildOptions, emit_llvm: bool) -> Result<Option<Pat
             .map(|package| package.dependencies.as_slice())
             .unwrap_or(&[]),
         cache.as_mut(),
+        target.unwrap_or_else(Target::host),
     )?;
     timings.phase("source loading and parsing");
     let compiled = match &mut cache {
@@ -198,7 +199,7 @@ pub(super) fn build(options: BuildOptions, emit_llvm: bool) -> Result<Option<Pat
         None => project.compile(mode),
     };
     timings.phase("checking and LLVM IR");
-    let ir = match compiled {
+    let mut ir = match compiled {
         Ok(ir) => ir,
         Err(diagnostics) => {
             for diagnostic in diagnostics.items {
@@ -256,8 +257,6 @@ pub(super) fn build(options: BuildOptions, emit_llvm: bool) -> Result<Option<Pat
     }
     let scratch = BuildDir::new(&resolve(parent)?)?;
     let ir_path = scratch.0.join("program.ll");
-    fs::write(&ir_path, &ir).map_err(|error| format!("writing LLVM IR: {error}"))?;
-
     let mut adapters = project.native_sources().collect::<Vec<_>>();
     let curl = project.needs_libcurl(&ir);
     if curl {
@@ -277,9 +276,21 @@ pub(super) fn build(options: BuildOptions, emit_llvm: bool) -> Result<Option<Pat
     let zlib = project.needs_zlib();
     let libm = project.needs_libm();
     let libcrypto = project.needs_libcrypto();
-    let windows_target = target.is_some_and(|target| target.triple.contains("windows"))
-        || target.is_none() && host_target.contains("windows");
-    let winsock = windows_target
+    let platform = target.unwrap_or_else(Target::host);
+    let standalone = (platform.linux() || platform.windows())
+        && adapters.is_empty()
+        && libraries.is_empty()
+        && c_sources.is_empty()
+        && !pthread
+        && !libm
+        && !zlib
+        && !libcrypto
+        && !project.has_c_imports();
+    if standalone {
+        crate::standalone::add_runtime(&mut ir, platform);
+    }
+    fs::write(&ir_path, &ir).map_err(|error| format!("writing LLVM IR: {error}"))?;
+    let winsock = platform.windows()
         && adapters
             .iter()
             .any(|(name, _)| matches!(*name, "std-net.c" | "std-http.c" | "std-http-client.c"));
@@ -321,6 +332,17 @@ pub(super) fn build(options: BuildOptions, emit_llvm: bool) -> Result<Option<Pat
     }
 
     let mut clang = clang_command(release, pthread, target.map(|target| target.triple));
+    if standalone {
+        clang.arg("-nostdlib");
+        if platform.windows() {
+            clang.arg("-Wl,-e,mainCRTStartup");
+        } else {
+            clang.args(["-static", "-Wl,-e,_start"]);
+        }
+        if cross_target {
+            clang.arg("-fuse-ld=lld");
+        }
+    }
     if let Some(object) = object {
         clang.arg(object);
     } else {
@@ -358,6 +380,9 @@ pub(super) fn build(options: BuildOptions, emit_llvm: bool) -> Result<Option<Pat
     if curl && !libraries.iter().any(|library| library == "curl") {
         clang.arg("-lcurl");
     }
+    if standalone && platform.windows() {
+        clang.arg("-lkernel32");
+    }
     if winsock && !libraries.iter().any(|library| library == "ws2_32") {
         clang.arg("-lws2_32");
     }
@@ -377,7 +402,14 @@ pub(super) fn build(options: BuildOptions, emit_llvm: bool) -> Result<Option<Pat
         }
         timings.phase("link");
         if let Some(cache) = cache.as_mut().filter(|_| result.stderr.is_empty()) {
-            build_cache.save(cache, key, &project, &executable, &result.stdout);
+            build_cache.save(
+                cache,
+                key,
+                &project,
+                &executable,
+                &result.stdout,
+                standalone,
+            );
         }
     } else {
         run_clang(&mut clang)?;
@@ -466,49 +498,6 @@ fn publish_output(
         eprintln!("       Built {} ({})", package.name, output.display());
     }
     Ok(Some(output))
-}
-
-#[derive(Clone, Copy)]
-struct Target {
-    triple: &'static str,
-}
-
-fn parse_target(triple: &str) -> Result<Target, String> {
-    match triple {
-        "x86_64-unknown-linux-gnu" => Ok(Target {
-            triple: "x86_64-unknown-linux-gnu",
-        }),
-        "x86_64-unknown-linux-musl" => Ok(Target {
-            triple: "x86_64-unknown-linux-musl",
-        }),
-        "aarch64-unknown-linux-gnu" => Ok(Target {
-            triple: "aarch64-unknown-linux-gnu",
-        }),
-        "aarch64-unknown-linux-musl" => Ok(Target {
-            triple: "aarch64-unknown-linux-musl",
-        }),
-        "x86_64-apple-darwin" => Ok(Target {
-            triple: "x86_64-apple-darwin",
-        }),
-        "aarch64-apple-darwin" => Ok(Target {
-            triple: "aarch64-apple-darwin",
-        }),
-        "x86_64-pc-windows-gnu" => Ok(Target {
-            triple: "x86_64-pc-windows-gnu",
-        }),
-        _ => Err(format!("unsupported target `{triple}`")),
-    }
-}
-
-fn host_target() -> &'static str {
-    match (env::consts::OS, env::consts::ARCH, env::consts::FAMILY) {
-        ("linux", "x86_64", _) => "x86_64-unknown-linux-gnu",
-        ("linux", "aarch64", _) => "aarch64-unknown-linux-gnu",
-        ("macos", "x86_64", _) => "x86_64-apple-darwin",
-        ("macos", "aarch64", _) => "aarch64-apple-darwin",
-        ("windows", "x86_64", _) => "x86_64-pc-windows-gnu",
-        _ => "unsupported-host",
-    }
 }
 
 fn clang_command(release: bool, pthread: bool, target: Option<&str>) -> Command {
@@ -778,9 +767,9 @@ fn read['r, T: Copy](view: &'r T) -> T {
 
     #[test]
     fn recognizes_windows_targets_and_executable_suffix() {
-        let windows = parse_target("x86_64-pc-windows-gnu").unwrap();
+        let windows = Target::parse("x86_64-pc-windows-gnu").unwrap();
         assert_eq!(
-            host_target().starts_with("x86_64-pc-windows-"),
+            Target::host().triple.starts_with("x86_64-pc-windows-"),
             cfg!(windows)
         );
         assert_eq!(
@@ -802,6 +791,13 @@ fn read['r, T: Copy](view: &'r T) -> T {
         let dir = BuildDir::new(&env::temp_dir()).unwrap();
         let source = dir.0.join("hello.ak");
         fs::write(&source, include_str!("../examples/hello.ak")).unwrap();
+        let project = akrilogos::Project::load(&source).unwrap();
+        assert!(project.native_sources().next().is_none());
+        fs::write(
+            &source,
+            "use std::collections::empty_array_list; fn main() -> unit { return unit; }",
+        )
+        .unwrap();
         let project = akrilogos::Project::load(&source).unwrap();
         let adapters = project.native_sources().collect::<Vec<_>>();
         for &(name, text) in &adapters {

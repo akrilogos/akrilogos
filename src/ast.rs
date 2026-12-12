@@ -49,9 +49,18 @@ pub struct Import {
     pub span: Span,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Deserialize, Serialize)]
+pub enum Abi {
+    Akrilogos,
+    C,
+    System,
+    Builtin,
+}
+
 #[derive(Clone, Debug, Deserialize, Serialize)]
 pub struct Function {
     pub public: bool,
+    pub abi: Abi,
     pub kind: FunctionKind,
     pub name: String,
     pub formals: Vec<Formal>,
@@ -386,8 +395,6 @@ pub(crate) enum ByteViewOp {
     Store,
     Split,
 }
-
-pub(crate) const BYTE_VIEW_ADAPTER: &str = "ak_std_view_bytes_mut";
 
 impl ByteViewOp {
     pub(crate) fn named(name: &str) -> Option<Self> {

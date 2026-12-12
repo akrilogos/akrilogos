@@ -4,6 +4,9 @@ use std::{
 };
 
 use serde::{Deserialize, Serialize};
+mod builtins;
+
+use builtins::Runtime;
 
 use crate::{
     ast::*,
@@ -98,28 +101,22 @@ fn compile_module(
     }
 
     let mut module = Module::new(functions);
-    let mut ir = String::from("source_filename = \"akrilogos\"\n\n");
+    let mut ir = String::from("source_filename = \"akrilogos\"\n");
+    if functions.target.triple != "unsupported-host" {
+        writeln!(ir, "target triple = \"{}\"", functions.target.triple).unwrap();
+    }
+    ir.push('\n');
     for (index, function) in functions.definitions.iter().enumerate() {
+        if function.abi == Abi::Builtin {
+            continue;
+        }
         if function.body.is_none() {
-            if !cfg!(all(
-                target_pointer_width = "64",
-                any(
-                    all(
-                        target_os = "linux",
-                        any(target_arch = "x86_64", target_arch = "aarch64")
-                    ),
-                    all(
-                        target_os = "macos",
-                        any(target_arch = "x86_64", target_arch = "aarch64")
-                    ),
-                    all(target_os = "windows", target_arch = "x86_64")
-                )
-            )) {
+            if functions.target.triple == "unsupported-host" {
                 return Err(Diagnostics {
                     items: vec![Diagnostic::error(
                         function.span,
                         "C002",
-                        "C ABI imports currently target Linux x86-64 or arm64, macOS x86-64 or arm64, and Windows x86-64",
+                        "unsupported target for C ABI imports",
                     )],
                 });
             }
@@ -127,21 +124,16 @@ fn compile_module(
             let params = function
                 .params
                 .iter()
-                .flat_map(|param| {
-                    let (first, second) = match &param.ty {
-                        Type::ByteView { .. } => ("ptr", Some("i32")),
-                        ty => (ir_type(&BTreeMap::new(), ty), None),
-                    };
-                    std::iter::once(first).chain(second)
-                })
+                .map(|param| ir_type(&BTreeMap::new(), &param.ty))
                 .collect::<Vec<_>>();
-            writeln!(
-                ir,
-                "declare ccc {result} @{}({})",
-                function.name,
-                params.join(", ")
-            )
-            .unwrap();
+            let symbol = native_symbol(function, functions.target);
+            if function.abi == Abi::System && symbol == "open" {
+                // Darwin arm64 passes variadic arguments on the stack.
+                writeln!(ir, "declare i32 @open(i64, i32, ...)").unwrap();
+            } else {
+                let abi = if function.abi == Abi::C { "ccc " } else { "" };
+                writeln!(ir, "declare {abi}{result} @{symbol}({})", params.join(", ")).unwrap();
+            }
         } else if (mode == CompileMode::Module || entry.is_some_and(|(root, _)| index == root))
             && type_arguments(function).next().is_none()
             && !function.params.iter().any(|param| param.comptime)
@@ -153,10 +145,40 @@ fn compile_module(
             });
         }
     }
+    if let Some((_, main)) = entry {
+        for param in &main.params {
+            if let Some(stream) = Runtime::entry_stream(&param.ty) {
+                module.runtime.insert(stream);
+            }
+        }
+    }
+    let mut flush = None;
     let mut index = 0;
     // Count the final worklist, including instances discovered through cached fragments.
     let mut specialization_counts = BTreeMap::new();
-    while let Some(instance) = module.instances.get(index).cloned() {
+    loop {
+        // Only programs with reachable stdout access need the exit flush.
+        // Wait until cached fragments have also contributed their globals.
+        if index == module.instances.len()
+            && entry.is_some()
+            && flush.is_none()
+            && module.runtime.contains(&Runtime::Stdout)
+        {
+            flush = functions
+                .definitions
+                .iter()
+                .position(|f| functions.is_standard(f.span.file) && f.name == "flush_stdout")
+                .map(|function| {
+                    module.intern(Instance {
+                        function,
+                        types: vec![],
+                        constants: vec![],
+                    })
+                });
+        }
+        let Some(instance) = module.instances.get(index).cloned() else {
+            break;
+        };
         if !instance.constants.is_empty() {
             let count = specialization_counts.entry(instance.function).or_insert(0);
             *count += 1;
@@ -180,6 +202,7 @@ fn compile_module(
                 let fragment = cache.task(
                     TaskKind::Generate,
                     (
+                        functions.target.triple,
                         functions.module_key(file),
                         body,
                         &instance.types,
@@ -198,9 +221,6 @@ fn compile_module(
         }
         FunctionIr::new(&mut module, &instance).emit(index, &mut ir);
         index += 1;
-    }
-    if module.uses_view_adapter {
-        writeln!(ir, "declare ccc {BYTE_VIEW} @{BYTE_VIEW_ADAPTER}(ptr)").unwrap();
     }
     if module
         .instances
@@ -237,6 +257,10 @@ fn compile_module(
         let mut clock = "null".to_string();
         for (param_index, param) in entry.params.iter().enumerate() {
             let symbol = entry_capability(&param.ty).unwrap();
+            if matches!(param.ty, Type::Own(_)) {
+                args.push(format!("ptr @{symbol}"));
+                continue;
+            }
             writeln!(ir, "  %stream{param_index} = call ccc ptr @{symbol}()").unwrap();
             if param.ty == Type::Plain(TASK_CLOCK.into()) {
                 clock = format!("%stream{param_index}");
@@ -244,6 +268,9 @@ fn compile_module(
             args.push(format!("ptr %stream{param_index}"));
         }
         let args = args.join(", ");
+        let cleanup = flush
+            .map(|id| format!("  call i1 @ak.{id}()\n"))
+            .unwrap_or_default();
         if entry.kind == FunctionKind::Async {
             writeln!(ir, "  %frame = alloca %ak.{index}.frame").unwrap();
             let init_args = if args.is_empty() {
@@ -286,26 +313,27 @@ ready_exit:"
             )
             .unwrap();
             if entry.result == Type::Plain("unit".into()) {
-                writeln!(ir, "  ret i32 0").unwrap();
+                writeln!(ir, "{cleanup}  ret i32 0").unwrap();
             } else {
                 writeln!(
                     ir,
                     "  %result = extractvalue {step_type} %step, 2
-  ret i32 %result"
+{cleanup}  ret i32 %result"
                 )
                 .unwrap();
             }
         } else if entry.result == Type::Plain("unit".into()) {
-            writeln!(ir, "  call i8 @ak.{index}({args})\n  ret i32 0").unwrap();
+            writeln!(ir, "  call i8 @ak.{index}({args})\n{cleanup}  ret i32 0").unwrap();
         } else {
             writeln!(
                 ir,
-                "  %status = call i32 @ak.{index}({args})\n  ret i32 %status"
+                "  %status = call i32 @ak.{index}({args})\n{cleanup}  ret i32 %status"
             )
             .unwrap();
         }
         writeln!(ir, "}}").unwrap();
     }
+    builtins::emit_globals(&module, &mut ir);
     if module.frame_layouts.is_empty() {
         return Ok(ir);
     }
@@ -322,13 +350,7 @@ fn entry_capability(ty: &Type) -> Option<&'static str> {
     match ty {
         Type::Plain(name) if name == TASK_ALLOCATOR => Some("ak_task_runtime_entry_allocator"),
         Type::Plain(name) if name == TASK_CLOCK => Some("ak_task_runtime_entry_clock"),
-        Type::Own(name) if name.args.is_empty() => match name.name.as_str() {
-            "Stdin" => Some("ak_std_entry_stdin"),
-            "Stdout" => Some("ak_std_entry_stdout"),
-            "Stderr" => Some("ak_std_entry_stderr"),
-            _ => None,
-        },
-        _ => None,
+        _ => Runtime::entry_stream(ty).map(Runtime::symbol),
     }
 }
 
@@ -346,7 +368,7 @@ struct Module<'a> {
     strings: BTreeMap<String, usize>,
     string_globals: String,
     frame_layouts: String,
-    uses_view_adapter: bool,
+    runtime: BTreeSet<Runtime>,
 }
 
 impl<'a> Module<'a> {
@@ -358,7 +380,7 @@ impl<'a> Module<'a> {
             strings: BTreeMap::new(),
             string_globals: String::new(),
             frame_layouts: String::new(),
-            uses_view_adapter: false,
+            runtime: BTreeSet::new(),
         }
     }
 
@@ -402,7 +424,7 @@ pub(crate) struct Fragment {
     frame_layout: String,
     callees: Vec<StoredInstance>,
     strings: Vec<String>,
-    uses_view_adapter: bool,
+    runtime: BTreeSet<Runtime>,
 }
 
 #[derive(Deserialize, Serialize)]
@@ -440,7 +462,7 @@ impl Fragment {
             frame_layout: module.frame_layouts,
             callees,
             strings: strings.into_iter().map(|(text, _)| text).collect(),
-            uses_view_adapter: module.uses_view_adapter,
+            runtime: module.runtime,
         }
     }
 
@@ -463,7 +485,7 @@ impl Fragment {
             .iter()
             .map(|text| module.intern_string(text))
             .collect::<Vec<_>>();
-        module.uses_view_adapter |= self.uses_view_adapter;
+        module.runtime.extend(&self.runtime);
 
         Self::remap(
             &self.frame_layout,
@@ -720,6 +742,21 @@ fn function_type(
         }
     }
     ir_type(types, ty).into()
+}
+
+fn native_symbol(function: &Function, target: crate::Target) -> &str {
+    if function.abi == Abi::System && target.triple == "x86_64-apple-darwin" {
+        // The 64-bit inode layouts on Intel Darwin have versioned symbols.
+        return match function.name.as_str() {
+            "stat" => "stat$INODE64",
+            "lstat" => "lstat$INODE64",
+            "fstat" => "fstat$INODE64",
+            "opendir" => "opendir$INODE64",
+            "readdir" => "readdir$INODE64",
+            other => other,
+        };
+    }
+    &function.name
 }
 
 fn foreign_result(ty: &Type) -> IrType {
@@ -2395,22 +2432,28 @@ finished:
                 evaluated.push((param, value, saved));
             }
         }
+        if callee.abi == Abi::Builtin {
+            let args: Vec<_> = evaluated
+                .into_iter()
+                .map(|(_, value, saved)| self.reload_spill(value, saved))
+                .collect();
+            return self.builtin(callee, &args).with_kind(kind);
+        }
         let mut runtime = Vec::new();
-        for (param, value, saved) in evaluated {
+        for (_, value, saved) in evaluated {
             let value = self.reload_spill(value, saved);
-            if callee.body.is_none() && matches!(param.ty, Type::ByteView { .. }) {
-                let (data, length) = self.view_parts(&value);
-                runtime.push(format!("ptr {}", data.operand));
-                runtime.push(format!("i32 {}", length.operand));
-            } else {
-                runtime.push(format!("{} {}", value.ty, value.operand));
-            }
+            runtime.push(format!("{} {}", value.ty, value.operand));
         }
         if callee.body.is_none() {
             let abi_result = foreign_result(&callee.result);
+            let symbol = native_symbol(callee, self.module.functions.target);
+            let variadic = if callee.abi == Abi::System && symbol == "open" {
+                " (i64, i32, ...)"
+            } else {
+                ""
+            };
             let call = format!(
-                "call ccc {abi_result} @{}({})",
-                callee.name,
+                "call ccc {abi_result}{variadic} @{symbol}({})",
                 runtime.join(", ")
             );
             if abi_result == "void" {
@@ -2474,14 +2517,11 @@ finished:
 
     fn byte_view_call(&mut self, operation: ByteViewOp, args: &'a [Expr]) -> Value {
         if matches!(operation, ByteViewOp::Create) {
-            self.module.uses_view_adapter = true;
+            self.module.runtime.insert(Runtime::View);
             let buffer = self.expr(&args[0]);
             return self.instruction(
                 BYTE_VIEW,
-                format_args!(
-                    "call ccc {BYTE_VIEW} @{BYTE_VIEW_ADAPTER}(ptr {})",
-                    buffer.operand
-                ),
+                format_args!("call {BYTE_VIEW} @__akrt.view(ptr {})", buffer.operand),
             );
         }
         let ExprKind::ViewPlace(name) = &args[0].kind else {

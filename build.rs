@@ -16,7 +16,7 @@ use native_adapter::{adapter_clang, fingerprint, Fingerprint, COMPILER_ENV};
 fn main() {
     let mut compiler = DefaultHasher::new();
     env::var("TARGET").unwrap().hash(&mut compiler);
-    hash_sources(Path::new("src"), &["rs"], &mut compiler);
+    hash_sources(Path::new("src"), &["rs", "ll"], &mut compiler);
     hash_sources(Path::new("stdlib"), &["ak", "c", "h"], &mut compiler);
     fs::read("Cargo.lock").unwrap().hash(&mut compiler);
     println!("cargo:rerun-if-changed=Cargo.lock");
@@ -42,7 +42,7 @@ fn main() {
         fs::copy("stdlib/http.h", directory.join("http.h")).unwrap();
         let entries = thread::scope(|scope| {
             let jobs = [
-                ("io", "std-io.c"),
+                ("runtime", "std-runtime.c"),
                 ("http", "std-http.c"),
                 ("http_client", "std-http-client.c"),
                 ("net", "std-net.c"),

@@ -228,12 +228,12 @@ pub(crate) fn check_functions(
             }
         }
     }
-    let mut foreign_symbols = BTreeSet::from([BYTE_VIEW_ADAPTER]);
+    let mut foreign_symbols = BTreeSet::new();
     let context = incremental
         .as_ref()
         .map(|_| key((options.usize_bits as u8, &options.resource_types)));
     for (index, &function) in functions.definitions.iter().enumerate() {
-        if function.body.is_none() && !foreign_symbols.insert(&function.name) {
+        if matches!(function.abi, Abi::C | Abi::System) && !foreign_symbols.insert(&function.name) {
             diagnostics.push(Diagnostic::error(
                 function.span,
                 "C002",
@@ -558,6 +558,18 @@ impl FunctionCheck<'_> {
         }
 
         let function = self.function;
+        if matches!(function.abi, Abi::Builtin | Abi::System) {
+            if !self.functions.is_standard(function.span.file) {
+                self.error(
+                    function.span,
+                    "C002",
+                    "builtins and system declarations are private to the bundled standard library",
+                );
+            }
+            if function.abi == Abi::Builtin {
+                return;
+            }
+        }
         if !function.effects.iter().any(|effect| effect == "foreign") {
             self.error(
                 function.span,
@@ -604,12 +616,6 @@ impl FunctionCheck<'_> {
                     | Type::Task { .. }
                     | Type::TaskStep { .. } => false,
                 };
-            let byte_view = standard
-                && matches!(
-                    function.name.as_str(),
-                    "ak_std_fill_byte_view" | "ak_std_copy_byte_view"
-                )
-                && matches!(param.ty, Type::ByteView { .. });
             let scalar_output = standard
                 && matches!(&param.ty, Type::Ref { mutable: true, target, .. } if matches!(target.name.as_str(), "u32" | "u64") && target.args.is_empty());
             let thread_entry = standard
@@ -619,11 +625,7 @@ impl FunctionCheck<'_> {
             let static_text = standard
                 && matches!(
                     function.name.as_str(),
-                    "ak_std_println"
-                        | "ak_std_println_to"
-                        | "ak_std_println_error"
-                        | "ak_std_append_str"
-                        | "ak_std_http_append_header"
+                    "ak_std_http_append_header"
                         | "ak_std_http_format_request"
                         | "ak_std_http_format_response"
                         | "ak_std_http_fetch"
@@ -638,7 +640,6 @@ impl FunctionCheck<'_> {
                 || !(c_scalar(&param.ty)
                     || byte_ref
                     || resource
-                    || byte_view
                     || scalar_output
                     || thread_entry
                     || static_text)

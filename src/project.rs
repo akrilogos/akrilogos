@@ -16,7 +16,7 @@ use crate::{
     diagnostics::{Diagnostic, Diagnostics, Span},
     incremental::{digest, key, Interfaces, Key, Lookup},
     lexer::{integer_value, lex_file},
-    parse_source, CheckOptions, CompileMode, IncrementalCache, Parser, UsizeWidth,
+    parse_source, CheckOptions, CompileMode, IncrementalCache, Parser, Target, UsizeWidth,
 };
 
 const MIN_CACHED_SOURCE_BYTES: usize = 4096;
@@ -61,6 +61,7 @@ pub struct ExternalPackage {
 
 /// A root source file and the modules declared by its sources.
 pub struct Project {
+    target: Target,
     files: Vec<SourceFile>,
     diagnostics: Diagnostics,
     standard_modules: BTreeMap<String, usize>,
@@ -140,11 +141,21 @@ impl Project {
     pub fn load_with_dependencies(
         root: &Path,
         dependencies: &[ExternalPackage],
+        cache: Option<&mut IncrementalCache>,
+    ) -> io::Result<Self> {
+        Self::load_for_target(root, dependencies, cache, Target::host())
+    }
+
+    pub fn load_for_target(
+        root: &Path,
+        dependencies: &[ExternalPackage],
         mut cache: Option<&mut IncrementalCache>,
+        target: Target,
     ) -> io::Result<Self> {
         let canonical = root.canonicalize()?;
         let source = fs::read_to_string(&canonical)?;
         let mut project = Self::new(CheckOptions::default().usize_bits);
+        project.target = target;
         project.load_root(root, canonical, source, &mut cache, &mut read_disk_module);
         project.load_external(
             0,
@@ -215,6 +226,7 @@ impl Project {
 
     fn new(usize_bits: UsizeWidth) -> Self {
         Self {
+            target: Target::host(),
             files: Vec::new(),
             diagnostics: Diagnostics::default(),
             standard_modules: BTreeMap::new(),
@@ -430,7 +442,7 @@ impl Project {
             if self.standard_modules.contains_key(&name) {
                 continue;
             }
-            let Some(module) = standard_module(&name) else {
+            let Some(module) = standard_module(&name, self.target) else {
                 continue;
             };
             let path = Path::new("<stdlib>").join(&name).with_extension("ak");
@@ -538,6 +550,9 @@ impl Project {
             let [_, name, rest @ ..] = import.modules.as_slice() else {
                 return Err("expected a standard library module after `std`".into());
             };
+            if name.starts_with('_') && self.files[caller].canonical.is_some() {
+                return Err(format!("standard library module `{name}` is private"));
+            }
             let file = self
                 .standard_modules
                 .get(name)
@@ -585,6 +600,7 @@ impl Project {
                 .map(|file| (&file.program, file.canonical.is_none(), file.module_key)),
             &mut diagnostics,
         );
+        functions.target = self.target;
         if let Some(&file) = self.standard_modules.get("bytes") {
             functions.byte_load = functions.find_enum(file, "ByteLoad");
         }
@@ -734,7 +750,7 @@ impl Project {
             .iter()
             .map(|file| Some((file.module_key, file.source_key?)))
             .collect::<Option<Vec<_>>>()?;
-        Some(key(sources))
+        Some(key((self.target.triple, sources)))
     }
 
     fn store_cached_inputs(&self, cache: &mut IncrementalCache) {
@@ -754,7 +770,7 @@ impl Project {
             cache.store(
                 "project-inputs",
                 &PROJECT_INPUTS_SLOT,
-                &PROJECT_INPUTS_SLOT,
+                &key(self.target.triple),
                 inputs,
             );
         }
@@ -843,6 +859,15 @@ impl Project {
         self.native_files().filter(|(name, _)| name.ends_with(".c"))
     }
 
+    pub fn has_c_imports(&self) -> bool {
+        self.files.iter().any(|file| {
+            file.program
+                .functions
+                .iter()
+                .any(|function| function.abi == crate::ast::Abi::C)
+        })
+    }
+
     /// Headers staged next to the bundled C sources.
     pub fn native_headers(&self) -> impl Iterator<Item = (&'static str, &'static str)> + '_ {
         self.native_files().filter(|(name, _)| name.ends_with(".h"))
@@ -851,7 +876,7 @@ impl Project {
     fn native_files(&self) -> impl Iterator<Item = (&'static str, &'static str)> + '_ {
         self.standard_modules
             .keys()
-            .filter_map(|name| standard_module(name))
+            .filter_map(|name| standard_module(name, self.target))
             .flat_map(|module| module.native_sources.iter().copied())
             .collect::<BTreeSet<_>>()
             .into_iter()
@@ -915,8 +940,11 @@ fn verified_cached_snapshot(
     output: Option<&Path>,
     cache: &IncrementalCache,
 ) -> Option<Key> {
-    let cached: Vec<CachedProjectInput> =
-        cache.read("project-inputs", &PROJECT_INPUTS_SLOT, &PROJECT_INPUTS_SLOT)?;
+    let cached: Vec<CachedProjectInput> = cache.read(
+        "project-inputs",
+        &PROJECT_INPUTS_SLOT,
+        &key(Target::host().triple),
+    )?;
     if cached.first()?.path != root {
         return None;
     }
@@ -946,7 +974,7 @@ fn verified_cached_snapshot(
         }
         snapshot.push((input.module_key, input.source_key));
     }
-    Some(key(snapshot))
+    Some(key((Target::host().triple, snapshot)))
 }
 
 struct StandardModule {
@@ -954,48 +982,67 @@ struct StandardModule {
     native_sources: &'static [(&'static str, &'static str)],
 }
 
-fn standard_module(name: &str) -> Option<StandardModule> {
-    const IO: (&str, &str) = ("std-io.c", include_str!("../stdlib/io.c"));
+fn standard_module(name: &str, target: Target) -> Option<StandardModule> {
+    const COMMON: (&str, &str) = ("std-runtime.c", include_str!("../stdlib/runtime.c"));
     const COMPRESS: (&str, &str) = ("std-compress.c", include_str!("../stdlib/compress.c"));
     const NET: (&str, &str) = ("std-net.c", include_str!("../stdlib/net.c"));
     const NET_HEADER: (&str, &str) = ("net.h", include_str!("../stdlib/net.h"));
-    const RUNTIME: &[(&str, &str)] = &[IO];
+    const RUNTIME: &[(&str, &str)] = &[COMMON];
     let (source, native_sources) = match name {
+        "_buffer" => (include_str!("../stdlib/sys/buffer.ak"), &[][..]),
+        "_stream" => (include_str!("../stdlib/sys/stream.ak"), &[][..]),
+        "_raw" => (include_str!("../stdlib/sys/raw.ak"), &[][..]),
+        "_fs" if target.windows() => (include_str!("../stdlib/sys/windows_fs.ak"), &[][..]),
+        "_os" if target.windows() => (include_str!("../stdlib/sys/windows.ak"), &[][..]),
+        "_fs" if target.triple.ends_with("-darwin") => {
+            (include_str!("../stdlib/sys/darwin_fs.ak"), &[][..])
+        }
+        "_os" if target.triple.ends_with("-darwin") => {
+            (include_str!("../stdlib/sys/darwin.ak"), &[][..])
+        }
+        "_fs" => (include_str!("../stdlib/sys/linux_fs.ak"), &[][..]),
+        "_os" => (include_str!("../stdlib/sys/linux.ak"), &[][..]),
         "ascii" => (include_str!("../stdlib/ascii.ak"), &[][..]),
         "base64" => (include_str!("../stdlib/base64.ak"), RUNTIME),
         "crypto" => (
             include_str!("../stdlib/crypto.ak"),
-            &[IO, ("std-crypto.c", include_str!("../stdlib/crypto.c"))][..],
+            &[COMMON, ("std-crypto.c", include_str!("../stdlib/crypto.c"))][..],
         ),
         "fmt" => (include_str!("../stdlib/fmt.ak"), RUNTIME),
-        "fs" => (include_str!("../stdlib/fs.ak"), RUNTIME),
+        "fs" => (include_str!("../stdlib/fs.ak"), &[][..]),
         "hash" => (include_str!("../stdlib/hash.ak"), RUNTIME),
         "hex" => (include_str!("../stdlib/hex.ak"), RUNTIME),
         "http" => (
             include_str!("../stdlib/http.ak"),
             &[
-                IO,
+                COMMON,
                 NET,
                 NET_HEADER,
                 ("http.h", include_str!("../stdlib/http.h")),
                 ("std-http.c", include_str!("../stdlib/http.c")),
             ][..],
         ),
-        "io" => (include_str!("../stdlib/io.ak"), RUNTIME),
-        "bytes" => (include_str!("../stdlib/bytes.ak"), RUNTIME),
+        "io" => (include_str!("../stdlib/io.ak"), &[][..]),
+        "bytes" => (include_str!("../stdlib/bytes.ak"), &[][..]),
         "collections" => (include_str!("../stdlib/collections.ak"), RUNTIME),
-        "compress" => (include_str!("../stdlib/compress.ak"), &[IO, COMPRESS][..]),
+        "compress" => (
+            include_str!("../stdlib/compress.ak"),
+            &[COMMON, COMPRESS][..],
+        ),
         "math" => (
             include_str!("../stdlib/math.ak"),
             &[("std-math.c", include_str!("../stdlib/math.c"))][..],
         ),
         "mem" => (include_str!("../stdlib/mem.ak"), &[][..]),
-        "net" => (include_str!("../stdlib/net.ak"), &[IO, NET, NET_HEADER][..]),
+        "net" => (
+            include_str!("../stdlib/net.ak"),
+            &[COMMON, NET, NET_HEADER][..],
+        ),
         "num" => (include_str!("../stdlib/num.ak"), &[][..]),
         "process" => (include_str!("../stdlib/process.ak"), RUNTIME),
         "thread" => (
             include_str!("../stdlib/thread.ak"),
-            &[IO, ("std-thread.c", include_str!("../stdlib/thread.c"))][..],
+            &[COMMON, ("std-thread.c", include_str!("../stdlib/thread.c"))][..],
         ),
         "unicode" => (include_str!("../stdlib/unicode.ak"), RUNTIME),
         _ => return None,
@@ -1022,6 +1069,7 @@ pub(crate) struct Functions<'a> {
     pub enums: Vec<&'a EnumDecl>,
     enum_scopes: Vec<BTreeMap<&'a str, usize>>,
     standard_start: usize,
+    pub(crate) target: Target,
     byte_load: Option<usize>,
     lookups: RefCell<Option<BTreeSet<Lookup>>>,
 }
@@ -1084,6 +1132,7 @@ impl<'a> Functions<'a> {
             enums,
             enum_scopes,
             standard_start,
+            target: Target::host(),
             byte_load: None,
             lookups: RefCell::default(),
         }
@@ -1108,7 +1157,7 @@ impl<'a> Functions<'a> {
             functions.byte_load = Some(functions.enums.len());
             functions.enums.push(BYTE_LOAD.get_or_init(|| {
                 parse_source(
-                    standard_module("bytes").unwrap().source,
+                    standard_module("bytes", Target::host()).unwrap().source,
                     0,
                     &mut Diagnostics::default(),
                 )

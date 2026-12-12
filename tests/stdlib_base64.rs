@@ -1,5 +1,9 @@
 #![cfg(all(target_os = "linux", target_arch = "x86_64"))]
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[path = "support/allocator.rs"]
+mod allocator;
+
 use std::{
     fs,
     io::Write,
@@ -161,6 +165,7 @@ fn main(input: own Stdin, output: own Stdout) -> u32 effects(allocate, block, fo
         .output()
         .unwrap();
     assert!(emitted.status.success(), "{emitted:?}");
+    allocator::use_wrapped_allocator(&directory.join("program.ll"));
     fs::write(
         directory.join("allocator.c"),
         r#"
@@ -178,7 +183,7 @@ void *__wrap_realloc(void *pointer, size_t size) {
     let linked = Command::new("clang")
         .current_dir(&directory)
         .args(["-Wno-override-module", "program.ll", "allocator.c"])
-        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("stdlib/io.c"))
+        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("stdlib/runtime.c"))
         .args(["-Wl,--wrap=realloc", "-o", "program-fail-alloc"])
         .output()
         .unwrap();

@@ -137,6 +137,7 @@ impl Interfaces {
                             .collect::<Vec<_>>(),
                         &function.result,
                         &function.kind,
+                        function.abi,
                         &function.origins,
                         &function.effects,
                         function.body.is_some(),

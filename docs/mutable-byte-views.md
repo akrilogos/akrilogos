@@ -1,6 +1,6 @@
 # Mutable Byte Views
 
-Mutable byte views give Akrilogos code indexed access to the initialized bytes of a borrowed `ByteBuffer` on Linux x86-64 or arm64. A checked split divides an exclusive view into two views that can be used together. [Core borrowing model](language-core.md#borrowing-and-lifetimes) · [Buffer interface](../stdlib/README.md#stdbytes)
+Mutable byte views give Akrilogos code indexed access to the initialized bytes of a borrowed `ByteBuffer` on the supported 64-bit targets. A checked split divides an exclusive view into two views that can be used together. [Core borrowing model](language-core.md#borrowing-and-lifetimes) · [Buffer interface](../stdlib/README.md#stdbytes)
 
 ## Operations
 
@@ -71,13 +71,13 @@ The checker uses `B002` for copying an exclusive view, using a moved view, or ac
 
 ## Native Lowering
 
-The current standard library stores `ByteBuffer` in an opaque C handle. During view creation, a private adapter reads the handle slot for the duration of the call and returns a pointer and initialized byte count for the same buffer allocation, or an empty range. The adapter retains no pointers. The compiler gives the returned byte range the permissions and lifetime of the consumed borrow. That root borrow keeps the buffer alive and blocks calls that could change its storage while a view is live. This pointer result is specific to the private adapter. Ordinary C imports cannot take or return views. [C imports](modules-and-abi.md#c-imports)
+The compiler reads the opaque `ByteBuffer` handle from the exclusively borrowed slot. An empty slot yields a null pointer and zero length. For allocated buffers, the compiler reads the initialized length at byte offset 16 and returns the data pointer at byte offset 24, matching the [buffer layout](../stdlib/sys/buffer.ak). The resulting range inherits the lifetime of the consumed borrow. The root borrow keeps the buffer alive and prevents changes to its storage while a view is live. Ordinary C imports cannot take or return views. [C imports](modules-and-abi.md#c-imports)
 
 Lower indexing to a length comparison followed by a direct byte load or store on success. Lower the split to a single unsigned comparison against the length before computing the child ranges. Perform pointer arithmetic for the right child only when its length is nonzero. Empty views may use a null data pointer, and no indexed load or store may use it. Extend offsets to the target pointer index width before address calculation. Lower the split arms as control flow and represent child views as pointer and length values.
 
 Permit LLVM to remove an indexed check when a dominating fact proves the index in range on every path to the access. For example, a loop with an index starting at zero, advanced once per iteration after a successful `index < len` comparison, establishes the needed range for that view. Keep the observable out-of-bounds result wherever the optimizer cannot establish the condition. Disjointness from a split applies to the two derived byte ranges. The initial lowering can omit LLVM alias metadata. Any later metadata must respect the proven access ranges and LLVM scopes.
 
-Imported Akrilogos functions expose view permission and lifetime in their parameter types. On Linux x86-64 or arm64, the internal LLVM call passes a `{ ptr, i32 }` view value. The aggregate has size 16, alignment 8, and member offsets 0 and 8. The prototype regenerates callers and callees together. When per-module artifacts are implemented, their dependency fingerprints must include the view parameter layout and calling convention. [Module interfaces](modules-and-abi.md) · [Artifact dependencies](build-and-cache.md)
+Imported Akrilogos functions expose view permission and lifetime in their parameter types. On the supported 64-bit targets, the internal LLVM call passes a `{ ptr, i32 }` view value. The aggregate has size 16, alignment 8, and member offsets 0 and 8. The prototype regenerates callers and callees together. When per-module artifacts are implemented, their dependency fingerprints must include the view parameter layout and calling convention. [Module interfaces](modules-and-abi.md) · [Artifact dependencies](build-and-cache.md)
 
 ## Acceptance Cases
 

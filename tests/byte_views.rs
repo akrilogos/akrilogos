@@ -4,6 +4,9 @@ use std::{fs, path::PathBuf, process::Command};
 
 use akrilogos::Project;
 
+#[path = "support/allocator.rs"]
+mod allocator;
+
 #[path = "support/sanitizers.rs"]
 mod sanitizers;
 
@@ -196,21 +199,14 @@ fn native_byte_views_use_initialized_ranges_across_modules() {
         .unwrap()
         .compile(akrilogos::CompileMode::Executable)
         .unwrap();
-    assert!(ir.contains("call ccc { ptr, i32 } @ak_std_view_bytes_mut(ptr"));
+    assert!(ir.contains("call { ptr, i32 } @__akrt.view(ptr"));
     assert!(ir.contains("icmp ule i32"));
     assert!(ir.contains("getelementptr inbounds i8"));
     assert!(ir.contains("load i8, ptr"));
     assert!(ir.contains("store i8 "));
     if std::env::var("AK_TEST_SANITIZERS").as_deref() == Ok("address,undefined") {
         fs::write(dir.0.join("main.ll"), ir).unwrap();
-        sanitizers::run(
-            &dir.0,
-            "address,undefined",
-            &[std::path::Path::new(concat!(
-                env!("CARGO_MANIFEST_DIR"),
-                "/stdlib/io.c"
-            ))],
-        );
+        sanitizers::run(&dir.0, "address,undefined", &[]);
     }
 }
 
@@ -230,14 +226,12 @@ fn native_byte_view_reads_preserved_bytes_after_failed_growth_and_retry() {
     let project = Project::load(&root).unwrap();
     let ir = project.compile(akrilogos::CompileMode::Executable).unwrap();
     fs::write(dir.0.join("main.ll"), ir).unwrap();
+    allocator::use_wrapped_allocator(&dir.0.join("main.ll"));
     let mode = std::env::var("AK_TEST_SANITIZERS").ok();
     sanitizers::run_with_link_flags(
         &dir.0,
         mode.as_deref(),
-        &[
-            std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/stdlib/io.c")),
-            std::path::Path::new("failure.c"),
-        ],
+        &[std::path::Path::new("failure.c")],
         &["-Wl,--wrap=realloc", "-Wl,--wrap=free"],
     );
 }

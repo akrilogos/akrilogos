@@ -2,6 +2,10 @@
 #[path = "support/sanitizers.rs"]
 mod sanitizers;
 
+#[cfg(all(target_os = "linux", target_arch = "x86_64"))]
+#[path = "support/allocator.rs"]
+mod allocator;
+
 use std::{
     fs,
     io::Write,
@@ -467,7 +471,11 @@ fn decapsulate['d, 'a, 'c, 's](out: &'d mut ByteBuffer, allocator: &'a Allocator
 "#,
             "effects of `ml_kem_decapsulate` exceed the caller's declared effects",
         ),
-        ("use std::io::ak_std_read_byte;", "is private"),
+        ("use std::io::standard_byte;", "is private"),
+        ("use std::_os::os_write;", "is private"),
+        ("use std::_raw::get64;", "is private"),
+        ("extern \"builtin\" fn syscall6() -> u64;", "private to the bundled standard library"),
+        ("extern \"system\" fn native() -> u64 effects(foreign);", "private to the bundled standard library"),
         (
             "use std::missing::read_byte;",
             "unknown standard library module",
@@ -787,40 +795,48 @@ fn buffered_read_preserves_input_after_failed_growth() {
     let directory =
         std::env::temp_dir().join(format!("akrilogos-stdlib-grow-{}", std::process::id()));
     fs::create_dir(&directory).unwrap();
+    fs::write(directory.join("main.ak"), r#"
+use std::bytes::system_allocator;
+use std::bytes::release_allocator;
+use std::bytes::empty_byte_buffer;
+use std::bytes::release_byte_buffer;
+use std::bytes::byte_len;
+use std::bytes::byte_at;
+use std::io::read_stdin_to_end;
+use std::io::read_byte;
+use std::num::eq_u32;
+
+fn main() -> u32 effects(allocate, block, foreign, io, nondeterministic, release) {
+    let allocator = system_allocator();
+    var buffer = empty_byte_buffer();
+    let failed = eq_u32(read_stdin_to_end(borrow_mut(buffer), borrow(allocator), 5001), 3);
+    let prefix = eq_u32(byte_len(borrow(buffer)), 4096) and eq_u32(byte_at(borrow(buffer), 4095), 120);
+    let next = eq_u32(read_byte(), 121);
+    let complete = eq_u32(read_stdin_to_end(borrow_mut(buffer), borrow(allocator), 5000), 0);
+    let suffix = eq_u32(byte_len(borrow(buffer)), 5000) and eq_u32(byte_at(borrow(buffer), 4096), 122);
+    release_byte_buffer(move(buffer));
+    release_allocator(move(allocator));
+    return if failed and prefix and next and complete and suffix { 0 } else { 1 };
+}
+"#).unwrap();
+    let emitted = compiler(&directory)
+        .args(["build", "--emit-llvm", "main.ak", "-o", "program.ll"])
+        .output()
+        .unwrap();
+    assert!(emitted.status.success(), "{emitted:?}");
+    allocator::use_wrapped_allocator(&directory.join("program.ll"));
     fs::write(
         directory.join("fixture.c"),
         r#"
-#include "io.c"
-#include <assert.h>
-
+#include <stdlib.h>
 static unsigned allocation_attempts;
-
 void *__real_realloc(void *, size_t);
 void *__wrap_realloc(void *pointer, size_t size) {
-    if (++allocation_attempts == 2) {
-        return NULL;
-    }
-    return __real_realloc(pointer, size);
-}
-
-int main(void) {
-    const Allocator *allocator = ak_std_system_allocator();
-    ByteBuffer *buffer = ak_std_empty_byte_buffer();
-    assert(ak_std_read_stdin_to_end(&buffer, &allocator, 5001) == 3);
-    assert(ak_std_byte_len(&buffer) == 4096);
-    assert(ak_std_byte_at(&buffer, 4095) == 'x');
-    assert(ak_std_read_byte() == 'y');
-    assert(ak_std_read_stdin_to_end(&buffer, &allocator, 5000) == 0);
-    assert(ak_std_byte_len(&buffer) == 5000);
-    assert(ak_std_byte_at(&buffer, 4096) == 'z');
-    ak_std_release_byte_buffer(buffer);
-    ak_std_release_allocator(allocator);
-    return 0;
+    return ++allocation_attempts == 2 ? NULL : __real_realloc(pointer, size);
 }
 "#,
     )
     .unwrap();
-    let stdlib = Path::new(env!("CARGO_MANIFEST_DIR")).join("stdlib");
     let mut input = vec![b'x'; 4096];
     input.push(b'y');
     input.resize(5001, b'z');
@@ -828,9 +844,21 @@ int main(void) {
     for level in ["-O0", "-O2"] {
         let built = Command::new("clang")
             .current_dir(&directory)
-            .args([level, "-std=c11", "-Wall", "-Wextra", "-Werror", "-I"])
-            .arg(&stdlib)
-            .args(["fixture.c", "-Wl,--wrap=realloc", "-o", "program"])
+            .args([
+                level,
+                "-std=c11",
+                "-Wall",
+                "-Wextra",
+                "-Werror",
+                "-Wno-override-module",
+            ])
+            .args([
+                "program.ll",
+                "fixture.c",
+                "-Wl,--wrap=realloc",
+                "-o",
+                "program",
+            ])
             .output()
             .unwrap();
         assert!(built.status.success(), "{built:?}");
@@ -1076,6 +1104,7 @@ fn main(input: own Stdin) -> u32 effects(allocate, block, foreign, io, nondeterm
         .output()
         .unwrap();
     assert!(emitted.status.success(), "{emitted:?}");
+    allocator::use_wrapped_allocator(&directory.join("program.ll"));
     fs::write(
         directory.join("allocator.c"),
         "#include <stdlib.h>\nvoid *__wrap_realloc(void *p, size_t n) { (void)p; (void)n; return NULL; }\n",
@@ -1084,7 +1113,6 @@ fn main(input: own Stdin) -> u32 effects(allocate, block, foreign, io, nondeterm
     let built = Command::new("clang")
         .current_dir(&directory)
         .args(["-Wno-override-module", "program.ll", "allocator.c"])
-        .arg(Path::new(env!("CARGO_MANIFEST_DIR")).join("stdlib/io.c"))
         .args(["-Wl,--wrap=realloc", "-o", "program"])
         .output()
         .unwrap();
@@ -2211,7 +2239,7 @@ fn main() -> u32 effects(allocate, block, foreign, nondeterministic, release, sp
             &mode,
             &[
                 std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/stdlib/thread.c")),
-                std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/stdlib/io.c")),
+                std::path::Path::new(concat!(env!("CARGO_MANIFEST_DIR"), "/stdlib/runtime.c")),
             ],
         );
     }
@@ -2258,7 +2286,7 @@ fn generated_scoped_thread_retries_after_native_create_failure() {
         mode.as_deref(),
         &[
             &project.join("stdlib/thread.c"),
-            &project.join("stdlib/io.c"),
+            &project.join("stdlib/runtime.c"),
             &project.join("tests/stdlib_thread/scoped_create_failure.c"),
         ],
         &["-Wl,--wrap=pthread_create"],

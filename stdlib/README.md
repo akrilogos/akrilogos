@@ -97,9 +97,9 @@ The input is a `u32` character code. The following classification functions retu
 
 ## `std::io`
 
-Native builds support Linux x86-64 and Windows x86-64 GNU. Read, write, and flush functions require callers to declare `effects(block, foreign, io, nondeterministic)`. Buffered reads also require `allocate`.
+The [stream implementation](sys/stream.ak) supports Linux and macOS on x86-64 and arm64, and Windows x86-64 GNU. Read, write, and flush functions require callers to declare `effects(block, foreign, io, nondeterministic)`. Buffered reads also require `allocate`.
 
-The native `main` entry point can accept `own Stdin`, `own Stdout`, and `own Stderr`, at most one of each, passed in parameter order. A program passes read or write permissions to downstream functions through shared borrows, then consumes the handles with `release_stdin`, `release_stdout`, or `release_stderr`. Consumption requires `foreign`. The C runtime manages the underlying streams. Callers that need to confirm successful output should call `flush_output` or `flush_error` before consuming the handle.
+The native `main` entry point can accept `own Stdin`, `own Stdout`, and `own Stderr`, at most one of each, passed in parameter order. A program passes read or write permissions to downstream functions through shared borrows, then consumes the handles with `release_stdin`, `release_stdout`, or `release_stderr`. Consumption requires `foreign`. Releasing a handle leaves the process stream open. The implicit and explicit interfaces share the same input and output buffers. Standard input and output each use an 8 KiB buffer. Standard error writes directly to the OS. Normal return from `main` attempts to flush stdout and preserves the program's exit status. Callers that need to confirm successful output should call `flush_output` or `flush_error` before consuming the handle.
 
 | Function with an explicit handle | Corresponding prototype interface |
 | --- | --- |
@@ -160,7 +160,7 @@ If standard output is connected to a pipe whose read end is closed, writes and f
 
 These operations return `IoResult` with the number of bytes appended in `Complete(count)`, `Eof(count)`, or a partial-transfer error such as `LimitExceeded(count)`. `Eof(count)` can carry a final line without a newline or an incomplete exact read. `write_all(stream, buffer, offset, count)` writes a checked range to stdout. `copy_stream(input, output)` copies stdin to stdout through EOF and counts the bytes accepted by the output stream. Check `flush_output` for deferred write errors.
 
-Create file-backed streams with `empty_buffered_reader` and `empty_buffered_writer`. Open them with `open_buffered_reader` or `open_buffered_writer`, passing an exclusive borrow, a path buffer, and a buffer capacity in bytes. Zero selects the libc default. The writer creates or truncates the file. Use `buffered_read_line`, `buffered_read_until`, `buffered_read_exact`, `buffered_write_all` and `copy_buffered` with exclusive stream borrows. Check `flush_buffered_writer` or `close_buffered_writer` for deferred write errors. `close_buffered_reader` and `close_buffered_writer` consume the handle.
+Create file-backed streams with `empty_buffered_reader` and `empty_buffered_writer`. Open them with `open_buffered_reader` or `open_buffered_writer`, passing an exclusive borrow, a path buffer, and a buffer capacity in bytes. Zero selects 8192 bytes. The writer creates or truncates the file. Use `buffered_read_line`, `buffered_read_until`, `buffered_read_exact`, `buffered_write_all` and `copy_buffered` with exclusive stream borrows. Check `flush_buffered_writer` or `close_buffered_writer` for deferred write errors. `close_buffered_reader` and `close_buffered_writer` consume the handle.
 
 ## `std::compress`
 
@@ -168,7 +168,7 @@ Create file-backed streams with `empty_buffered_reader` and `empty_buffered_writ
 
 ## `std::bytes`
 
-`Allocator` and `ByteBuffer` are opaque resources. A program holds them with `own`, accesses them through explicit borrows, and consumes the owned values with the corresponding release functions.
+`Allocator` and `ByteBuffer` are opaque resources. The [system allocator](sys/buffer.ak) obtains memory through `mmap` on Linux and macOS and `VirtualAlloc` on Windows. A program holds them with `own`, accesses them through explicit borrows, and consumes the owned values with the corresponding release functions.
 
 | Function | Behavior and result |
 | --- | --- |
@@ -433,7 +433,7 @@ cargo test --locked --test stdlib_http_client negotiates_hybrid_tls_and_connects
 
 ## `std::fs`
 
-`empty_file() -> own File` creates an empty handle. Open, read, write, and flush the file through an exclusive borrow, then pass the handle to `close_file` to consume it. A path is the entire byte sequence in a `ByteBuffer` and resolves according to the host filesystem's rules. Empty paths and paths containing NUL return `InvalidPath`.
+`empty_file() -> own File` creates an empty handle. Open, read, write, and flush the file through an exclusive borrow, then pass the handle to `close_file` to consume it. A path is the entire byte sequence in a `ByteBuffer` and resolves according to the host filesystem's rules. Empty paths and paths containing NUL return `InvalidPath`. Linux and macOS accept byte paths. Windows converts UTF-8 paths to UTF-16 and returns directory entry names as UTF-8.
 
 | Function | Result |
 | --- | --- |
@@ -456,7 +456,7 @@ Positioning operations use an exclusive borrow and declare `block`, `foreign`, `
 
 ### Filesystem operations
 
-`open_append` creates a file if needed and writes at EOF. `open_read_write` requires an existing file and enables reads and writes from the current position. `open_append_read` supports reads and sends writes to EOF. `truncate_file` changes the file size while preserving the logical position. `sync_file` flushes pending writes and calls `fsync`.
+`open_append` creates a file if needed and writes at EOF. `open_read_write` requires an existing file and enables reads and writes from the current position. `open_append_read` supports reads and sends writes to EOF. `truncate_file` changes the file size while preserving the logical position. `sync_file` flushes pending writes and calls `fsync` or `FlushFileBuffers`.
 
 `copy_file` copies a regular file into a new or existing destination. A copy to the same inode returns `SameFile`. Other copy errors can leave a partial destination. `rename_path` and `move_file` use the filesystem's rename operation and report `CrossDevice` when the paths are on different filesystems. `remove_file` unlinks a path and `remove_dir` removes an empty directory. `create_dir` creates one directory, while `create_dir_all` also creates missing parents and accepts existing directories.
 
@@ -502,7 +502,9 @@ Both map types provide `contains`, `clear` and `capacity` with their respective 
 | `Deque[T]` | `empty_deque`, `release_deque`, `deque_len`, `deque_push_front`, `deque_push_back`, `deque_pop_front`, and `deque_pop_back`. Insertions take an allocator and pops write into an output parameter. |
 | `BinaryHeap[T]` | `empty_binary_heap`, `release_binary_heap`, `binary_heap_len`, `binary_heap_push`, `binary_heap_peek`, and `binary_heap_pop`. Push takes a `u64` priority and a value. Peek and pop write out the largest priority and its value, with unspecified order for ties. |
 
-Native builds support Linux x86-64 and Windows x86-64 with the GNU ABI. Windows builds require Clang and MinGW-w64. The standard adapters for `std::io`, `std::fs`, `std::process`, `std::thread`, `std::net`, `std::http`, and `std::task` compile for both targets. `std::crypto`, `std::compress`, and `std::http_client` also require target-compatible OpenSSL, zlib, and libcurl development files. When manually linking a program generated with `build --emit-llvm`, pass its C adapters and required libraries to Clang. [io.c](io.c)
+## Native dependencies
+
+`std::io`, `std::bytes` and `std::fs` share the [platform modules](sys/) and require no C adapters. Other modules, including collections, codecs and processes, still use [runtime.c](runtime.c). `std::crypto`, `std::compress` and `std::http_client` require target-compatible OpenSSL, zlib and libcurl development files respectively. When linking `build --emit-llvm` output manually, supply the adapters and libraries required by the imported modules. [Native I/O and linking](../docs/modules-and-abi.md#native-io-and-linking)
 
 ## `std::process`
 

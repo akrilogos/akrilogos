@@ -1517,7 +1517,7 @@ fn main() -> u32 effects(foreign, release) {
             "address,undefined",
             &[Path::new(concat!(
                 env!("CARGO_MANIFEST_DIR"),
-                "/stdlib/io.c"
+                "/stdlib/runtime.c"
             ))],
         );
     }

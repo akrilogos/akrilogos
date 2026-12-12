@@ -19,6 +19,7 @@ mod build_cache;
 mod manifest;
 mod native_adapter;
 mod platform;
+mod standalone;
 
 #[derive(Parser)]
 #[command(
@@ -63,7 +64,7 @@ enum Command {
         options: BuildOptions,
 
         /// Emit textual LLVM IR instead of an executable
-        #[arg(long, conflicts_with_all = ["release", "c_sources", "libraries", "target"])]
+        #[arg(long, conflicts_with_all = ["release", "c_sources", "libraries"])]
         emit_llvm: bool,
     },
     /// Build and run a package or source file
@@ -329,6 +330,7 @@ fn load_build_project(
             .map(|package| package.dependencies.as_slice())
             .unwrap_or(&[]),
         cache.as_mut(),
+        akrilogos::Target::host(),
     )?;
     Ok((project, cache))
 }
@@ -352,8 +354,9 @@ fn load_build_sources(
     file: &Path,
     dependencies: &[ExternalPackage],
     cache: Option<&mut IncrementalCache>,
+    target: akrilogos::Target,
 ) -> Result<Project, String> {
-    Project::load_with_dependencies(file, dependencies, cache)
+    Project::load_for_target(file, dependencies, cache, target)
         .map_err(|error| format!("{}: {error}", file.display()))
 }
 

@@ -71,7 +71,7 @@ fn tcp_accept_can_retry_after_handle_allocation_fails() {
         .args(["-std=c11", "-Wall", "-Wextra", "-Werror", "-I"])
         .arg(root.join("stdlib"))
         .arg(root.join("tests/stdlib_net/accept.c"))
-        .arg(root.join("stdlib/io.c"))
+        .arg(root.join("stdlib/runtime.c"))
         .args(["-Wl,--wrap=malloc", "-o"])
         .arg(&program)
         .output()

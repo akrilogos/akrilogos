@@ -301,9 +301,16 @@ impl<'a> Parser<'a> {
 
     fn function(&mut self, start: Span, public: bool) -> Option<Function> {
         let foreign = self.eat(TokenKind::Keyword("extern"));
-        if foreign {
+        let abi = if !foreign {
+            Abi::Akrilogos
+        } else if self.eat(TokenKind::StringLiteral("builtin".into())) {
+            Abi::Builtin
+        } else if self.eat(TokenKind::StringLiteral("system".into())) {
+            Abi::System
+        } else {
             self.expect(TokenKind::CAbi, "\"c\"")?;
-        }
+            Abi::C
+        };
         let asynchronous = !foreign && self.eat_word("async");
         let coroutine = !foreign && !asynchronous && self.eat_word("coroutine");
         self.expect(TokenKind::Keyword("fn"), "`fn`")?;
@@ -346,6 +353,7 @@ impl<'a> Parser<'a> {
         };
         Some(Function {
             public,
+            abi,
             kind,
             name,
             formals,
