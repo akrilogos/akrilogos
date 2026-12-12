@@ -22,7 +22,7 @@ inputs:
     required: false
     default: ""
   release_tag:
-    description: Alpha tag to package
+    description: Release tag to package
     required: false
     default: ""
   package:
@@ -127,8 +127,8 @@ runs:
         target=$RUST_TARGET
         version=$(cargo +stable metadata --locked --no-deps --format-version 1 |
           jq -er '.packages[] | select(.name == "akrilogos") | .version')
-        if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+-alpha\.[0-9]+$ || "$tag" != "v$version" ]]; then
-          echo "Expected an alpha tag matching Cargo version $version, got $tag" >&2
+        if [[ ! "$tag" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ || "$tag" != "v$version" ]]; then
+          echo "Expected a stable release tag matching Cargo version $version, got $tag" >&2
           exit 1
         fi
         if [[ -n "${DEPLOYMENT_TARGET:-}" ]]; then
@@ -168,8 +168,8 @@ runs:
         $version = (cargo +stable metadata --locked --no-deps --format-version 1 | ConvertFrom-Json).packages |
           Where-Object name -eq 'akrilogos' |
           Select-Object -ExpandProperty version
-        if ($tag -notmatch '^v\d+\.\d+\.\d+-alpha\.\d+$' -or $tag -ne "v$version") {
-          throw "Expected an alpha tag matching Cargo version $version, got $tag"
+        if ($tag -notmatch '^v\d+\.\d+\.\d+$' -or $tag -ne "v$version") {
+          throw "Expected a stable release tag matching Cargo version $version, got $tag"
         }
         $package = "akrilogos-$tag-$target"
         $packageDirectory = "dist/$package"

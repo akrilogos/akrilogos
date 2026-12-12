@@ -1,14 +1,14 @@
-name: CI and alpha release
+name: CI and release
 
 on:
   pull_request:
   push:
     branches: [main]
-    tags: ['v*-alpha.*']
+    tags: ['v*']
   workflow_dispatch:
     inputs:
       macos_tag:
-        description: Existing alpha tag to rebuild and package on macOS
+        description: Existing release tag to rebuild and package on macOS
         required: true
         type: string
 
@@ -164,7 +164,7 @@ jobs:
           if-no-files-found: error
 
   release:
-    name: Publish GitHub prerelease
+    name: Publish GitHub release
     needs: [build, macos-rebuild]
     if: >-
       always() &&
@@ -185,12 +185,12 @@ jobs:
           path: dist
           merge-multiple: true
 
-      - name: Publish prerelease
+      - name: Publish release
         env:
           GH_TOKEN: ${{ github.token }}
         run: |
           cd dist
           sha256sum -c -- *.sha256
           gh release create "$GITHUB_REF_NAME" \
-            --verify-tag --prerelease --latest=false --notes-from-tag \
+            --verify-tag --title "Akrilogos $GITHUB_REF_NAME" --notes-file ../RELEASE_NOTES.md \
             -- *.tar.gz *.tar.gz.sha256 *.zip *.zip.sha256
