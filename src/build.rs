@@ -504,6 +504,13 @@ fn clang_command(release: bool, pthread: bool, target: Option<&str>) -> Command 
     let mut clang = Command::new("clang");
     if let Some(target) = target {
         clang.arg(format!("--target={target}"));
+        // Clang's outlined AArch64 atomics require compiler-rt helper symbols.
+        // Keep generated binaries self-contained by using baseline instructions.
+        if target.starts_with("aarch64-") {
+            clang.arg("-mno-outline-atomics");
+        }
+    } else if cfg!(target_arch = "aarch64") {
+        clang.arg("-mno-outline-atomics");
     }
     if pthread {
         clang.arg("-pthread");
