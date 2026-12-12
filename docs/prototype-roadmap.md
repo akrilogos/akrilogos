@@ -42,7 +42,7 @@ Carry loan origins through fields and array elements. Check every origin when an
 
 ## Phase 5 Bootstrapping and a Self-Implemented Backend
 
-Lexing can be tested early using the core language. The Rust compiler implementation builds the Akrilogos lexer as a standalone program, and the two lexers' tokens are compared on the same source. The lexer uses standard library byte buffers and standard stream interfaces to manage input and output. [Build and comparison instructions](../README.md#bootstrapping-experiment)
+The Rust compiler builds the Akrilogos bootstrap package. It reads UTF-8 source, maps byte offsets to line and column, and collects tokens and lexical diagnostics. Tests compare both streams with the Rust lexer. An append-only AST arena supports stable node IDs, source spans and ordered child traversal. The next frontend step is to populate it from the token stream with a parser. [Build and comparison instructions](../README.md#bootstrapping-experiment)
 
 Rewrite the frontend and interface serializer in Akrilogos and use the Rust frontend to cross-check conformance cases. Both frontends share a test corpus and align on language versions, acceptance and rejection boundaries, and published interfaces. After the compiler can rebuild itself, gradually introduce a backend implemented in Akrilogos. Verify machine representations, calling conventions, and assembly output before implementing register allocation, debug information, and optimization. The LLVM backend continues to serve as a reference for behavior and performance. Evaluate the Akrilogos backend against the same isolation and C performance acceptance criteria.
 

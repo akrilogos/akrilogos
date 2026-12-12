@@ -1,23 +1,27 @@
+use crate::diagnostics::invalid_token;
+use crate::source::source_limit;
+use crate::span::span;
+use crate::token::TokenKind;
+use crate::token::is_symbol;
+use crate::token::push_token;
+use crate::token::token_count;
 use std::ascii::is_ascii_alphabetic;
 use std::ascii::is_ascii_alphanumeric;
 use std::ascii::is_ascii_digit;
 use std::bytes::byte_at;
-use std::bytes::get_byte;
 use std::bytes::byte_len;
-use std::bytes::empty_byte_buffer;
-use std::bytes::release_allocator;
-use std::bytes::release_byte_buffer;
-use std::bytes::system_allocator;
-use std::io::flush_output;
-use std::io::read_to_end;
-use std::io::write_byte_to;
-use std::io::write_u32_to;
-use std::io::release_stdin;
-use std::io::release_stdout;
+use std::collections::empty_array_list;
+use std::collections::release_array_list;
 use std::num::eq_u32;
-enum ScannedToken {
-    Token(u32, u32),
-    Invalid(u32),
+use std::num::wrapping_mul_u32;
+use std::num::wrapping_sub_u32;
+
+// Complete transfers the token table and the diagnostic table, in that order.
+// Invalid tokens are recoverable and appear in both tables.
+pub enum LexResult {
+    Complete(own ArrayList[u32], own ArrayList[u32]),
+    LimitExceeded,
+    AllocationFailed,
 }
 
 fn between(byte: u32, first: u32, last: u32) -> bool {
@@ -38,36 +42,18 @@ fn ident_start(byte: u32) -> bool {
 
 fn scan_ident['src](source: &'src ByteBuffer, start: u32) -> u32 effects(foreign) {
     var pos = start;
-    loop {
-        let byte = byte_at(source, pos);
-        if ident_continue(byte) {
-            pos = next(pos);
-            continue;
-        }
-        if is_ascii_digit(byte) {
-            pos = next(pos);
-            continue;
-        }
-        return pos;
+    while ident_continue(byte_at(source, pos)) {
+        pos = next(pos);
     }
+    return pos;
 }
 
 fn scan_digits['src](source: &'src ByteBuffer, start: u32) -> u32 effects(foreign) {
     var pos = start;
-    loop {
-        match get_byte(source, pos) {
-            .Byte(byte) {
-                if is_ascii_digit(byte) {
-                    pos = next(pos);
-                } else {
-                    return pos;
-                }
-            }
-            .OutOfBounds {
-                return pos;
-            }
-        }
+    while is_ascii_digit(byte_at(source, pos)) {
+        pos = next(pos);
     }
+    return pos;
 }
 
 fn scan_comment['src](source: &'src ByteBuffer, start: u32, length: u32) -> u32 effects(foreign) {
@@ -104,22 +90,16 @@ fn word_code['src](source: &'src ByteBuffer, start: u32, end: u32) -> u32 effect
         var value = 0;
         if between(byte, 97, 122) {
             // Subtract 96 to produce 1 through 26.
-            value = add_wrapping_u32(byte, 4294967200);
+            value = wrapping_sub_u32(byte, 96);
         } else if is_ascii_digit(byte) {
             // Subtract 21 to produce 27 through 36.
-            value = add_wrapping_u32(byte, 4294967275);
+            value = wrapping_sub_u32(byte, 21);
         } else if eq_u32(byte, 95) {
             value = 37;
         } else {
             return 0;
         }
-        let twice = add_wrapping_u32(code, code);
-        let four = add_wrapping_u32(twice, twice);
-        let eight = add_wrapping_u32(four, four);
-        let sixteen = add_wrapping_u32(eight, eight);
-        let thirty_two = add_wrapping_u32(sixteen, sixteen);
-        let sixty_four = add_wrapping_u32(thirty_two, thirty_two);
-        code = add_wrapping_u32(sixty_four, value);
+        code = add_wrapping_u32(wrapping_mul_u32(code, 64), value);
         pos = next(pos);
     }
     return code;
@@ -328,7 +308,7 @@ fn scan_integer_digits['src, 'out](source: &'src ByteBuffer, start: u32, base: u
     }
 }
 
-fn scan_number['src](source: &'src ByteBuffer, start: u32, negative: bool) -> ScannedToken effects(foreign) {
+fn scan_number['src, 'out](source: &'src ByteBuffer, start: u32, negative: bool, end_out: &'out mut u32) -> TokenKind effects(foreign) {
     let after = next(start);
     let first = byte_at(source, start);
     let base = if eq_u32(first, 48) { integer_base(byte_at(source, after)) } else { 10 };
@@ -336,10 +316,11 @@ fn scan_number['src](source: &'src ByteBuffer, start: u32, negative: bool) -> Sc
     if !eq_u32(base, 10) {
         let suffix = scan_integer_digits(source, next(after), base, borrow_mut(valid_integer));
         let end = scan_ident(source, suffix);
+        *end_out = end;
         if !negative and valid_integer and (eq_u32(suffix, end) or integer_suffix(source, suffix, end)) {
-            return ScannedToken::Token(3, end);
+            return TokenKind::Integer;
         }
-        return ScannedToken::Invalid(end);
+        return TokenKind::Invalid;
     }
     let plain_end = scan_digits(source, after);
     var integer_end = plain_end;
@@ -368,56 +349,22 @@ fn scan_number['src](source: &'src ByteBuffer, start: u32, negative: bool) -> Sc
         }
     }
     let end = scan_ident(source, suffix);
+    *end_out = end;
     if valid_float {
         let code = word_code(source, suffix, end);
         // f32 and f64
         if eq_u32(code, 26525) or eq_u32(code, 26719) {
-            return ScannedToken::Token(11, end);
+            return TokenKind::Float;
         }
     }
     if !negative and valid_integer and eq_u32(integer_end, suffix) and valid_decimal_integer(source, first, after, suffix, end) {
-        return ScannedToken::Token(3, end);
+        return TokenKind::Integer;
     }
-    return ScannedToken::Invalid(end);
+    return TokenKind::Invalid;
 }
 
 fn whitespace(byte: u32) -> bool {
     return eq_u32(byte, 32) or eq_u32(byte, 9) or eq_u32(byte, 10) or eq_u32(byte, 13);
-}
-
-fn symbol(byte: u32) -> bool {
-    // ! ( ) * , . : ; = & [ ] { }
-    if eq_u32(byte, 33) {
-        return true;
-    }
-    if between(byte, 40, 42) {
-        return true;
-    }
-    if between(byte, 58, 59) {
-        return true;
-    }
-    if eq_u32(byte, 44) {
-        return true;
-    }
-    if eq_u32(byte, 46) {
-        return true;
-    }
-    if eq_u32(byte, 61) {
-        return true;
-    }
-    if eq_u32(byte, 38) {
-        return true;
-    }
-    if eq_u32(byte, 91) {
-        return true;
-    }
-    if eq_u32(byte, 93) {
-        return true;
-    }
-    if eq_u32(byte, 123) {
-        return true;
-    }
-    return eq_u32(byte, 125);
 }
 
 fn string_escape(byte: u32) -> bool {
@@ -430,14 +377,15 @@ fn string_escape(byte: u32) -> bool {
     return eq_u32(byte, 116);
 }
 
-fn scan_string['src](source: &'src ByteBuffer, start: u32) -> ScannedToken effects(foreign) {
+fn scan_string['src, 'out](source: &'src ByteBuffer, start: u32, end_out: &'out mut u32) -> TokenKind effects(foreign) {
     var pos = start;
     var escaped = false;
     var valid = true;
     loop {
         let byte = byte_at(source, pos);
         if eq_u32(byte, 256) or eq_u32(byte, 10) or eq_u32(byte, 13) {
-            return ScannedToken::Invalid(pos);
+            *end_out = pos;
+            return TokenKind::Invalid;
         }
         pos = next(pos);
         if escaped {
@@ -447,135 +395,110 @@ fn scan_string['src](source: &'src ByteBuffer, start: u32) -> ScannedToken effec
             escaped = false;
         } else {
             if eq_u32(byte, 34) {
-                if valid {
-                    return ScannedToken::Token(10, pos);
-                }
-                return ScannedToken::Invalid(pos);
+                *end_out = pos;
+                if valid { return TokenKind::StringLiteral; }
+                return TokenKind::Invalid;
             }
             escaped = eq_u32(byte, 92);
         }
     }
 }
 
-fn scan_token['src](source: &'src ByteBuffer, start: u32, length: u32) -> ScannedToken effects(foreign) {
+fn scan_token['src, 'out](source: &'src ByteBuffer, start: u32, length: u32, end: &'out mut u32) -> TokenKind effects(foreign) {
     let byte = byte_at(source, start);
     let after = next(start);
     if ident_start(byte) {
-        let end = scan_ident(source, after);
-        let kind = if keyword(source, start, end) { 4 } else { 1 };
-        return ScannedToken::Token(kind, end);
+        let stop = scan_ident(source, after);
+        *end = stop;
+        if keyword(source, start, stop) { return TokenKind::Keyword; }
+        return TokenKind::Ident;
     }
     if is_ascii_digit(byte) {
-        return scan_number(source, start, false);
+        return scan_number(source, start, false, move(end));
     }
     let lookahead = byte_at(source, after);
     // //
     if eq_u32(byte, 47) and eq_u32(lookahead, 47) {
-        return ScannedToken::Token(9, scan_comment(source, next(after), length));
+        *end = scan_comment(source, next(after), length);
+        return TokenKind::Comment;
     }
     // ->
     if eq_u32(byte, 45) {
         if eq_u32(lookahead, 62) {
-            return ScannedToken::Token(5, next(after));
+            *end = next(after);
+            return TokenKind::Arrow;
         }
         if is_ascii_digit(lookahead) {
-            return scan_number(source, after, true);
+            return scan_number(source, after, true, move(end));
         }
     }
     // ..
     if eq_u32(byte, 46) and eq_u32(lookahead, 46) {
-        return ScannedToken::Token(12, next(after));
+        *end = next(after);
+        return TokenKind::Range;
     }
     // ::
     if eq_u32(byte, 58) and eq_u32(lookahead, 58) {
-        return ScannedToken::Token(6, next(after));
+        *end = next(after);
+        return TokenKind::PathSeparator;
     }
     // String literals and the "c" ABI marker.
     if eq_u32(byte, 34) {
-        if eq_u32(lookahead, 99) {
-            let quote = next(after);
-            if eq_u32(byte_at(source, quote), 34) {
-                return ScannedToken::Token(8, next(quote));
-            }
+        if eq_u32(lookahead, 99) and eq_u32(byte_at(source, next(after)), 34) {
+            *end = next(next(after));
+            return TokenKind::CAbi;
         }
-        return scan_string(source, after);
+        return scan_string(source, after, move(end));
     }
     // '
-    if eq_u32(byte, 39) {
-        if ident_start(lookahead) {
-            let end = scan_ident(source, next(after));
-            if keyword(source, after, end) {
-                return ScannedToken::Invalid(end);
-            }
-            return ScannedToken::Token(2, end);
-        }
+    if eq_u32(byte, 39) and ident_start(lookahead) {
+        let stop = scan_ident(source, next(after));
+        *end = stop;
+        if keyword(source, after, stop) { return TokenKind::Invalid; }
+        return TokenKind::Lifetime;
     }
-    if symbol(byte) {
-        return ScannedToken::Token(byte, after);
+    if is_symbol(byte) {
+        *end = after;
+        return TokenKind::Symbol(byte);
     }
-    return ScannedToken::Invalid(scan_utf8_tail(source, after));
+    *end = scan_utf8_tail(source, after);
+    return TokenKind::Invalid;
 }
 
-fn emit_token['out](output: &'out Stdout, kind: u32, start: u32, end: u32) -> bool effects(block, foreign, io, nondeterministic) {
-    return write_u32_to(output, kind)
-        and write_byte_to(output, 32)
-        and write_u32_to(output, start)
-        and write_byte_to(output, 32)
-        and write_u32_to(output, end)
-        and write_byte_to(output, 10);
+fn failed_scan(tokens: own ArrayList[u32], errors: own ArrayList[u32]) -> LexResult effects(foreign, release) {
+    // Four u32 slots per token, including EOF. There can never be more
+    // diagnostics than tokens, so the token table reaches this limit first.
+    let full = eq_u32(token_count(borrow(tokens)), 0x3fff_ffff);
+    release_array_list(move(tokens));
+    release_array_list(move(errors));
+    if full { return LexResult::LimitExceeded; }
+    return LexResult::AllocationFailed;
 }
 
-fn tokenize['src, 'out](source: &'src ByteBuffer, output: &'out Stdout) -> bool effects(block, foreign, io, nondeterministic) {
+// Scan a validated source without performing any I/O. A successful stream
+// always includes comments and exactly one zero-width EOF token.
+pub fn lex['src, 'a](file: u32, source: &'src ByteBuffer, allocator: &'a Allocator) -> LexResult effects(allocate, foreign, release) {
     let length = byte_len(source);
+    if less_u32(source_limit(), length) { return LexResult::LimitExceeded; }
+    var tokens = empty_array_list[u32]();
+    var errors = empty_array_list[u32]();
     var pos = 0;
     while less_u32(pos, length) {
         if whitespace(byte_at(source, pos)) {
             pos = next(pos);
             continue;
         }
-        match scan_token(source, pos, length) {
-            .Token(kind, end) {
-                if !emit_token(output, kind, pos, end) {
-                    return false;
-                }
-                pos = end;
-            }
-            .Invalid(end) {
-                if !emit_token(output, 7, pos, end) {
-                    return false;
-                }
-                pos = end;
-            }
+        var end = pos;
+        let kind = scan_token(source, pos, length, borrow_mut(end));
+        let location = span(file, pos, end);
+        if !push_token(borrow_mut(tokens), allocator, kind, location)
+            or (kind is .Invalid and !invalid_token(borrow_mut(errors), allocator, location)) {
+            return failed_scan(move(tokens), move(errors));
         }
+        pos = end;
     }
-    return emit_token(output, 0, length, length) and flush_output(output);
-}
-
-fn main(input: own Stdin, output: own Stdout) -> u32 effects(allocate, block, foreign, io, nondeterministic, release) {
-    let allocator = system_allocator();
-    var source = empty_byte_buffer();
-    // Leave room for two bytes of lookahead in u32 offsets.
-    let result = read_to_end(borrow(input), borrow_mut(source), borrow(allocator), 4294967294);
-    release_stdin(move(input));
-    release_allocator(move(allocator));
-    var status = 0;
-    match result {
-        .Complete {
-            if !tokenize(borrow(source), borrow(output)) {
-                status = 4;
-            }
-        }
-        .IoError {
-            status = 1;
-        }
-        .LimitExceeded {
-            status = 2;
-        }
-        .AllocationFailed {
-            status = 3;
-        }
+    if !push_token(borrow_mut(tokens), allocator, TokenKind::Eof, span(file, length, length)) {
+        return failed_scan(move(tokens), move(errors));
     }
-    release_stdout(move(output));
-    release_byte_buffer(move(source));
-    return status;
+    return LexResult::Complete(move(tokens), move(errors));
 }

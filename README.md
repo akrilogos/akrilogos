@@ -143,18 +143,21 @@ Use `use std::<module>::<function>;` to import from the standard library bundled
 
 ## Bootstrapping Experiment
 
-Bootstrapping starts with a lexer written in Akrilogos. The Rust compiler implementation builds it. The lexer uses the standard library to buffer input, scan bytes, and write tokens. On Linux x86-64 or arm64, build the lexer with Clang and then feed it its own source code.
+The Rust compiler builds the [bootstrap package](bootstrap/Ak.toml). Its [source reader](bootstrap/src/source.ak) validates UTF-8 and indexes line starts. The [lexer](bootstrap/src/lexer.ak) collects tokens and diagnostics in memory before the command writes either stream. To build it on Linux x86-64 or arm64 with Clang and scan the lexer's own source, run these commands from the repository root.
 
 ```bash
-cargo build
-ak build bootstrap/lexer.ak -o target/bootstrap-lexer
-target/bootstrap-lexer < bootstrap/lexer.ak
-cargo test bootstrap_lexer_matches_the_rust_lexer
+cargo build --locked
+target/debug/ak check --manifest-path bootstrap/Ak.toml
+target/debug/ak build --manifest-path bootstrap/Ak.toml
+bootstrap/target/debug/ak-bootstrap < bootstrap/src/lexer.ak
+cargo test --locked --bin ak bootstrap_
 ```
 
-The input is UTF-8 source code up to 2³²−2 bytes long. Each output line records `kind start end`, with byte offsets and an exclusive end. Kinds 0 through 10 represent EOF, identifiers, lifetimes, integer literals, keywords, arrows, path separators, invalid tokens, C ABI markers, comments, and string literals, respectively. Kinds 11 and 12 represent typed floats and the range delimiter `..`. Single-character symbols use their ASCII values. The source span provides the keyword text and any integer suffix, while type checking validates integer ranges. The Rust test compares token kinds and spans one by one. Its corpus includes the bootstrap lexer's source and lexical edge cases. [Bootstrapping roadmap](docs/prototype-roadmap.md#phase-5-bootstrapping-and-a-self-implemented-backend)
+The command reads one UTF-8 source from stdin. It accepts up to 2³²−2 bytes and stores up to 2³⁰−1 tokens including EOF, subject to available memory. Each stdout line records `kind start end` with zero-based byte offsets and an exclusive end. Kinds 0 through 10 represent EOF, identifiers, lifetimes, integer literals, keywords, arrows, path separators, invalid tokens, C ABI markers, comments, and string literals, respectively. Kinds 11 and 12 represent typed floats and the range delimiter `..`. Single-character symbols use their ASCII values. The final record is EOF at the source length.
 
-Exit status 0 indicates success, 1 a read failure, 2 input beyond the limit, 3 an allocation failure, and 4 a write or flush failure.
+Each invalid token also produces an `S001` diagnostic on stderr. Line and byte column are one-based. CRLF counts as one line break, as do lone CR and LF. The command continues scanning after invalid tokens. Exit status 0 means the scan completed, 1 a read failure, 2 a size limit, 3 an allocation failure, 4 a write or flush failure, and 5 invalid UTF-8.
+
+The tests compare tokens, spans and diagnostics with the Rust lexer on all bootstrap sources and lexical edge cases. A separate [storage test](bootstrap/src/tests.ak) builds a small tree by hand from token spans to check [AST node IDs and traversal](bootstrap/src/ast.ak). Parsing is a later milestone on the [bootstrapping roadmap](docs/prototype-roadmap.md#phase-5-bootstrapping-and-a-self-implemented-backend).
 
 ## Runtime Benchmarks Against Rust, Go, Zig, and C
 

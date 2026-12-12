@@ -1090,13 +1090,15 @@ fn main(output: own Stdout, error: own Stderr) -> u32 effects(block, foreign, io
         }
         let dir = BuildDir::new(&env::temp_dir()).unwrap();
         let bootstrap = Path::new(env!("CARGO_MANIFEST_DIR")).join("bootstrap");
-        let lexer = bootstrap.join("lexer.ak");
+        let manifest = bootstrap.join("Ak.toml");
         let executable = dir.0.join("lexer");
         assert_eq!(
             run(&[
                 "-o".into(),
                 executable.to_str().unwrap().into(),
-                lexer.to_str().unwrap().into(),
+                "--no-incremental".into(),
+                "--manifest-path".into(),
+                manifest.to_str().unwrap().into(),
             ]),
             Ok(0)
         );
@@ -1116,7 +1118,14 @@ fn main(output: own Stdout, error: own Stderr) -> u32 effects(block, foreign, io
             "( ) { } [ ] : ; , . .Byte = & * ! and or -> - > :: ::: \"c\" \"C\" / + \0 \x0b \x0c é 零 🦀\u{feff}",
         );
         let across_buffer_growth = format!("//{}\nnext 42u32", "🦀".repeat(3_000));
-        for source in [
+        let repeated_errors = "零!+\r\n?\r".repeat(128);
+        let modules: Vec<_> = fs::read_dir(bootstrap.join("src"))
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .filter(|path| path.extension().is_some_and(|ext| ext == "ak"))
+            .map(|path| fs::read_to_string(path).unwrap())
+            .collect();
+        let cases = [
             "",
             " \r\n\t",
             keywords,
@@ -1133,8 +1142,9 @@ fn main(output: own Stdout, error: own Stderr) -> u32 effects(block, foreign, io
             &across_buffer_growth,
             include_str!("../examples/zlib/main.ak"),
             include_str!("../benchmarks/kernels.ak"),
-            include_str!("../bootstrap/lexer.ak"),
-        ] {
+            &repeated_errors,
+        ];
+        for source in cases.into_iter().chain(modules.iter().map(String::as_str)) {
             fs::write(&input, source).unwrap();
             let output = Command::new(&executable)
                 .stdin(fs::File::open(&input).unwrap())
@@ -1179,7 +1189,69 @@ fn main(output: own Stdout, error: own Stderr) -> u32 effects(block, foreign, io
             }
             let actual = String::from_utf8(output.stdout).unwrap();
             assert_eq!(actual.lines().collect::<Vec<_>>(), expected, "{source}");
+
+            let mut messages = String::new();
+            for diagnostic in diagnostics.items {
+                let prefix = &source[..diagnostic.span.start];
+                let line = 1 + prefix.replace("\r\n", "\n").matches(['\r', '\n']).count();
+                let column = 1 + prefix.rsplit(['\r', '\n']).next().unwrap().len();
+                messages.push_str(&format!("<stdin>:{line}:{column}: {diagnostic}\n"));
+            }
+            assert_eq!(
+                String::from_utf8(output.stderr).unwrap(),
+                messages,
+                "{source}"
+            );
         }
+
+        for bytes in [b"// bad \xff".as_slice(), b"\x80", b"\"abc\xf0\x9f"] {
+            fs::write(&input, bytes).unwrap();
+            let invalid = Command::new(&executable)
+                .stdin(fs::File::open(&input).unwrap())
+                .output()
+                .unwrap();
+            let offset = std::str::from_utf8(bytes).unwrap_err().valid_up_to();
+            assert_eq!(invalid.status.code(), Some(5));
+            assert!(invalid.stdout.is_empty());
+            assert_eq!(
+                String::from_utf8(invalid.stderr).unwrap(),
+                format!("<stdin>: invalid UTF-8 at byte {offset}\n")
+            );
+        }
+    }
+
+    #[test]
+    #[cfg(all(
+        target_os = "linux",
+        any(target_arch = "x86_64", target_arch = "aarch64")
+    ))]
+    fn bootstrap_frontend_storage() {
+        if let Err(error) = Command::new("clang").arg("--version").output() {
+            assert_eq!(error.kind(), ErrorKind::NotFound);
+            return;
+        }
+        let dir = BuildDir::new(&env::temp_dir()).unwrap();
+        let tests = Path::new(env!("CARGO_MANIFEST_DIR")).join("bootstrap/src/tests.ak");
+        let executable = dir.0.join("storage");
+        assert_eq!(
+            run(&[
+                "--no-incremental".into(),
+                "-o".into(),
+                executable.to_str().unwrap().into(),
+                tests.to_str().unwrap().into(),
+            ]),
+            Ok(0)
+        );
+        fs::write(
+            dir.0.join("case.ak"),
+            "fn f() -> u32 { return 7; }\r\n// 零\r",
+        )
+        .unwrap();
+        let output = Command::new(executable)
+            .current_dir(&dir.0)
+            .output()
+            .unwrap();
+        assert!(output.status.success(), "{output:?}");
     }
 
     #[test]
