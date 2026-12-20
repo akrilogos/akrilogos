@@ -1,4 +1,4 @@
-/// Targets supported by the native backend. All use 64-bit pointers.
+/// Targets supported by the LLVM backend.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 #[non_exhaustive]
 pub struct Target {
@@ -7,7 +7,7 @@ pub struct Target {
 
 impl Target {
     pub fn parse(triple: &str) -> Result<Self, String> {
-        const SUPPORTED: [&str; 7] = [
+        const SUPPORTED: [&str; 8] = [
             "x86_64-unknown-linux-gnu",
             "x86_64-unknown-linux-musl",
             "aarch64-unknown-linux-gnu",
@@ -15,6 +15,7 @@ impl Target {
             "x86_64-apple-darwin",
             "aarch64-apple-darwin",
             "x86_64-pc-windows-gnu",
+            "wasm32-unknown-unknown",
         ];
         SUPPORTED
             .into_iter()
@@ -46,5 +47,17 @@ impl Target {
     }
     pub fn windows(self) -> bool {
         self.triple.contains("-windows-")
+    }
+
+    pub fn wasm(self) -> bool {
+        self.triple == "wasm32-unknown-unknown"
+    }
+
+    pub fn pointer_bits(self) -> u32 {
+        if self.wasm() {
+            32
+        } else {
+            64
+        }
     }
 }

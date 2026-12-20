@@ -53,6 +53,7 @@ fn keyword(name: &str) -> Option<&'static str> {
         "move" => Some("move"),
         "borrow" => Some("borrow"),
         "borrow_mut" => Some("borrow_mut"),
+        "yield" => Some("yield"),
         "true" => Some("true"),
         "false" => Some("false"),
         _ => None,
@@ -125,11 +126,10 @@ pub(crate) fn lex_with_comments(
             }
             b'"' => scan_string(source, &mut pos),
             b'(' | b')' | b'{' | b'}' | b'[' | b']' | b':' | b';' | b',' | b'.' | b'=' | b'&'
-            | b'*' | b'!' => TokenKind::Symbol(char::from(byte)),
-            b'0'..=b'9' => scan_number(source, start, &mut pos),
-            b'-' if bytes.get(pos).is_some_and(u8::is_ascii_digit) => {
-                scan_number(source, start, &mut pos)
+            | b'*' | b'!' | b'+' | b'-' | b'/' | b'<' | b'>' | b'@' => {
+                TokenKind::Symbol(char::from(byte))
             }
+            b'0'..=b'9' => scan_number(source, start, &mut pos),
             b'\'' if bytes.get(pos).is_some_and(|byte| ident_start(*byte)) => {
                 while bytes.get(pos).is_some_and(|byte| ident_continue(*byte)) {
                     pos += 1;
@@ -181,14 +181,12 @@ pub(crate) fn lex_with_comments(
 
 fn scan_number(source: &str, start: usize, pos: &mut usize) -> TokenKind {
     let bytes = source.as_bytes();
-    let negative = bytes[start] == b'-';
-    let digits_start = start + usize::from(negative);
-    if let Some(radix) = integer_radix(&source[digits_start..]) {
-        *pos = digits_start + 2;
+    if let Some(radix) = integer_radix(&source[start..]) {
+        *pos = start + 2;
         let valid = scan_integer_digits(bytes, pos, radix);
         let suffix = *pos;
         scan_suffix(bytes, pos);
-        if !negative && valid && integer_suffix(&source[suffix..*pos]) {
+        if valid && integer_suffix(&source[suffix..*pos]) {
             return integer_token(&source[start..suffix], &source[suffix..*pos]);
         }
         return TokenKind::Invalid;
@@ -197,7 +195,7 @@ fn scan_number(source: &str, start: usize, pos: &mut usize) -> TokenKind {
     scan_digits(bytes, pos);
     let separated = bytes.get(*pos) == Some(&b'_');
     let valid_integer = if separated {
-        *pos = digits_start;
+        *pos = start;
         scan_integer_digits(bytes, pos, 10)
     } else {
         true
@@ -231,8 +229,7 @@ fn scan_number(source: &str, start: usize, pos: &mut usize) -> TokenKind {
             };
         }
     }
-    if !negative
-        && suffix == integer_end
+    if suffix == integer_end
         && valid_integer
         && (number.len() == 1 || !number.starts_with('0'))
         && integer_suffix(ty)

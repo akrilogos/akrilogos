@@ -274,6 +274,21 @@ pub(super) fn build(options: BuildOptions, emit_llvm: bool) -> Result<Option<Pat
     let libm = project.needs_libm();
     let libcrypto = project.needs_libcrypto();
     let platform = target.unwrap_or_else(Target::host);
+    if platform.wasm()
+        && (project.has_c_imports()
+            || !adapters.is_empty()
+            || !c_sources.is_empty()
+            || !libraries.is_empty()
+            || pthread
+            || libm
+            || zlib
+            || libcrypto
+            || curl)
+    {
+        return Err(
+            "wasm32-unknown-unknown currently supports standalone modules without native C or system-library dependencies".into(),
+        );
+    }
     let standalone = (platform.linux() || platform.windows())
         && adapters.is_empty()
         && libraries.is_empty()
@@ -327,7 +342,9 @@ pub(super) fn build(options: BuildOptions, emit_llvm: bool) -> Result<Option<Pat
     }
 
     let mut clang = clang_command(release, pthread, target.map(|target| target.triple));
-    if standalone {
+    if platform.wasm() {
+        clang.args(["-nostdlib", "-Wl,--no-entry", "-Wl,--export=main"]);
+    } else if standalone {
         clang.arg("-nostdlib");
         if platform.windows() {
             clang.arg("-Wl,-e,mainCRTStartup");
@@ -665,6 +682,7 @@ fn output_suffix(mode: CompileMode, target: Option<Target>) -> &'static str {
 fn executable_suffix(target: Option<Target>) -> &'static str {
     match target {
         Some(target) if target.triple.contains("windows") => ".exe",
+        Some(target) if target.wasm() => ".wasm",
         Some(_) => "",
         None => env::consts::EXE_SUFFIX,
     }
@@ -1104,7 +1122,7 @@ fn main(output: own Stdout, error: own Stderr) -> u32 effects(block, foreign, io
         );
 
         let input = dir.0.join("source.ak");
-        let keywords = "pub extern unsafe fn enum mod use crate from effects comptime own mut unit let var if match else loop while break continue return region move borrow borrow_mut true false";
+        let keywords = "pub extern unsafe fn enum mod use crate from effects comptime own mut unit let var if match else loop while break continue return region move borrow borrow_mut yield true false";
         let lifetime_keywords = keywords
             .split_whitespace()
             .map(|word| format!("'{word} "))
@@ -1114,6 +1132,7 @@ fn main(output: own Stdout, error: own Stderr) -> u32 effects(block, foreign, io
             "0b1010_0101u8 0o755u16 0xDeAd_BeEfu32 9_999usize 0_0u8 0b102u8 0o9u8 ",
             "0xu8 0x_ffu8 0xff_u8 10__00u32 12_u32 -0xffu8 0Xffu8 1_0.5f32 ",
             "0f32 -0.0f64 1.25f64 -0.03e+2f32 12e-3f64 1E5f32 1.f64 1e-f32 -5u32 3f32x ",
+            "a-b -v.x 2*vec / 3 m@n == != < <= > >= a!=b v--1.5e-2f32 // + - @\n",
             "3usizeusize _ _r Upper9 copy 'copy borrow_mu borrow_mutated 'borrow_other 'ok '0 ",
             "( ) { } [ ] : ; , . .Byte = & * ! and or -> - > :: ::: \"c\" \"C\" / + \0 \x0b \x0c é 零 🦀\u{feff}",
         );
@@ -1334,6 +1353,31 @@ fn main(output: own Stdout, error: own Stderr) -> u32 effects(block, foreign, io
         .unwrap();
         let project = akrilogos::Project::load(&root).unwrap();
         assert_eq!(project.check().items[0].code, "T001");
+
+        fs::write(&root, "mod child; use child::Private;").unwrap();
+        let project = akrilogos::Project::load(&root).unwrap();
+        assert!(project.check().items[0].message.contains("is private"));
+    }
+
+    #[test]
+    fn resolves_struct_signatures_and_fields_across_modules() {
+        let dir = BuildDir::new(&env::temp_dir()).unwrap();
+        let root = dir.0.join("main.ak");
+        fs::write(
+            dir.0.join("child.ak"),
+            "pub struct Point { x: u32, y: u32 } enum Private { Hidden } pub fn make() -> Point { return Point { x: 11, y: 31 }; }",
+        )
+        .unwrap();
+        fs::write(
+            &root,
+            "mod child; use child::Point; use child::make; fn read(value: Point) -> u32 { return value.x; } fn main() -> u32 { let points: Point[2] = [make(), Point { x: 7, y: 8 }]; return read(points[0]); }",
+        )
+        .unwrap();
+        let project = akrilogos::Project::load(&root).unwrap();
+        assert!(project.check().is_empty(), "{:?}", project.check().items);
+        let ir = project.compile(CompileMode::Executable).unwrap();
+        assert!(ir.contains("%ak.struct."));
+        assert!(ir.contains("[2 x %ak.struct."));
 
         fs::write(&root, "mod child; use child::Private;").unwrap();
         let project = akrilogos::Project::load(&root).unwrap();

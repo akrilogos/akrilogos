@@ -25,6 +25,268 @@ fn options() -> CheckOptions {
 }
 
 #[test]
+fn checks_user_structs_fixed_arrays_and_place_projections() {
+    accept(
+        "struct Point { x: u32, y: u32 }\
+         struct Mesh { origin: Point, points: Point[3] }\
+         fn duplicate[T: Copy](value: T) -> T { return value; }\
+         fn replace(point: Point) -> Point { var result = point; result.x = 7; return result; }\
+         fn read(mesh: Mesh, index: u32) -> u32 { return mesh.points[index].y; }\
+         fn identity(point: Point) -> Point { return duplicate(point); }",
+    );
+    accept("struct Empty {} fn make() -> Empty { return Empty {}; } fn f() -> u32 { let values: u32[0] = []; return 0u32; }");
+    reject(
+        "struct Point { x: u32, x: u64 } fn f() -> unit { return unit; }",
+        "N001",
+        "x: u64",
+    );
+    reject(
+        "struct Node { next: Node } fn f(node: Node) -> unit { return unit; }",
+        "T001",
+        "next: Node",
+    );
+    reject(
+        "struct Point { x: u32 } fn f() -> u32 { let point = Point { x: 1 }; return point.z; }",
+        "T001",
+        "point.z",
+    );
+    reject(
+        "fn f() -> u32 { let values: u32[2] = [1, 2]; return values[2]; }",
+        "T001",
+        "2",
+    );
+    reject(
+        "fn f() -> u32 { let values: u32[2] = [1, 2, 3]; return 0u32; }",
+        "T001",
+        "[1, 2, 3]",
+    );
+}
+
+#[test]
+fn tracks_struct_fields_and_fixed_array_element_ownership() {
+    accept(
+        "struct Pair { left: own Item, right: own Item }\
+         fn consume(item: own Item) -> unit { return consume(move(item)); }\
+         fn take(pair: Pair) -> unit { consume(move(pair.left)); consume(move(pair.right)); return unit; }\
+         fn array(items: own Item[2]) -> unit { consume(move(items[0])); consume(move(items[1])); return unit; }",
+    );
+    reject(
+        "struct Pair { left: own Item, right: own Item }\
+         fn consume(item: own Item) -> unit { return consume(move(item)); }\
+         fn f(pair: Pair) -> unit { consume(move(pair.left)); consume(move(pair.left)); consume(move(pair.right)); return unit; }",
+        "O001",
+        "move(pair.left)",
+    );
+    reject(
+        "fn consume(item: own Item) -> unit { return consume(move(item)); }\
+         fn f(items: own Item[2], index: u32) -> unit { consume(move(items[index])); return unit; }",
+        "O001",
+        "move(items[index])",
+    );
+    reject(
+        "struct Pair { left: own Item, right: own Item }\
+         fn consume(item: own Item) -> unit { return consume(move(item)); }\
+         fn f(pair: Pair, flag: bool) -> unit { if flag { consume(move(pair.left)); } consume(move(pair.right)); return unit; }",
+        "O004",
+        "}",
+    );
+    accept(
+        "struct Pair { left: own Item, right: own Item }\
+         fn consume(item: own Item) -> unit { return consume(move(item)); }\
+         fn replace(pair: Pair, fresh: own Item) -> unit {\
+             var current: Pair = move(pair);\
+             consume(move(current.left));\
+             current.left = move(fresh);\
+             consume(move(current.left));\
+             consume(move(current.right));\
+             return unit;\
+         }",
+    );
+}
+
+#[test]
+fn field_borrows_conflict_only_on_overlapping_places() {
+    accept(
+        "struct Pair { left: u32, right: u32 }\
+         fn f() -> u32 {\
+             var pair = Pair { left: 1, right: 2 };\
+             region 'r {\
+                 let left: &'r u32 = borrow['r](pair.left);\
+                 pair.right = 3;\
+                 return *left;\
+             }\
+         }",
+    );
+    reject(
+        "struct Pair { left: u32, right: u32 }\
+         fn f() -> u32 {\
+             var pair = Pair { left: 1, right: 2 };\
+             region 'r {\
+                 let left: &'r u32 = borrow['r](pair.left);\
+                 pair.left = 3;\
+                 return *left;\
+             }\
+         }",
+        "B002",
+        "pair.left",
+    );
+    accept(
+        "fn f() -> u32 {\
+             var values: u32[2] = [1, 2];\
+             region 'r {\
+                 let first: &'r u32 = borrow['r](values[0]);\
+                 values[1] = 3;\
+                 return *first;\
+             }\
+         }",
+    );
+    reject(
+        "fn f(index: u32) -> u32 {\
+             var values: u32[2] = [1, 2];\
+             region 'r {\
+                 let first: &'r u32 = borrow['r](values[0]);\
+                 values[index] = 3;\
+                 return *first;\
+             }\
+         }",
+        "B002",
+        "values[index]",
+    );
+}
+
+#[test]
+fn lowers_user_structs_and_fixed_arrays_to_llvm_aggregates() {
+    use crate::{compile_source, CompileMode};
+    let ir = compile_source(
+        "enum State { Ready, Count(u32) }\
+         struct Point { x: u32, y: u32 }\
+         struct Nested { states: State[2], points: Point[2][2] }\
+         fn main() -> u32 {\
+             let point = Point { x: 9, y: 2 };\
+             let points: Point[2] = [point, Point { x: 4, y: 1 }];\
+             let nested = Nested { states: [State::Ready, State::Count(7)], points: [points, points] };\
+             let row = point.y - 1; return nested.points[row][0].x;\
+         }",
+        CompileMode::Executable,
+    ).unwrap();
+    assert!(ir.contains("%ak.struct."));
+    assert!(ir.contains("[2 x %ak.struct."));
+    assert!(ir.contains("[2 x { i32, i64 }]"));
+    assert!(ir.contains("llvm.trap"));
+}
+
+#[test]
+fn bounds_checks_arithmetic_indices_after_specialization() {
+    use crate::{compile_source, CompileMode};
+    for target in ["items", "[10u32, 20u32]"] {
+        let source = format!(
+            "fn get(comptime n: u32) -> u32 {{
+                 let items = [10u32, 20u32];
+                 return {target}[n + 1];
+             }}
+             fn main() -> u32 {{ return get(0); }}"
+        );
+        let ir = compile_source(&source, CompileMode::Executable).unwrap();
+        assert!(!ir.contains("call void @llvm.trap()"), "{ir}");
+        let invalid = source.replace("get(0)", "get(1)");
+        reject(&invalid, "T001", "n + 1");
+        let errors = compile_source(&invalid, CompileMode::Executable).unwrap_err();
+        let error = &errors.items[0];
+        assert_eq!(error.code, "T001");
+        assert_eq!(&invalid[error.span.start..error.span.end], "n + 1");
+    }
+}
+
+#[test]
+fn lowers_generic_structs_with_inferred_and_explicit_arguments() {
+    use crate::{compile_source, CompileMode};
+    let ir = compile_source(
+        "struct Box[T: Copy] { value: T }\
+         fn read(boxed: Box[u32]) -> u32 { return boxed.value; }\
+         fn main() -> u32 {\
+             let small: Box[u32] = Box { value: 7 };\
+             let large: Box[f64] = Box[f64] { value: 2.0f64 };\
+             let items: Box[u32][2] = [Box { value: 1 }, Box[u32] { value: 2 }];\
+             return read(small) + items[1].value;\
+         }",
+        CompileMode::Executable,
+    )
+    .unwrap();
+    assert!(ir.contains("{ i32 }"), "{ir}");
+    assert!(ir.contains("{ double }"), "{ir}");
+    assert!(ir.contains("[2 x { i32 }]"), "{ir}");
+}
+
+#[test]
+fn checks_and_lowers_generic_structs_through_specialized_functions() {
+    let source = r#"
+        struct Box[T: Copy] { value: T }
+        struct Pair[T: Copy, U: Copy] { first: T, second: U }
+        fn box_value[T: Copy](value: T) -> Box[T] {
+            return Box[T] { value: value };
+        }
+        fn unbox[T: Copy](box: Box[T]) -> T { return box.value; }
+        fn nested(value: u32) -> u32 {
+            let pair: Pair[Box[u32], u32] = Pair[Box[u32], u32] {
+                first: box_value(value),
+                second: 7,
+            };
+            return unbox(pair.first) + pair.second;
+        }
+    "#;
+    assert!(
+        check_source(source).is_empty(),
+        "{:#?}",
+        check_source(source).items
+    );
+    let ir = crate::compile_source(source, crate::CompileMode::Module).unwrap();
+    assert!(ir.contains("define internal { i32 } @ak."), "{ir}");
+    assert!(ir.contains("getelementptr inbounds { i32 }"), "{ir}");
+    for invalid in [
+        "struct Box[T: Copy] { value: T } fn bad(value: Box) -> unit { return unit; }",
+        "struct Box[T: Copy] { value: T } fn bad(value: Box[own Item]) -> unit { return unit; }",
+    ] {
+        assert!(
+            crate::compile_source(invalid, crate::CompileMode::Module).is_err(),
+            "{invalid}"
+        );
+    }
+}
+
+#[test]
+fn checks_numeric_bounds_and_specializes_scalar_operations() {
+    accept(
+        "fn add[T: Numeric](left: T, right: T) -> T { return left + right; }\
+         fn increment[T: Integer](value: T) -> T { return value + 1; }\
+         fn scale[T: Float](value: T, amount: T) -> T { return value * amount; }\
+         fn values() -> f32 { return add(1.5f32, 2.0f32) + scale(3.0f32, 2.0f32); }",
+    );
+    let source = "fn add[T: Numeric](left: T, right: T) -> T { return left + right; } fn main() -> u32 { return add(20u32, 22u32); }";
+    let ir = crate::compile_source(source, crate::CompileMode::Executable).unwrap();
+    assert!(ir.contains("add i32"), "{ir}");
+    for (source, primary) in [
+        ("fn add[T: Numeric](a: T, b: T) -> T { return a + b; } fn f() -> bool { return add(true, false); }", "true"),
+        ("fn scale[T: Float](a: T, b: T) -> T { return a * b; } fn f() -> u32 { return scale(1u32, 2u32); }", "1u32"),
+    ] {
+        reject(source, "T001", primary);
+    }
+}
+
+#[test]
+fn statically_dispatches_trait_calls_in_generic_functions() {
+    use crate::{compile_source, CompileMode};
+
+    let source = "trait Identity { fn id(value: Self) -> Self; }
+                  impl Identity for u32 { fn id(value: u32) -> u32 { return value; } }
+                  fn forward[T: Identity](value: T) -> T { return Identity::id(move(value)); }
+                  fn main() -> u32 { return forward(9u32); }";
+    let ir = compile_source(source, CompileMode::Executable).unwrap();
+    assert!(ir.contains("call i32 @ak."), "{ir}");
+    assert!(!ir.contains("vtable"));
+    assert!(!ir.contains("__ak_trait"));
+}
+
+#[test]
 fn checks_examples_directly_from_the_spec() {
     let spec = include_str!("../docs/syntax.md").replace("\r\n", "\n");
     let examples: Vec<_> = spec
@@ -32,7 +294,7 @@ fn checks_examples_directly_from_the_spec() {
         .skip(1)
         .map(|example| example.split_once("```").unwrap().0)
         .collect();
-    assert_eq!(examples.len(), 7);
+    assert_eq!(examples.len(), 9);
     for (index, example) in examples.into_iter().enumerate() {
         if index == 1 {
             reject(example, "B002", "n");
@@ -99,6 +361,152 @@ fn checks_syntax_names_and_literal_ranges() {
         "fn f() -> unit { let a: u8 = 1u8; a = 2u8; return unit; }",
         "T001",
         "a",
+    );
+}
+
+#[test]
+fn checks_shared_task_step_type_arguments_and_owned_types() {
+    let trailing_type_args =
+        "fn format_type(value: CoroutineState[u32, bool,]) -> unit { return unit; }";
+    let formatted = format_source(trailing_type_args).unwrap();
+    assert!(formatted.contains("CoroutineState[\n"), "{formatted}");
+    assert_eq!(format_source(&formatted).unwrap(), formatted);
+
+    accept(
+        "fn poll_types(one: Poll[u32], two: Poll[u32,]) -> unit { return unit; }
+         fn timeout_types(one: Timeout[u32], two: Timeout[u32,]) -> unit { return unit; }
+         fn coroutine_types(one: CoroutineState[u32, bool], two: CoroutineState[u32, bool,]) -> unit { return unit; }",
+    );
+
+    for (source, code) in [
+        ("fn bad(value: Poll[]) -> unit { return unit; }", "S001"),
+        (
+            "fn bad(value: Poll[u32, bool]) -> unit { return unit; }",
+            "S001",
+        ),
+        (
+            "fn bad(value: Timeout[u32, bool]) -> unit { return unit; }",
+            "S001",
+        ),
+        (
+            "fn bad(value: CoroutineState[u32]) -> unit { return unit; }",
+            "S001",
+        ),
+        (
+            "fn bad(value: CoroutineState[u32, bool, u8]) -> unit { return unit; }",
+            "S001",
+        ),
+        (
+            "fn bad(value: Poll[u32[2]]) -> unit { return unit; }",
+            "S001",
+        ),
+        (
+            "fn bad(value: Unknown[u32]) -> unit { return unit; }",
+            "N001",
+        ),
+    ] {
+        assert!(
+            check_source(source)
+                .items
+                .iter()
+                .any(|diagnostic| diagnostic.code == code),
+            "{source}"
+        );
+    }
+
+    let mut resource_types = options().resource_types;
+    resource_types.insert("ArrayList".into());
+    let generic_owned = CheckOptions {
+        resource_types,
+        ..options()
+    };
+    let source = "enum Items { Values(own ArrayList[u32]) }
+        fn pass[T: Copy](items: own ArrayList[T]) -> own ArrayList[T] { return move(items); }";
+    assert!(
+        check_source_with_options(source, &generic_owned).is_empty(),
+        "{:#?}",
+        check_source_with_options(source, &generic_owned).items
+    );
+    reject(
+        "enum Invalid { Reference(&'r u8) } fn f() -> unit { return unit; }",
+        "T001",
+        "Reference(&'r u8)",
+    );
+    reject(
+        "enum Invalid { Step(Poll[u32]) } fn f() -> unit { return unit; }",
+        "T001",
+        "Step(Poll[u32])",
+    );
+}
+
+#[test]
+fn shared_clause_lists_keep_their_semantic_constraints() {
+    accept(
+        "fn choose['r](a: &'r u8, b: &'r u8, flag: bool) -> &'r u8 from(a, b,) {
+             var view: &'r u8 = a;
+             if flag { view = b; } else {}
+             return view;
+         }
+         fn effectful() -> unit effects(io,) { return unit; }",
+    );
+    for (source, code) in [
+        (
+            "fn choose['r](a: &'r u8, b: &'r u8) -> &'r u8 from(b, a) { return a; }",
+            "B001",
+        ),
+        (
+            "fn effectful() -> unit effects(io, io) { return unit; }",
+            "E001",
+        ),
+        (
+            "fn effectful() -> unit effects(io, foreign) { return unit; }",
+            "E001",
+        ),
+    ] {
+        assert!(
+            check_source(source)
+                .items
+                .iter()
+                .any(|diagnostic| diagnostic.code == code),
+            "{source}"
+        );
+    }
+}
+
+#[test]
+fn contextual_words_keep_their_parser_positions() {
+    accept(
+        "fn words(struct: u32, trait: u32, impl: u32, for: u32, in: u32,
+                  async: u32, coroutine: u32, yields: u32, resumes: u32,
+                  await: u32, is: bool, and: bool, or: bool) -> bool {
+             return is and and or or;
+         }
+         async fn task(value: u32) -> u32 { return value; }
+         coroutine fn coroutine_task() -> u32 yields u32 resumes u32 {
+             return add(yield -> { 1u32 }, 1u32);
+         }
+         fn add(a: u32, b: u32) -> u32 { return a; }",
+    );
+    reject("fn yield() -> unit { return unit; }", "S001", "yield");
+    reject(
+        "fn f(yield: unit) -> unit { return unit; }",
+        "S001",
+        "yield",
+    );
+    reject(
+        "fn f(value: u32) -> u32 { return value.await.await; }",
+        "S001",
+        ".",
+    );
+    reject(
+        "fn f() -> u32 { return yield -> { 1u32 }; }",
+        "S001",
+        "yield",
+    );
+    reject(
+        "fn f(value: u32) -> u32 { return value.await; }",
+        "T005",
+        "value.await",
     );
 }
 
@@ -515,6 +923,59 @@ fn checks_compile_time_arguments_and_effect_bounds() {
 }
 
 #[test]
+fn infers_local_types_and_purity_within_declared_boundaries() {
+    accept(
+        "fn marked_io() -> unit effects(io) { return unit; }\
+         fn increment(value: u32) -> u32 { let next = value + 1; return next; }\
+         fn pure_chain(value: u32) -> u32 { return increment(value); }\
+         fn read(value: &u32) -> u32 { let inferred_view = value; return *inferred_view; }\
+         fn allowed_io() -> unit effects(io) { marked_io(); return unit; }",
+    );
+    reject(
+        "fn marked_io() -> unit effects(io) { return unit; }\
+         fn inferred_pure() -> unit { marked_io(); return unit; }",
+        "E001",
+        "marked_io()",
+    );
+    let source = "fn marked_io() -> unit effects(io) { return unit; }\
+                  fn inferred_pure() -> unit { marked_io(); return unit; }";
+    let diagnostics = check_source_with_options(source, &options());
+    assert!(diagnostics.items.iter().any(|diagnostic| {
+        diagnostic.code == "E001"
+            && diagnostic.message
+                == "call to `marked_io` requires effects(io) beyond the caller's declared effects"
+    }));
+}
+
+#[test]
+fn keeps_function_dependencies_and_permissions_explicit() {
+    let missing_parameter_type =
+        check_source_with_options("fn incomplete(value) -> u32 { return 0u32; }", &options());
+    assert!(missing_parameter_type
+        .items
+        .iter()
+        .any(|diagnostic| diagnostic.code == "S001"));
+    let missing_result_type =
+        check_source_with_options("fn incomplete() { return unit; }", &options());
+    assert!(missing_result_type
+        .items
+        .iter()
+        .any(|diagnostic| diagnostic.code == "S001"));
+
+    reject(
+        "fn call_missing() -> u32 { return unimported_dependency(); }",
+        "N001",
+        "unimported_dependency()",
+    );
+    reject(
+        "fn write(value: &mut u32) -> unit { *value = 1u32; return unit; }\
+         fn caller(value: &u32) -> unit { write(value); return unit; }",
+        "T001",
+        "value",
+    );
+}
+
+#[test]
 fn checks_c_import_contracts() {
     let declaration = r#"extern "c" fn read_byte['r](byte: &'r u8) -> u32 effects(foreign);"#;
     let call = "read_byte['read](borrow['read](byte))";
@@ -615,6 +1076,30 @@ fn checks_borrows_through_last_use() {
     accept("fn f() -> u8 { var x: u8 = 1u8; let y: u8 = 3u8; region 'r { var view: &'r u8 = borrow['r](x); x = 2u8; view = borrow['r](y); return *view; } }");
     accept("fn f() -> u8 { var x: u8 = 1u8; region 'r { let view: &'r u8 = borrow['r](x); x = *view; } return x; }");
     reject("fn f(x: own Item) -> own Item { region 'r { let view: &'r Item = borrow['r](x); let moved: own Item = move(x); let alias: &'r Item = view; return move(moved); } }", "B002", "move(x)");
+}
+
+#[test]
+fn checks_comptime_divisors_only_on_evaluated_paths() {
+    reject(
+        "fn known(comptime n: u32) -> u32 { return n; }
+         fn invalid() -> u32 { return known(1 / (3 - 3)); }",
+        "T002",
+        "3 - 3",
+    );
+    accept(
+        "fn known(comptime x: bool) -> bool { return x; }
+         fn valid() -> bool { return known(false and 1 / 0 == 1); }",
+    );
+    accept("fn runtime() -> u32 { return 1 / 0; }");
+}
+
+#[test]
+fn constant_math_uses_the_same_width_for_liveness_and_type_checking() {
+    for expression in ["255 + 1u8", "200u8 * 2u8", "1u8 - 2u8"] {
+        let source = format!("fn f() -> u8 {{ return {expression}; }}");
+        reject(&source, "T001", expression);
+    }
+    accept("fn f() -> u32 { return add_wrapping_u32(4294967295, 1); }");
 }
 
 #[test]
@@ -965,20 +1450,37 @@ fn checks_task_effects_suspension_and_frame_layouts() {
         "E001",
         "poll(start_task(allocator, work(), return unit))",
     );
+    let task_effect_error = check_source_with_options(
+        "async fn work() -> unit effects(io) { return unit; }
+         fn drive(allocator: TaskAllocator) -> unit effects(allocate, release) {
+             match poll(start_task(allocator, work(), return unit)) { .Pending {} .Ready {} }
+             return unit;
+         }",
+        &options(),
+    );
+    assert!(task_effect_error.items.iter().any(|diagnostic| {
+        diagnostic.code == "E001"
+            && diagnostic.message
+                == "task operation requires effects(io) beyond the caller's declared effects"
+    }));
     reject(
         "async fn work() -> unit effects(io) { return unit; }
          async fn parent(allocator: TaskAllocator) -> unit effects(allocate, release) { start_task(allocator, work(), return unit).await; return unit; }",
         "E001",
         "start_task(allocator, work(), return unit).await",
     );
-    accept("fn main() -> unit { let yield = unit; yield; return unit; }");
-    accept("async fn work(yield: u32) -> u32 { return yield; }");
-    accept("async fn work(yield: bool) -> unit { if yield { return unit; } return unit; }");
+    reject(
+        "fn main() -> unit { let yield = unit; return unit; }",
+        "S001",
+        "yield",
+    );
+    accept("async fn work(value: u32) -> u32 { return value; }");
+    accept("async fn work(value: bool) -> unit { if value { return unit; } return unit; }");
     accept(
-        "fn yield(value: u32) -> u32 { return value; }
-         async fn work() -> u32 { let _ = yield(1); return yield(42); }
+        "fn emit(value: u32) -> u32 { return value; }
+         async fn work() -> u32 { let _ = emit(1); return emit(42); }
          coroutine fn conversation() -> u32 yields u32 resumes u32 {
-             return yield -> { yield(42) };
+             return yield -> { emit(42) };
          }",
     );
     accept(
@@ -1006,6 +1508,29 @@ fn checks_task_effects_suspension_and_frame_layouts() {
     );
     let formatted = format_source("async fn main()->unit{yield;return work() . await;}").unwrap();
     assert!(formatted.contains("return work().await;"), "{formatted}");
+}
+
+#[test]
+fn start_task_return_branch_is_a_dedicated_construct() {
+    accept(
+        "fn start_task(a: u32, b: u32, c: u32) -> u32 { return add_wrapping_u32(a, b); }
+         fn ordinary_call() -> u32 { return start_task(1u32, 2u32, 3u32); }",
+    );
+    reject(
+        "async fn work() -> u32 { return 1u32; }
+         fn start_task(a: u32, b: u32, c: u32) -> u32 { return a; }
+         fn drive(allocator: TaskAllocator) -> u32 effects(allocate, release) {
+             return start_task(allocator, work(), return 0u32);
+         }",
+        "T005",
+        "0u32",
+    );
+    reject(
+        "fn view_len(value: u32) -> u32 { return value; }
+         fn main() -> unit { return unit; }",
+        "N001",
+        "fn view_len(value: u32) -> u32 { return value; }",
+    );
 }
 
 #[test]
@@ -1449,5 +1974,103 @@ fn checks_native_ownership_and_callbacks() {
             "T001",
             "&process",
         );
+    }
+}
+
+#[test]
+fn parses_and_lowers_compact_scalar_math() {
+    let source = "fn calc(a: f32, b: f32) -> bool { let x = -(a + 2.0f32) * b / 3.0f32; return x >= 0.0f32 and x != b; }";
+    let ir = crate::compile_source(source, crate::CompileMode::Module).unwrap();
+    assert!(ir.contains("fneg float"));
+    assert!(ir.contains("fmul float"));
+    assert!(ir.contains("fcmp oge float"));
+    assert_eq!(
+        crate::format_source("fn neg(x: f32) -> f32 { return -x; }").unwrap(),
+        "fn neg(x: f32) -> f32 {\n    return -x;\n}\n"
+    );
+    assert!(crate::compile_source(
+        "fn bad(a: bool) -> bool { return a + true; }",
+        crate::CompileMode::Module
+    )
+    .is_err());
+    for split_operator in ["< =", "! =", "= =", "> ="] {
+        let source = format!("fn bad(a: u32, b: u32) -> bool {{ return a {split_operator} b; }}");
+        assert!(
+            crate::compile_source(&source, crate::CompileMode::Module).is_err(),
+            "{source}"
+        );
+    }
+    accept("fn compare_chain(a: u32, b: u32, flag: bool) -> bool { return a < b == flag; }");
+    let errors =
+        check_source("fn ordered_chain(a: u32, b: u32, c: u32) -> bool { return a < b < c; }");
+    assert!(
+        errors
+            .items
+            .iter()
+            .any(|diagnostic| diagnostic.code == "T001"),
+        "{errors:#?}"
+    );
+    accept("fn within(a: u32, b: u32, c: u32) -> bool { return a < b and b < c; }");
+    accept("fn outside(a: u32, b: u32) -> bool { return (a < b) == false; }");
+}
+
+#[test]
+fn formats_math_without_splitting_comparisons_or_merging_prefixes() {
+    let source = "struct V{x:u32,y:u32}
+        fn calc['r](a:V,b:V,p:&'r u32,i:u32)->bool{
+            let v=V{x:-(a+b).x**p,y:a.y*-b.y};
+            let values=[a.x,b.x];
+            return v.x==v.y or a.x!=b.x and a.y<=b.y and a.x>=b.x and v.y>0 and v.x<values[i];
+        }";
+    let formatted = format_source(source).unwrap();
+    assert!(
+        formatted.contains("V { x: -(a + b).x * *p, y: a.y * -b.y };"),
+        "{formatted}"
+    );
+    assert!(formatted.contains("v.x == v.y or a.x != b.x and a.y <= b.y and a.x >= b.x and v.y > 0 and v.x < values[i]"), "{formatted}");
+    assert_eq!(format_source(&formatted).unwrap(), formatted);
+    accept(&formatted);
+}
+
+#[test]
+fn lowers_vector_component_math_and_explicit_matrix_products() {
+    let source = r#"
+        struct Vec3 { x: f32, y: f32, z: f32 }
+        struct Matrix2 { m00: f32, m01: f32, m10: f32, m11: f32 }
+        fn vector(a: Vec3, b: Vec3, scale: f32) -> Vec3 { return -a + b * scale; }
+        fn scaled(value: Vec3, scale: f32) -> Vec3 { return scale * value; }
+        fn shifted(value: Vec3, offset: f32) -> Vec3 { return value + offset; }
+        fn matrix(a: Matrix2, b: Matrix2) -> Matrix2 { return a @ b; }
+    "#;
+    let ir = crate::compile_source(source, crate::CompileMode::Module).unwrap();
+    assert!(ir.contains("fneg float"));
+    assert!(ir.contains("fmul float"));
+    assert!(ir.contains("fadd float"));
+    assert!(ir.matches("insertvalue").count() >= 15, "{ir}");
+    assert!(ir.matches("extractvalue %ak.struct.1").count() >= 8, "{ir}");
+
+    for invalid in [
+        "struct Empty {} fn bad(a: Empty) -> Empty { return a + a; }",
+        "struct A { x: u32 } struct B { x: u32 } fn bad(a: A, b: B) -> A { return a * b; }",
+        "struct Vec { x: u32 } fn bad(a: Vec) -> Vec { return a + 1u8; }",
+        "struct Vec { x: u32 } fn bad(a: Vec) -> bool { return a == 1; }",
+        "struct Vec[T: Numeric] { x: T } fn bad(a: Vec[u8], b: Vec[u16]) -> bool { return a != b; }",
+        "struct Vec { x: u32 } fn bad(a: Vec) -> Vec { return 1u8 / a; }",
+        "struct Vec { x: f32, y: u32 } fn bad(a: Vec) -> Vec { return -a; }",
+        "struct Matrix { m00: f32, m01: f32, m10: f32 } fn bad(a: Matrix) -> Matrix { return a @ a; }",
+        "struct Matrix { m00: u8, m01: u8, m10: u8, m22: u8 } fn bad(a: Matrix) -> Matrix { return a @ a; }",
+        "struct Matrix { m00: f32 } fn bad(a: Matrix) -> Matrix { return a @ 2f32; }",
+        "struct M { m00: u8 } struct V { x: u8, y: u8 } fn bad(a: M, v: V) -> V { return a @ v; }",
+        "struct M { m00: u8 } struct V { x: u16 } fn bad(a: M, v: V) -> V { return v @ a; }",
+        "struct V { x: u8, y: u8 } fn bad(v: V) -> V { return v @ v; }",
+        "fn bad(a: u32) -> u32 { return a @ a; }",
+        "fn bad(a: f32) -> f32 { return a + 2f64; }",
+        "fn bad(a: f32) -> f32 { return 2u32 * a; }",
+        "fn bad(a: bool) -> bool { return a < true; }",
+        "fn bad(a: bool) -> bool { return -a; }",
+        "struct Vec { x: f32, y: f32 } fn bad(a: Vec, b: Vec) -> Vec { return a < b; }",
+    ] {
+        let errors = crate::compile_source(invalid, crate::CompileMode::Module).unwrap_err();
+        assert!(errors.items.iter().any(|d| d.code == "T001"), "{invalid}\n{errors:?}");
     }
 }

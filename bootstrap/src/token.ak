@@ -46,11 +46,13 @@ pub fn token_code(kind: TokenKind) -> u32 {
 }
 
 pub fn is_symbol(byte: u32) -> bool {
-    // ! & ( ) * , . : ; = [ ] { }
+    // ! & ( ) * + , - . / : ; < = > @ [ ] { }
     return eq_u32(byte, 33) or eq_u32(byte, 38) or eq_u32(byte, 40)
-        or eq_u32(byte, 41) or eq_u32(byte, 42) or eq_u32(byte, 44)
-        or eq_u32(byte, 46) or eq_u32(byte, 58) or eq_u32(byte, 59)
-        or eq_u32(byte, 61) or eq_u32(byte, 91) or eq_u32(byte, 93)
+        or eq_u32(byte, 41) or eq_u32(byte, 42) or eq_u32(byte, 43)
+        or eq_u32(byte, 44) or eq_u32(byte, 45) or eq_u32(byte, 46)
+        or eq_u32(byte, 47) or eq_u32(byte, 58) or eq_u32(byte, 59)
+        or eq_u32(byte, 60) or eq_u32(byte, 61) or eq_u32(byte, 62)
+        or eq_u32(byte, 64) or eq_u32(byte, 91) or eq_u32(byte, 93)
         or eq_u32(byte, 123) or eq_u32(byte, 125);
 }
 

@@ -76,20 +76,60 @@ fn main(output: own Stdout) -> u32 effects(block, foreign, io, nondeterministic)
 fn increment(value: u32) -> u32 {
     let step: u32 = 1;
     var current = value;
-    current = add_wrapping_u32(current, step);
+    current = current + step;
     return current;
 }
 ```
 
-整数类型包括 `u8`、`u16`、`u32`、`u64` 和目标相关宽度的 `usize`。浮点类型为 `f32` 和 `f64`。Akrilogos 的核心语法用标准库函数表达算术操作，例如 `add_wrapping_u32` 表示模 2³² 加法。
+## 显式边界与受约束推导
+
+函数参数、返回类型、资源所有权和借用权限属于接口契约，必须写在签名中。调用者需要从签名判断传入什么、函数能如何访问它，以及结果如何使用。导入也必须通过 `use` 明确写出，函数不会自动获得未声明的依赖或运行时能力。
+
+局部 `let` 和 `var` 可以根据初始化表达式推断类型。推导必须有唯一且通过检查的结果，不能绕过所有权、借用、生命周期或类型规则。比如前面的 `current` 根据 `value` 推断为 `u32`。
+
+函数省略 `effects(...)` 时，编译器按效果集合为空来检查，相当于要求函数保持无外部效果。这样的函数可以直接调用其他无效果函数。若它调用声明了效果的函数，或执行需要效果的任务操作，编译器会报 `E001`，并在操作处列出缺少的效果。确实需要效果的函数必须在签名列出完整的效果上限，调用者也必须声明覆盖被调用函数的效果。
+
+因此可以省略编译器能够安全推导的局部信息，同时让调用边界和外部行为保持可检查、可见。推导不自动增加权限、不引入依赖，也不改变所有权行为。
+
+整数类型包括 `u8`、`u16`、`u32`、`u64` 和目标相关宽度的 `usize`。浮点类型为 `f32` 和 `f64`。可以直接写 `+`、`-`、`*`、`/` 和一元负号。无符号整数的加、减、乘和取负按类型位宽回绕，例如 `255u8 + 1` 等于 `0u8`。整数除零会在运行时触发陷阱。浮点运算遵循 IEEE 754。数值比较支持 `==`、`!=`、`<`、`<=`、`>` 和 `>=`，返回 `bool`。
 
 条件语句与值表达式都支持 `if`：
 
 ```ak
 fn larger(left: u32, right: u32) -> u32 {
-    return if less_u32(left, right) { right } else { left };
+    return if left < right { right } else { left };
 }
 ```
+
+### 向量和矩阵
+
+[完整示例](../examples/math.ak)可以用 `ak build examples/math.ak -o target/math` 编译。运行时，所有计算结果符合预期就会返回 `0`。
+
+非空结构体的所有字段具有同一数值类型时，两个同类型的值可以逐分量加减乘除，也可以逐分量取负。标量放在左边或右边都可以，运算保留书写顺序。例如 `s / v` 用 `s` 分别除以 `v` 的每个分量。写 `2 * v` 时，编译器根据分量类型推断 `2` 的类型。同类型向量或矩阵支持 `==` 和 `!=`，所有分量都相等时两个值才相等。大小比较使用标量。
+
+```ak
+use std::math::vec2;
+use std::math::vec3;
+use std::math::dot3;
+use std::math::cross3;
+use std::math::matrix2;
+fn main() -> u32 {
+    let a = vec3(1.0f32, 0.0f32, 0.0f32);
+    let b = vec3(0.0f32, 1.0f32, 0.0f32);
+    let v = -a + 2 * b;
+    let normal = cross3(a, b);
+    let m = matrix2(1.0f32, 2.0f32, 3.0f32, 4.0f32);
+    let p = m @ vec2(1, 2);
+    if dot3(v, normal) == 0 and p == vec2(5, 11) and (m @ m).m01 == 10 {
+        return 0;
+    }
+    return 1;
+}
+```
+
+`a * b` 表示逐分量乘法，`a @ b` 表示同类型方阵的行列乘法。字段名 `m01` 表示第 0 行第 1 列。`m @ v` 将向量视为列向量，`v @ m` 将向量视为行向量。向量须按维数使用 `x`、`y`、`z`、`w` 中的前一至四个字段。点积使用 `dot2`、`dot3` 或 `dot4`，三维叉积使用 `cross3`。详见[运算符优先级和类型规则](syntax.md#operators-and-precedence)。
+
+### 枚举与分支
 
 `match` 对枚举进行穷尽分支。每个变体必须且只能出现一次：
 
@@ -140,6 +180,89 @@ fn use_value(value: u32) -> u32 {
 ```
 
 区域用 `region 'name { ... }` 为借用指定明确的生命周期范围。编译器根据最后一次可达使用跟踪借用活跃期，并拒绝与之冲突的访问。函数返回引用时，签名需要用 `from(parameter)` 指出结果可能来自哪些参数。完整规则和示例见[借用与生命周期](language-core.md#borrowing-and-lifetimes)。
+
+## 切片与视图
+
+`&[T]` 共享一段连续元素，`&mut [T]` 独占这段元素并允许写入。切片只保存首地址和 `u32` 元素个数。创建切片、取子切片和分割都不复制元素。用 `borrow(data)` 或 `borrow_mut(data)` 将固定数组临时借给函数。
+
+```ak
+fn sum(items: &[u32]) -> u32 {
+    var total = 0;
+    for item in items {
+        total = total + item;
+    }
+    return total;
+}
+
+fn duplicate_half[T: Copy](items: &mut [T], middle: u32) -> bool {
+    match split_slice_at(move(items), middle) {
+        .Split(left, right) {
+            return slice_copy(right, left);
+        }
+        .OutOfBounds {
+            return false;
+        }
+    }
+}
+```
+
+`slice_len(items)` 取得长度，`items[i]` 访问单个元素。子切片 `items[lo..hi]` 包含下界，排除上界。独占切片要用 `move(items)[lo..hi]` 转移访问权。索引或区间越界会触发运行时陷阱。需要处理无效分割点时，用上例中的 `split_slice_at` 匹配失败分支。
+
+编译器能证明分割后的两段互不重叠，即使分割点到运行时才能确定。也可以直接写 `match split_slice_at(borrow_mut(data), middle)`，这时子切片只能在成功分支中使用。对于已知的区间，也可以在 `region 'r` 内直接从同一数组或切片创建 `slice_from_mut['r](data, 0, 3)` 和 `slice_from_ref['r](data, 3, 6)`。区间重叠且存在写权限时，编译器会拒绝同时使用这两段切片。
+
+`slice_fill(dst, value)` 批量填充，`slice_copy(dst, src)` 将整个来源复制到目标开头。目标过短时返回 `false`，保持原有内容。按值读取、按值遍历、填充和复制要求元素满足 `Copy`。
+
+用 `for borrow item in items` 逐个借用元素，就能访问不可复制的资源。用 `for borrow_mut item in items` 可以原地更新独占切片。每次迭代结束时，当前元素的借用也随之结束。
+
+```ak
+fn increment(items: &mut [u32]) -> unit {
+    for borrow_mut item in items {
+        *item = *item + 1;
+    }
+    return unit;
+}
+```
+
+返回切片的函数用 `from(items)` 声明来源。可运行的[完整示例](../examples/slices.ak)和[切片操作说明](slices.md)涵盖命名借用、空切片和字节视图互操作。
+
+## 泛型与静态分发
+
+函数和结构体在名字后用方括号声明类型参数。`[T]` 允许传递任意受支持的值类型。函数体只能依赖声明中保证的能力，例如 `T: Copy` 允许重复读取，`T: Integer`、`T: Float` 和 `T: Numeric` 分别允许无符号整数、浮点数和两者的并集。多个约束用 `+` 连接。标准库容器要求 `Scalar`，它涵盖全部数值类型以及 `bool` 和 `unit`。
+
+```ak
+struct Pair[T: Numeric] {
+    first: T, second: T
+}
+
+fn sum[T: Numeric](p: Pair[T]) -> T {
+    return p.first + p.second;
+}
+
+trait Score {
+    fn score(p: &Self) -> u32;
+}
+
+impl Score for Pair[u32] {
+    fn score(p: &Self) -> u32 {
+        return *p.first + *p.second;
+    }
+}
+
+fn read[T: Score](p: &T) -> u32 {
+    return Score::score(p);
+}
+
+fn main() -> u32 {
+    let pair = Pair { first: 20u32, second: 22 };
+    return if sum(pair) == 42 { read(borrow(pair)) } else { 1 };
+}
+```
+
+这里 `Pair` 的两个字段必须具有相同类型。第一个字段给出了 `u32`，第二个字段的字面量随之推断为 `u32`。调用 `Score::score(p)` 时，编译器根据 `Self` 选择唯一实现，并生成直接调用。也可以写成 `Score::score[Pair[u32]](p)`。
+
+如果没有 `Copy` 保证，按值接收的参数需要用 `move` 转交，例如 `fn identity[T](x: T) -> T { return move(x); }`。若只需查看内容，优先使用借用。泛型实现写作 `impl[T: Score] Score for Box[T] { ... }`。同一接口的实现不能重叠。
+
+单态化按函数或实现方法的声明、保留的类型实参和编译期实参去重。生命周期与仅用于标记的类型参数在检查后擦除。相同实例的递归调用会复用已有符号。每个定义最多生成 1,024 个不同实例。详见[单态化规则](language-core.md#compile-time-values-and-monomorphization)和[跨模块示例](../examples/generics/main.ak)。
 
 ## 函数接口与效果
 

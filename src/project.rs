@@ -9,7 +9,8 @@ use serde_json::Value;
 
 use crate::{
     ast::{
-        finite_float_bits, ByteViewOp, EnumDecl, Expr, ExprKind, Function, Import, Program, Type,
+        finite_float_bits, integer_literal_bits, BinaryOp, ByteViewOp, EnumDecl, Expr, ExprKind,
+        Function, Import, Program, SliceOp, StructDecl, TraitDecl, TraitImpl, Type,
     },
     checker::{check_functions, intrinsic, InferredTypes, Intrinsic, ScalarBits, ScalarOperator},
     codegen::{compile_functions, compile_functions_incremental},
@@ -18,6 +19,12 @@ use crate::{
     lexer::{integer_value, lex_file},
     parse_source, CheckOptions, CompileMode, IncrementalCache, Parser, Target, UsizeWidth,
 };
+
+pub(crate) enum ConstantError {
+    Unknown,
+    DivisionByZero(Span),
+    Overflow(Span),
+}
 
 const MIN_CACHED_SOURCE_BYTES: usize = 4096;
 const MAX_CACHED_PARSE_SOURCE_BYTES: usize = 256 * 1024;
@@ -154,7 +161,13 @@ impl Project {
     ) -> io::Result<Self> {
         let canonical = root.canonicalize()?;
         let source = fs::read_to_string(&canonical)?;
-        let mut project = Self::new(CheckOptions::default().usize_bits);
+        let usize_bits = match target.pointer_bits() {
+            16 => UsizeWidth::Bits16,
+            32 => UsizeWidth::Bits32,
+            64 => UsizeWidth::Bits64,
+            _ => unreachable!("unsupported pointer width for target"),
+        };
+        let mut project = Self::new(usize_bits);
         project.target = target;
         project.load_root(root, canonical, source, &mut cache, &mut read_disk_module);
         project.load_external(
@@ -177,6 +190,26 @@ impl Project {
         usize_bits: UsizeWidth,
         dependencies: &[ExternalPackage],
     ) -> Result<Self, String> {
+        Self::load_snapshot_for_target(
+            root,
+            sources,
+            load_errors,
+            usize_bits,
+            Target::host(),
+            dependencies,
+        )
+    }
+
+    /// Load captured project inputs using their recorded compilation target.
+    #[doc(hidden)]
+    pub fn load_snapshot_for_target(
+        root: &Path,
+        sources: BTreeMap<PathBuf, String>,
+        load_errors: BTreeMap<PathBuf, String>,
+        usize_bits: UsizeWidth,
+        target: Target,
+        dependencies: &[ExternalPackage],
+    ) -> Result<Self, String> {
         let root = slash_path(root);
         let mut sources = sources
             .into_iter()
@@ -190,6 +223,7 @@ impl Project {
             .remove(&root)
             .ok_or("snapshot is missing its root source")?;
         let mut project = Self::new(usize_bits);
+        project.target = target;
         let mut missing_input = None;
         let mut read_module = |path: &Path, _is_ancestor: &dyn Fn(&Path) -> bool| {
             let path = slash_path(path);
@@ -619,6 +653,7 @@ impl Project {
             &mut diagnostics,
         );
         functions.target = self.target;
+        functions.usize_bits = self.usize_bits;
         if let Some(&file) = self.standard_modules.get("bytes") {
             functions.byte_load = functions.find_enum(file, "ByteLoad");
         }
@@ -961,7 +996,17 @@ impl Project {
             .zip(&self.files)
             .map(|(path, file)| (path.as_str(), file.source.as_str()))
             .collect::<Vec<_>>();
-        Ok(diagnostics.report_sources(&sources))
+        let mut report = diagnostics.report_sources(&sources);
+        if self.target != Target::host() {
+            report["target"] = self.target.triple.into();
+            report["usize_bits"] = match self.usize_bits {
+                UsizeWidth::Bits16 => 16,
+                UsizeWidth::Bits32 => 32,
+                UsizeWidth::Bits64 => 64,
+            }
+            .into();
+        }
+        Ok(report)
     }
 }
 
@@ -1075,6 +1120,13 @@ fn standard_module(name: &str, target: Target) -> Option<StandardModule> {
         "mem" => (include_str!("../stdlib/mem.ak"), &[][..]),
         "net" => (include_str!("../stdlib/net.ak"), &[][..]),
         "num" => (include_str!("../stdlib/num.ak"), &[][..]),
+        "vec" => (include_str!("../stdlib/vec.ak"), &[][..]),
+        "matrix" => (include_str!("../stdlib/matrix.ak"), &[][..]),
+        "geometry" => (include_str!("../stdlib/geometry.ak"), &[][..]),
+        "slice" => (include_str!("../stdlib/slice.ak"), &[][..]),
+        "array" => (include_str!("../stdlib/array.ak"), &[][..]),
+        "result" => (include_str!("../stdlib/result.ak"), &[][..]),
+        "alloc" => (include_str!("../stdlib/alloc.ak"), &[][..]),
         "process" => (include_str!("../stdlib/process.ak"), RUNTIME),
         "thread" => (
             include_str!("../stdlib/thread.ak"),
@@ -1093,6 +1145,18 @@ fn standard_module(name: &str, target: Target) -> Option<StandardModule> {
 enum Export {
     Function(usize),
     Enum(usize),
+    Struct(usize),
+    Trait(usize),
+}
+
+/// Field indices for a matrix product in row-major order. A vector occupies
+/// one row on the left or one column on the right.
+pub(crate) struct MatrixProduct<'t> {
+    pub left: Vec<usize>,
+    pub right: Vec<usize>,
+    pub inner: usize,
+    pub columns: usize,
+    pub result: &'t Type,
 }
 
 /// Declarations and the names available in each source module.
@@ -1104,13 +1168,54 @@ pub(crate) struct Functions<'a> {
     scopes: Vec<BTreeMap<&'a str, usize>>,
     pub enums: Vec<&'a EnumDecl>,
     enum_scopes: Vec<BTreeMap<&'a str, usize>>,
+    pub structs: Vec<&'a StructDecl>,
+    pub layouts: std::cell::OnceCell<Vec<crate::generics::Layout>>,
+    struct_scopes: Vec<BTreeMap<&'a str, usize>>,
+    pub traits: Vec<&'a TraitDecl>,
+    trait_scopes: Vec<BTreeMap<&'a str, usize>>,
+    pub trait_impls: Vec<(&'a TraitImpl, usize)>,
     standard_start: usize,
     pub(crate) target: Target,
+    pub(crate) usize_bits: UsizeWidth,
     byte_load: Option<usize>,
     lookups: RefCell<Option<BTreeSet<Lookup>>>,
 }
 
 impl<'a> Functions<'a> {
+    pub(crate) fn matrix_product<'t>(
+        &self,
+        left: &'t Type,
+        right: &'t Type,
+    ) -> Option<MatrixProduct<'t>> {
+        let (Type::Struct { id: a, .. }, Type::Struct { id: b, .. }) = (left, right) else {
+            return None;
+        };
+        let (a, b) = (self.structs[*a], self.structs[*b]);
+        if let Some((inner, fields)) = a.matrix_layout() {
+            let (right_fields, columns) = if left == right {
+                (fields.clone(), inner)
+            } else {
+                (b.vector_layout(inner)?, 1)
+            };
+            Some(MatrixProduct {
+                left: fields,
+                right: right_fields,
+                inner,
+                columns,
+                result: right,
+            })
+        } else {
+            let (inner, fields) = b.matrix_layout()?;
+            Some(MatrixProduct {
+                left: a.vector_layout(inner)?,
+                right: fields,
+                inner,
+                columns: inner,
+                result: left,
+            })
+        }
+    }
+
     fn new(
         programs: impl IntoIterator<Item = (&'a Program, bool, Key)>,
         diagnostics: &mut Diagnostics,
@@ -1121,6 +1226,11 @@ impl<'a> Functions<'a> {
         let mut standard_start = None;
         let mut enums = Vec::new();
         let mut enum_scopes = Vec::new();
+        let mut structs = Vec::new();
+        let mut struct_scopes = Vec::new();
+        let mut traits = Vec::new();
+        let mut trait_scopes = Vec::new();
+        let mut trait_impls = Vec::new();
         for (program, standard, module_key) in programs {
             module_keys.push(module_key);
             if standard {
@@ -1132,6 +1242,7 @@ impl<'a> Functions<'a> {
                 if scope.contains_key(name)
                     || intrinsic(name, standard).is_some()
                     || ByteViewOp::named(name).is_some()
+                    || SliceOp::named(name).is_some()
                 {
                     diagnostics.push(Diagnostic::error(
                         function.span,
@@ -1156,7 +1267,41 @@ impl<'a> Functions<'a> {
                 }
                 enums.push(decl);
             }
+            let mut struct_scope = BTreeMap::new();
+            for decl in &program.structs {
+                let name = decl.name.as_str();
+                if enum_scope.contains_key(name)
+                    || struct_scope.insert(name, structs.len()).is_some()
+                {
+                    diagnostics.push(Diagnostic::error(
+                        decl.span,
+                        "N001",
+                        format!("duplicate type `{name}`"),
+                    ));
+                }
+                structs.push(decl);
+            }
+            let mut trait_scope = BTreeMap::new();
+            for decl in &program.traits {
+                let name = decl.name.as_str();
+                if trait_scope.insert(name, traits.len()).is_some() {
+                    diagnostics.push(Diagnostic::error(
+                        decl.span,
+                        "N001",
+                        format!("duplicate trait `{name}`"),
+                    ));
+                }
+                traits.push(decl);
+            }
+            trait_impls.extend(
+                program
+                    .trait_impls
+                    .iter()
+                    .map(|implementation| (implementation, implementation.span.file)),
+            );
             enum_scopes.push(enum_scope);
+            struct_scopes.push(struct_scope);
+            trait_scopes.push(trait_scope);
         }
         let standard_start = standard_start.unwrap_or(scopes.len());
         Self {
@@ -1167,8 +1312,19 @@ impl<'a> Functions<'a> {
             scopes,
             enums,
             enum_scopes,
+            structs,
+            layouts: std::cell::OnceCell::new(),
+            struct_scopes,
+            traits,
+            trait_scopes,
+            trait_impls,
             standard_start,
             target: Target::host(),
+            usize_bits: match usize::BITS {
+                16 => UsizeWidth::Bits16,
+                32 => UsizeWidth::Bits32,
+                _ => UsizeWidth::Bits64,
+            },
             byte_load: None,
             lookups: RefCell::default(),
         }
@@ -1224,16 +1380,38 @@ impl<'a> Functions<'a> {
     }
 
     fn export(&self, file: usize, name: &str) -> Result<Export, String> {
-        match (self.find(file, name), self.find_enum(file, name)) {
-            (Some(function), Some(ty))
+        match (
+            self.find(file, name),
+            self.find_enum(file, name),
+            self.find_struct(file, name),
+            self.find_trait(file, name),
+        ) {
+            (Some(function), Some(ty), _, _)
                 if self.definitions[function].public && self.enums[ty].public =>
             {
                 Err(format!("ambiguous import `{name}`"))
             }
-            (Some(index), _) if self.definitions[index].public => Ok(Export::Function(index)),
-            (_, Some(id)) if self.enums[id].public => Ok(Export::Enum(id)),
-            (Some(_), _) => Err(format!("function `{name}` is private")),
-            (_, Some(_)) => Err(format!("type `{name}` is private")),
+            (Some(function), _, Some(ty), _)
+                if self.definitions[function].public && self.structs[ty].public =>
+            {
+                Err(format!("ambiguous import `{name}`"))
+            }
+            (_, Some(_), _, Some(_)) | (_, _, Some(_), Some(_)) | (_, Some(_), Some(_), _) => {
+                Err(format!("ambiguous type import `{name}`"))
+            }
+            (Some(index), _, _, Some(id))
+                if self.definitions[index].public && self.traits[id].public =>
+            {
+                Err(format!("ambiguous import `{name}`"))
+            }
+            (Some(index), _, _, _) if self.definitions[index].public => Ok(Export::Function(index)),
+            (_, Some(id), _, _) if self.enums[id].public => Ok(Export::Enum(id)),
+            (_, _, Some(id), _) if self.structs[id].public => Ok(Export::Struct(id)),
+            (_, _, _, Some(id)) if self.traits[id].public => Ok(Export::Trait(id)),
+            (Some(_), _, _, _) => Err(format!("function `{name}` is private")),
+            (_, Some(_), _, _) | (_, _, Some(_), _) | (_, _, _, Some(_)) => {
+                Err(format!("type or trait `{name}` is private"))
+            }
             _ => Err(format!("unknown function or type `{name}`")),
         }
     }
@@ -1243,6 +1421,7 @@ impl<'a> Functions<'a> {
             Export::Function(index) => {
                 if self.intrinsic(file, name).is_some()
                     || ByteViewOp::named(name).is_some()
+                    || SliceOp::named(name).is_some()
                     || self.find(file, name).is_some()
                 {
                     return Err(format!("duplicate function name `{name}` in this module"));
@@ -1250,10 +1429,31 @@ impl<'a> Functions<'a> {
                 self.scopes[file].insert(name, index);
             }
             Export::Enum(id) => {
-                if self.find_enum(file, name).is_some() {
+                if self.find_enum(file, name).is_some()
+                    || self.find_struct(file, name).is_some()
+                    || self.find_trait(file, name).is_some()
+                {
                     return Err(format!("duplicate type name `{name}` in this module"));
                 }
                 self.enum_scopes[file].insert(name, id);
+            }
+            Export::Struct(id) => {
+                if self.find_enum(file, name).is_some()
+                    || self.find_struct(file, name).is_some()
+                    || self.find_trait(file, name).is_some()
+                {
+                    return Err(format!("duplicate type name `{name}` in this module"));
+                }
+                self.struct_scopes[file].insert(name, id);
+            }
+            Export::Trait(id) => {
+                if self.find_trait(file, name).is_some()
+                    || self.find_enum(file, name).is_some()
+                    || self.find_struct(file, name).is_some()
+                {
+                    return Err(format!("duplicate trait name `{name}` in this module"));
+                }
+                self.trait_scopes[file].insert(name, id);
             }
         }
         Ok(())
@@ -1266,6 +1466,66 @@ impl<'a> Functions<'a> {
 
     pub(crate) fn lookup_enum(&self, file: usize, name: &str) -> Option<usize> {
         self.enum_scopes.get(file)?.get(name).copied()
+    }
+
+    // Serialized type arguments and emitted %ak.struct symbols contain nominal
+    // indices. Track their definitions even outside the caller's import scope.
+    pub(crate) fn track_type_argument(&self, ty: &Type) {
+        match ty {
+            Type::Struct { id, args, .. } => {
+                let decl = self.structs[*id];
+                self.find_struct(decl.span.file, &decl.name);
+                for arg in args {
+                    self.track_type_argument(arg);
+                }
+            }
+            Type::Enum { id, .. } => {
+                let decl = self.enums[*id];
+                self.find_enum(decl.span.file, &decl.name);
+                self.record(|| {
+                    Lookup::EnumArgument(self.module_key(decl.span.file), decl.name.clone())
+                });
+            }
+            Type::Array { element, .. } | Type::Slice { element, .. } => {
+                self.track_type_argument(element)
+            }
+            _ => {}
+        }
+    }
+
+    pub fn find_struct(&self, file: usize, name: &str) -> Option<usize> {
+        self.record(|| Lookup::Struct(self.module_key(file), name.into()));
+        self.lookup_struct(file, name)
+    }
+
+    pub(crate) fn lookup_struct(&self, file: usize, name: &str) -> Option<usize> {
+        self.struct_scopes.get(file)?.get(name).copied()
+    }
+
+    pub fn find_trait(&self, file: usize, name: &str) -> Option<usize> {
+        self.record(|| Lookup::Trait(self.module_key(file), name.into()));
+        self.lookup_trait(file, name)
+    }
+
+    pub(crate) fn lookup_trait(&self, file: usize, name: &str) -> Option<usize> {
+        self.trait_scopes.get(file)?.get(name).copied()
+    }
+
+    pub(crate) fn trait_method(
+        &self,
+        file: usize,
+        trait_name: &str,
+        method: &str,
+    ) -> Option<(usize, &'a Function)> {
+        let trait_id = self.find_trait(file, trait_name)?;
+        let declaration = self.traits[trait_id];
+        let method = declaration
+            .methods
+            .iter()
+            .find(|candidate| candidate.name == method)?;
+        let file = declaration.span.file;
+        let function = self.lookup_function(file, &method.dispatch_function)?;
+        Some((function, self.definitions[function]))
     }
 
     pub(crate) fn byte_load_index(&self) -> Option<usize> {
@@ -1293,6 +1553,19 @@ impl<'a> Functions<'a> {
     }
 
     pub fn resolve_type(&self, file: usize, ty: &Type) -> Type {
+        if let Type::Ref {
+            lifetime,
+            mutable,
+            target,
+        } = ty
+        {
+            let resolved = self.resolve_type(file, &target.as_type());
+            return Type::Ref {
+                lifetime: lifetime.clone(),
+                mutable: *mutable,
+                target: resolved.as_name().unwrap_or_else(|| target.clone()),
+            };
+        }
         if let Type::Plain(name) = ty {
             if let Some(id) = self.find_enum(file, name) {
                 return Type::Enum {
@@ -1300,6 +1573,58 @@ impl<'a> Functions<'a> {
                     name: name.clone(),
                 };
             }
+            if let Some(id) = self.find_struct(file, name) {
+                return Type::Struct {
+                    id,
+                    name: name.clone(),
+                    args: Vec::new(),
+                };
+            }
+        }
+        if let Type::Applied { name, args } = ty {
+            let args = args
+                .iter()
+                .map(|arg| self.resolve_type(file, arg))
+                .collect::<Vec<_>>();
+            if let Some(id) = self.find_struct(file, name) {
+                return Type::Struct {
+                    id,
+                    name: name.clone(),
+                    args,
+                };
+            }
+            return Type::Applied {
+                name: name.clone(),
+                args,
+            };
+        }
+        if let Type::Struct { id, name, args } = ty {
+            return Type::Struct {
+                id: *id,
+                name: name.clone(),
+                args: args
+                    .iter()
+                    .map(|arg| self.resolve_type(file, arg))
+                    .collect(),
+            };
+        }
+        if let Type::Array { element, length } = ty {
+            return Type::Array {
+                element: Box::new(self.resolve_type(file, element)),
+                length: *length,
+            };
+        }
+        if let Type::Slice {
+            lifetime,
+            mutable,
+            element,
+        } = ty
+        {
+            return Type::Slice {
+                lifetime: lifetime.clone(),
+                mutable: *mutable,
+                element: Box::new(self.resolve_type(file, element)),
+            };
         }
         if let Type::TaskStep { kind, output } = ty {
             return Type::TaskStep {
@@ -1310,47 +1635,199 @@ impl<'a> Functions<'a> {
         ty.clone()
     }
 
+    pub(crate) fn integer_max(&self, ty: &str) -> u64 {
+        match ty {
+            "u8" => u64::from(u8::MAX),
+            "u16" => u64::from(u16::MAX),
+            "u32" => u64::from(u32::MAX),
+            "usize" => match self.usize_bits {
+                UsizeWidth::Bits16 => u64::from(u16::MAX),
+                UsizeWidth::Bits32 => u64::from(u32::MAX),
+                UsizeWidth::Bits64 => u64::MAX,
+            },
+            _ => u64::MAX,
+        }
+    }
+
     pub(crate) fn compile_time_value<K: std::borrow::Borrow<str> + Ord>(
         &self,
         file: usize,
         constants: &BTreeMap<K, u64>,
         expr: &Expr,
     ) -> Option<u64> {
+        self.compile_time_value_inner(file, constants, None, expr, None)
+            .ok()
+    }
+
+    pub(crate) fn compile_time_value_typed<K: std::borrow::Borrow<str> + Ord>(
+        &self,
+        file: usize,
+        constants: &BTreeMap<K, u64>,
+        expression_types: &BTreeMap<usize, Type>,
+        expr: &Expr,
+    ) -> Option<u64> {
+        self.evaluate_constant(file, constants, expression_types, expr)
+            .ok()
+    }
+
+    pub(crate) fn evaluate_constant<K: std::borrow::Borrow<str> + Ord>(
+        &self,
+        file: usize,
+        constants: &BTreeMap<K, u64>,
+        expression_types: &BTreeMap<usize, Type>,
+        expr: &Expr,
+    ) -> Result<u64, ConstantError> {
+        self.compile_time_value_inner(file, constants, Some(expression_types), expr, None)
+    }
+
+    // Liveness runs before type checking. Leave a suffixless operand open until
+    // we have consulted its sibling and the enclosing expression's context.
+    // Ok(None) is a literal awaiting context. Unknown means that selecting a
+    // width before checking (e.g. from an unselected variable branch) is unsafe.
+    fn compile_time_expression_type<'e, K: std::borrow::Borrow<str> + Ord>(
+        &self,
+        file: usize,
+        constants: &BTreeMap<K, u64>,
+        expression_types: Option<&'e BTreeMap<usize, Type>>,
+        expr: &'e Expr,
+    ) -> Result<Option<&'e str>, ConstantError> {
+        use ConstantError::Unknown;
+
+        if let Some(ty) = expression_types.and_then(|types| types.get(&expr.id)) {
+            return match ty {
+                Type::Plain(name) => Ok(Some(name)),
+                _ => Err(Unknown),
+            };
+        }
+        let hint =
+            |expr| self.compile_time_expression_type(file, constants, expression_types, expr);
         match &expr.kind {
-            ExprKind::Unsafe(value) => self.compile_time_value(file, constants, value),
-            ExprKind::Integer { digits, .. } => integer_value(digits).ok(),
-            ExprKind::Float { number, ty } => finite_float_bits(number, ty),
-            ExprKind::Bool(value) => Some(u64::from(*value)),
-            ExprKind::Copy(place) if !place.deref => constants.get(place.name.as_str()).copied(),
-            ExprKind::Not(value) => Some(u64::from(
-                self.compile_time_value(file, constants, value)? == 0,
-            )),
+            ExprKind::Unsafe(value) | ExprKind::Negate(value) => hint(value),
+            ExprKind::Integer { ty, .. } => Ok(ty.as_deref()),
+            ExprKind::Float { ty, .. } => Ok(Some(ty)),
+            ExprKind::Bool(_) | ExprKind::Not(_) | ExprKind::Conditional { logical: true, .. } => {
+                Ok(Some("bool"))
+            }
+            ExprKind::Binary { op, .. } if op.is_comparison() => Ok(Some("bool")),
+            ExprKind::Binary { left, right, .. }
+            | ExprKind::Conditional {
+                yes: left,
+                no: right,
+                ..
+            } => match hint(left) {
+                Ok(Some(name)) => Ok(Some(name)),
+                Ok(None) => hint(right),
+                Err(_) => hint(right)?.map(Some).ok_or(Unknown),
+            },
+            ExprKind::Call { name, .. } => {
+                Ok(Some(self.intrinsic(file, name).ok_or(Unknown)?.result()))
+            }
+            ExprKind::Copy(place) if constants.contains_key(place.name.as_str()) => Ok(Some("u32")),
+            _ => Err(Unknown),
+        }
+    }
+
+    fn compile_time_value_inner<K: std::borrow::Borrow<str> + Ord>(
+        &self,
+        file: usize,
+        constants: &BTreeMap<K, u64>,
+        expression_types: Option<&BTreeMap<usize, Type>>,
+        expr: &Expr,
+        expected: Option<&str>,
+    ) -> Result<u64, ConstantError> {
+        use ConstantError::{DivisionByZero, Unknown};
+
+        let evaluate = |expr: &Expr, ty: Option<&str>| {
+            self.compile_time_value_inner(file, constants, expression_types, expr, ty)
+        };
+        let hint =
+            |expr| self.compile_time_expression_type(file, constants, expression_types, expr);
+        match &expr.kind {
+            ExprKind::Unsafe(value) => evaluate(value, expected),
+            ExprKind::Integer { digits, .. } => {
+                let number = integer_value(digits).map_err(|_| Unknown)?;
+                Ok(integer_literal_bits(
+                    number,
+                    hint(expr)?.or(expected).unwrap_or("u32"),
+                ))
+            }
+            ExprKind::Float { number, ty } => finite_float_bits(number, ty).ok_or(Unknown),
+            ExprKind::Negate(value) => {
+                let name = hint(expr)?.or(expected).unwrap_or("u32");
+                let bits = evaluate(value, Some(name))?;
+                match name {
+                    "f32" => Ok(u64::from((bits as u32) ^ (1 << 31))),
+                    "f64" => Ok(bits ^ (1 << 63)),
+                    name if crate::lexer::INTEGER_TYPES.contains(&name) => {
+                        Ok(bits.wrapping_neg() & self.integer_max(name))
+                    }
+                    _ => Err(Unknown),
+                }
+            }
+            ExprKind::Bool(value) => Ok(u64::from(*value)),
+            ExprKind::Copy(place) if !place.deref && place.projections.is_empty() => {
+                constants.get(place.name.as_str()).copied().ok_or(Unknown)
+            }
+            ExprKind::Not(value) => Ok(u64::from(evaluate(value, Some("bool"))? == 0)),
+            ExprKind::Binary { op, left, right } => {
+                let name = hint(left)?
+                    .or(hint(right)?)
+                    .or(expected.filter(|_| !op.is_comparison()))
+                    .unwrap_or("u32");
+                let left = evaluate(left, Some(name))?;
+                let right_bits = evaluate(right, Some(name))?;
+                if matches!(op, BinaryOp::Divide)
+                    && right_bits == 0
+                    && crate::lexer::INTEGER_TYPES.contains(&name)
+                {
+                    return Err(DivisionByZero(right.span));
+                }
+                if crate::lexer::INTEGER_TYPES.contains(&name) {
+                    let max = self.integer_max(name);
+                    let overflow = match op {
+                        BinaryOp::Add => left.checked_add(right_bits).is_none_or(|v| v > max),
+                        BinaryOp::Subtract => left < right_bits,
+                        BinaryOp::Multiply => left.checked_mul(right_bits).is_none_or(|v| v > max),
+                        _ => false,
+                    };
+                    if overflow {
+                        return Err(ConstantError::Overflow(expr.span));
+                    }
+                }
+                compile_time_binary(*op, name, left, right_bits, self.integer_max(name))
+                    .ok_or(Unknown)
+            }
             ExprKind::Conditional {
                 condition, yes, no, ..
             } => {
-                if self.compile_time_value(file, constants, condition)? != 0 {
-                    self.compile_time_value(file, constants, yes)
+                let selected = if evaluate(condition, Some("bool"))? != 0 {
+                    yes
                 } else {
-                    self.compile_time_value(file, constants, no)
-                }
+                    no
+                };
+                let ty = match expected {
+                    Some(name) => Some(name),
+                    None => hint(expr)?,
+                };
+                evaluate(selected, ty)
             }
             ExprKind::Call { name, args, .. } => {
-                let operation = self.intrinsic(file, name)?;
+                let operation = self.intrinsic(file, name).ok_or(Unknown)?;
                 if !operation.comptime_u32() {
-                    return None;
+                    return Err(Unknown);
                 }
                 let [left, right] = args.as_slice() else {
-                    return None;
+                    return Err(Unknown);
                 };
-                let left = self.compile_time_value(file, constants, left)? as u32;
-                let right = self.compile_time_value(file, constants, right)? as u32;
-                Some(match operation.operator {
+                let left = evaluate(left, Some("u32"))? as u32;
+                let right = evaluate(right, Some("u32"))? as u32;
+                Ok(match operation.operator {
                     ScalarOperator::Less => u64::from(left < right),
                     ScalarOperator::Add => u64::from(left.wrapping_add(right)),
                     _ => unreachable!(),
                 })
             }
-            _ => None,
+            _ => Err(Unknown),
         }
     }
 
@@ -1371,5 +1848,66 @@ impl<'a> Functions<'a> {
 
     pub fn is_standard(&self, file: usize) -> bool {
         file >= self.standard_start
+    }
+}
+
+fn compile_time_binary(op: BinaryOp, name: &str, left: u64, right: u64, mask: u64) -> Option<u64> {
+    match name {
+        "f32" => {
+            let left = f32::from_bits(left as u32);
+            let right = f32::from_bits(right as u32);
+            Some(match op {
+                BinaryOp::Add => u64::from((left + right).to_bits()),
+                BinaryOp::Subtract => u64::from((left - right).to_bits()),
+                BinaryOp::Multiply => u64::from((left * right).to_bits()),
+                BinaryOp::Divide => u64::from((left / right).to_bits()),
+                BinaryOp::Equal => u64::from(left == right),
+                BinaryOp::NotEqual => u64::from(left != right),
+                BinaryOp::Less => u64::from(left < right),
+                BinaryOp::LessEqual => u64::from(left <= right),
+                BinaryOp::Greater => u64::from(left > right),
+                BinaryOp::GreaterEqual => u64::from(left >= right),
+                BinaryOp::MatrixMultiply => return None,
+            })
+        }
+        "f64" => {
+            let left = f64::from_bits(left);
+            let right = f64::from_bits(right);
+            Some(match op {
+                BinaryOp::Add => (left + right).to_bits(),
+                BinaryOp::Subtract => (left - right).to_bits(),
+                BinaryOp::Multiply => (left * right).to_bits(),
+                BinaryOp::Divide => (left / right).to_bits(),
+                BinaryOp::Equal => u64::from(left == right),
+                BinaryOp::NotEqual => u64::from(left != right),
+                BinaryOp::Less => u64::from(left < right),
+                BinaryOp::LessEqual => u64::from(left <= right),
+                BinaryOp::Greater => u64::from(left > right),
+                BinaryOp::GreaterEqual => u64::from(left >= right),
+                BinaryOp::MatrixMultiply => return None,
+            })
+        }
+        "bool" => Some(match op {
+            BinaryOp::Equal => u64::from(left == right),
+            BinaryOp::NotEqual => u64::from(left != right),
+            _ => return None,
+        }),
+        "u8" | "u16" | "u32" | "u64" | "usize" => {
+            let (left, right) = (left & mask, right & mask);
+            Some(match op {
+                BinaryOp::Add => left.wrapping_add(right) & mask,
+                BinaryOp::Subtract => left.wrapping_sub(right) & mask,
+                BinaryOp::Multiply => left.wrapping_mul(right) & mask,
+                BinaryOp::Divide => left.checked_div(right)?,
+                BinaryOp::Equal => u64::from(left == right),
+                BinaryOp::NotEqual => u64::from(left != right),
+                BinaryOp::Less => u64::from(left < right),
+                BinaryOp::LessEqual => u64::from(left <= right),
+                BinaryOp::Greater => u64::from(left > right),
+                BinaryOp::GreaterEqual => u64::from(left >= right),
+                BinaryOp::MatrixMultiply => return None,
+            })
+        }
+        _ => None,
     }
 }

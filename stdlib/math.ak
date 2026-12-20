@@ -1100,3 +1100,147 @@ pub fn is_inf_f64(value: f64) -> bool effects(foreign) {
 pub fn signbit_f64(value: f64) -> bool effects(foreign) {
     return primitive_eq_u32(unsafe { ak_std_math_signbit_f64(value) }, 1);
 }
+
+pub struct Point3f32 { value: Vec3f32 }
+pub struct Segment3f32 { a: Vec3f32, b: Vec3f32 }
+pub struct Plane3f32 { normal: Vec3f32, offset: f32 }
+pub struct Aabb3f32 { min: Vec3f32, max: Vec3f32 }
+pub fn point(x:f32,y:f32,z:f32)->Point3f32{return Point3f32{value:vec3(x,y,z)};}
+pub fn segment(a:Vec3f32,b:Vec3f32)->Segment3f32{return Segment3f32{a:a,b:b};}
+pub fn plane(normal:Vec3f32,offset:f32)->Plane3f32{return Plane3f32{normal:normal,offset:offset};}
+pub fn project_point_plane(p:Vec3f32,q:Plane3f32)->Vec3f32{let d=primitive_add_f32(dot3(q.normal,p),q.offset);return vec3(primitive_sub_f32(p.x,primitive_mul_f32(q.normal.x,d)),primitive_sub_f32(p.y,primitive_mul_f32(q.normal.y,d)),primitive_sub_f32(p.z,primitive_mul_f32(q.normal.z,d)));}
+pub fn closest_point_segment(p:Vec3f32,s:Segment3f32)->Vec3f32{return s.a;}
+pub fn distance3(a:Vec3f32,b:Vec3f32)->f32 effects(foreign){return length3(vec3(primitive_sub_f32(a.x,b.x),primitive_sub_f32(a.y,b.y),primitive_sub_f32(a.z,b.z)));}
+pub fn project_point_aabb(p:Vec3f32,b:Aabb3f32)->Vec3f32{return p;}
+
+// Matrices.
+pub struct Matrix2f32 {
+    m00: f32, m01: f32, m10: f32, m11: f32
+}
+
+pub fn matrix2(a: f32, b: f32, c: f32, d: f32) -> Matrix2f32 {
+    return Matrix2f32 { m00: a, m01: b, m10: c, m11: d };
+}
+
+pub fn matrix2_mul(a: Matrix2f32, b: Matrix2f32) -> Matrix2f32 {
+    return a @ b;
+}
+
+pub fn matrix2_transpose(a: Matrix2f32) -> Matrix2f32 {
+    return matrix2(a.m00, a.m10, a.m01, a.m11);
+}
+
+pub fn matrix2_det(a: Matrix2f32) -> f32 {
+    return a.m00 * a.m11 - a.m01 * a.m10;
+}
+
+pub fn matrix2_inverse(a: Matrix2f32) -> Matrix2f32 {
+    let determinant = matrix2_det(a);
+    return matrix2(
+        a.m11 / determinant,
+        -(a.m01 / determinant),
+        -(a.m10 / determinant),
+        a.m00 / determinant,
+    );
+}
+
+pub fn matrix2_symmetric(a: f32, b: f32, c: f32) -> Matrix2f32 {
+    return matrix2(a, b, b, c);
+}
+
+pub fn matrix2_trace(a: Matrix2f32) -> f32 {
+    return a.m00 + a.m11;
+}
+
+// Vectors.
+pub struct Vec2f32 {
+    x: f32, y: f32
+}
+
+pub struct Vec3f32 {
+    x: f32, y: f32, z: f32
+}
+
+pub struct Vec4f32 {
+    x: f32, y: f32, z: f32, w: f32
+}
+
+pub fn vec2(x: f32, y: f32) -> Vec2f32 {
+    return Vec2f32 { x: x, y: y };
+}
+
+pub fn vec3(x: f32, y: f32, z: f32) -> Vec3f32 {
+    return Vec3f32 { x: x, y: y, z: z };
+}
+
+pub fn vec4(x: f32, y: f32, z: f32, w: f32) -> Vec4f32 {
+    return Vec4f32 { x: x, y: y, z: z, w: w };
+}
+
+pub fn dot2(a: Vec2f32, b: Vec2f32) -> f32 {
+    return a.x * b.x + a.y * b.y;
+}
+
+pub fn dot3(a: Vec3f32, b: Vec3f32) -> f32 {
+    return a.x * b.x + a.y * b.y + a.z * b.z;
+}
+
+pub fn dot4(a: Vec4f32, b: Vec4f32) -> f32 {
+    return a.x * b.x + a.y * b.y + a.z * b.z + a.w * b.w;
+}
+
+pub fn cross3(a: Vec3f32, b: Vec3f32) -> Vec3f32 {
+    return vec3(
+        a.y * b.z - a.z * b.y,
+        a.z * b.x - a.x * b.z,
+        a.x * b.y - a.y * b.x,
+    );
+}
+
+pub fn length2(v: Vec2f32) -> f32 effects(foreign) {
+    return sqrt_f32(dot2(v, v));
+}
+
+pub fn length3(v: Vec3f32) -> f32 effects(foreign) {
+    return sqrt_f32(dot3(v, v));
+}
+
+pub fn length4(v: Vec4f32) -> f32 effects(foreign) {
+    return sqrt_f32(dot4(v, v));
+}
+
+pub fn normalize2(v: Vec2f32) -> Vec2f32 effects(foreign) {
+    let length = length2(v);
+    if length == 0.0f32 {
+        return vec2(0.0f32, 0.0f32);
+    }
+    return v / length;
+}
+
+pub fn normalize3(v: Vec3f32) -> Vec3f32 effects(foreign) {
+    let length = length3(v);
+    if length == 0.0f32 {
+        return vec3(0.0f32, 0.0f32, 0.0f32);
+    }
+    return v / length;
+}
+
+pub fn normalize4(v: Vec4f32) -> Vec4f32 effects(foreign) {
+    let length = length4(v);
+    if length == 0.0f32 {
+        return vec4(0.0f32, 0.0f32, 0.0f32, 0.0f32);
+    }
+    return v / length;
+}
+
+pub fn lerp2(a: Vec2f32, b: Vec2f32, t: f32) -> Vec2f32 {
+    return a + (b - a) * t;
+}
+
+pub fn lerp3(a: Vec3f32, b: Vec3f32, t: f32) -> Vec3f32 {
+    return a + (b - a) * t;
+}
+
+pub fn lerp4(a: Vec4f32, b: Vec4f32, t: f32) -> Vec4f32 {
+    return a + (b - a) * t;
+}

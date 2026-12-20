@@ -1,4 +1,7 @@
-use super::{scalar, thread_entry_type, Formal, Function, Functions, Type, TypeName};
+use super::{
+    bounds_of, implies_copy, scalar, thread_entry_type, traits::Bounds, Formal, Function,
+    Functions, Type, TypeName,
+};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum EntryParameter {
@@ -139,9 +142,28 @@ impl Capability {
         function: &Function,
         ty: &Type,
     ) -> Result<(), String> {
+        self.check(
+            &Bounds {
+                functions,
+                formals: &function.formals,
+                file: function.span.file,
+            },
+            ty,
+        )
+    }
+
+    pub(super) fn check(self, env: &Bounds<'_>, ty: &Type) -> Result<(), String> {
+        self.check_inner(env, ty, 0)
+    }
+
+    fn check_inner(self, env: &Bounds<'_>, ty: &Type, depth: usize) -> Result<(), String> {
+        if depth > 96 {
+            return Err("recursive type in capability check".into());
+        }
+        let functions = env.functions;
         match ty {
-            Type::Plain(name) => self.check_name(functions, function, name),
-            Type::Own(target) => self.check_target(functions, function, target),
+            Type::Plain(name) => self.check_name(env, name),
+            Type::Own(target) => self.check_target(env, target),
             Type::Ref {
                 mutable,
                 target,
@@ -152,65 +174,70 @@ impl Capability {
                 } else {
                     Self::Sync
                 };
-                required
-                    .check_target(functions, function, target)
-                    .map_err(|reason| {
-                        format!(
-                            "borrow with lifetime `'{lifetime}` requires {}: {reason}",
-                            required.name()
-                        )
-                    })
+                required.check_target(env, target).map_err(|reason| {
+                    format!(
+                        "borrow with lifetime `'{lifetime}` requires {}: {reason}",
+                        required.name()
+                    )
+                })
             }
-            Type::Enum { id, .. } => self.check_enum(functions, function, *id),
+            Type::Enum { id, .. } => self.check_enum(env, *id),
+            Type::Struct { id, args, .. } => {
+                let declaration = functions.structs[*id];
+                if declaration.formals.len() != args.len() {
+                    return Err(format!(
+                        "type `{ty}` has an invalid number of type arguments"
+                    ));
+                }
+                for field in &declaration.fields {
+                    self.check_inner(env, &functions.field_type(*id, args, field), depth + 1)
+                        .map_err(|reason| {
+                            format!("`{}::{}`: {reason}", declaration.name, field.name)
+                        })?;
+                }
+                Ok(())
+            }
+            Type::Array { element, .. } => self.check_inner(env, element, depth + 1),
+            Type::Applied { .. } => self.check_target(env, &ty.as_name().unwrap()),
             _ => Err(format!("type `{ty}` has no {} contract", self.name())),
         }
     }
 
-    pub(super) fn check_target(
-        self,
-        functions: &Functions<'_>,
-        function: &Function,
-        target: &TypeName,
-    ) -> Result<(), String> {
+    pub(super) fn check_target(self, env: &Bounds<'_>, target: &TypeName) -> Result<(), String> {
+        if target.nominal.is_some() {
+            return self.check(env, &target.as_type());
+        }
         if target.args.is_empty() {
-            return self.check_name(functions, function, &target.name);
+            return self.check_name(env, &target.name);
         }
         if matches!(
             target.name.as_str(),
             "ArrayList" | "Deque" | "BinaryHeap" | "HashMap" | "StringHashMap" | "HashSet"
         ) {
             for (index, argument) in target.args.iter().enumerate() {
-                self.check_name(functions, function, argument)
-                    .map_err(|reason| {
-                        format!("`{}` type argument {}: {reason}", target.name, index + 1)
-                    })?;
+                self.check(env, argument).map_err(|reason| {
+                    format!("`{}` type argument {}: {reason}", target.name, index + 1)
+                })?;
             }
             return Ok(());
         }
         Err(format!("type `{target}` has no {} contract", self.name()))
     }
 
-    fn check_name(
-        self,
-        functions: &Functions<'_>,
-        function: &Function,
-        name: &str,
-    ) -> Result<(), String> {
-        if let Some(bound) = function.formals.iter().find_map(|formal| match formal {
-            Formal::Type { name: param, bound } if param == name => Some(bound.as_str()),
-            _ => None,
-        }) {
-            return if bound == "Copy" || bound == self.name() {
+    fn check_name(self, env: &Bounds<'_>, name: &str) -> Result<(), String> {
+        let functions = env.functions;
+        if let Some(bounds) = bounds_of(env.formals, name) {
+            return if implies_copy(bounds) || bounds.iter().any(|bound| bound == self.name()) {
                 Ok(())
             } else {
                 Err(format!(
-                    "type parameter `{name}: {bound}` does not guarantee {}",
+                    "type parameter `{name}` does not guarantee {}",
                     self.name()
                 ))
             };
         }
-        if let Some(id) = functions.find_enum(function.span.file, name) {
-            return self.check_enum(functions, function, id);
+        if let Some(id) = functions.find_enum(env.file, name) {
+            return self.check_enum(env, id);
         }
         if scalar(name)
             || thread_entry_type(name)
@@ -232,20 +259,15 @@ impl Capability {
         Err(format!("type `{name}` has no {} contract", self.name()))
     }
 
-    fn check_enum(
-        self,
-        functions: &Functions<'_>,
-        function: &Function,
-        id: usize,
-    ) -> Result<(), String> {
+    fn check_enum(self, env: &Bounds<'_>, id: usize) -> Result<(), String> {
         // Enum payloads are validated separately and currently admit scalars
         // and concrete owned resources. They cannot introduce recursive types.
-        let decl = functions.enums[id];
+        let decl = env.functions.enums[id];
         for variant in &decl.variants {
             for (index, ty) in variant.payload.iter().enumerate() {
                 let result = match ty {
                     Type::Plain(name) if scalar(name) => Ok(()),
-                    Type::Own(target) => self.check_target(functions, function, target),
+                    Type::Own(target) => self.check_target(env, target),
                     _ => Err(format!("unsupported enum payload type `{ty}`")),
                 };
                 result.map_err(|reason| {

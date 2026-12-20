@@ -57,7 +57,7 @@ fn write_and_release(input: own ByteBuffer, at: u32) -> bool effects(foreign, re
 }
 ```
 
-The built-in split is valid as the scrutinee of `match`. Its success arm introduces two arm-local view bindings with the source lifetime. Its failure arm has no payload. Both arms are required exactly once and use existing match control-flow rules. View bindings are initialized once, including bindings declared with `var`. A view can move into a local binding or a direct Akrilogos call with the same lifetime. The built-in constructor is the only operation that returns a view as a call result. Ordinary function result types and aggregate storage exclude views.
+The built-in split is valid as the scrutinee of `match`. Its success arm introduces two arm-local view bindings with the source lifetime. Its failure arm has no payload. Both arms are required exactly once and use existing match control-flow rules. View bindings are initialized once, including bindings declared with `var`. A view can move into a local binding or a direct Akrilogos call with the same lifetime. An Akrilogos function can also return a view by declaring its origin with `from(parameter)`. Views cannot be stored in aggregates. Byte views support all [generic slice operations](slices.md), including indexing, sub-slicing, iteration, fill and copy.
 
 ## Borrow Checking
 
@@ -71,7 +71,7 @@ The checker uses `B002` for copying an exclusive view, using a moved view, or ac
 
 ## Native Lowering
 
-The compiler reads the opaque `ByteBuffer` handle from the exclusively borrowed slot. An empty slot yields a null pointer and zero length. For allocated buffers, the compiler reads the initialized length at byte offset 16 and returns the data pointer at byte offset 24, matching the [buffer layout](../stdlib/sys/buffer.ak). The resulting range inherits the lifetime of the consumed borrow. The root borrow keeps the buffer alive and prevents changes to its storage while a view is live. A C import takes a view as separate pointer and byte count arguments. Returning a view remains forbidden. [C imports](modules-and-abi.md#c-imports)
+The compiler reads the opaque `ByteBuffer` handle from the exclusively borrowed slot. An empty slot yields a null pointer and zero length. For allocated buffers, the compiler reads the initialized length at byte offset 16 and returns the data pointer at byte offset 24, matching the [buffer layout](../stdlib/sys/buffer.ak). The resulting range inherits the lifetime of the consumed borrow. The root borrow keeps the buffer alive and prevents changes to its storage while a view is live. A C import takes a view as separate pointer and byte count arguments. C imports cannot return views. [C imports](modules-and-abi.md#c-imports)
 
 Lower indexing to a length comparison followed by a direct byte load or store on success. Lower the split to a single unsigned comparison against the length before computing the child ranges. Perform pointer arithmetic for the right child only when its length is nonzero. Empty views may use a null data pointer, and no indexed load or store may use it. Extend offsets to the target pointer index width before address calculation. Lower the split arms as control flow and represent child views as pointer and length values.
 

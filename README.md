@@ -3,6 +3,7 @@
 Akrilogos is a systems programming language designed from the ground up for AI-assisted code generation, editing, and verification. Source code, module interfaces, and machine-readable diagnostics form a contract for tools. Given the function to change and the interfaces it directly depends on, a tool should be able to determine which constraints the change must satisfy and use reproducible check results to guide further edits.
 
 - **Designed for AI.** Interfaces are explicit, rule IDs are stable, and diagnostics are structured. The formatter normalizes source layout.
+- **Explicit contracts with constrained inference.** Function signatures state their parameters, results, ownership and borrow permissions, and effect bounds. Local types, generic arguments, and temporary borrow lifetimes can be inferred when context determines them, with the same static checks. Omitted effects mean an empty upper bound, and diagnostics identify effects the caller has not declared. [Design overview](docs/overview.md#constrained-inference)
 - **Syntactic sugar with predictable semantics.** Concise forms reduce repetition in common code. The language rules, function body, and direct interfaces make ownership transfers, borrows, resource release, failure paths, and effects visible. [Design overview](docs/overview.md#syntactic-sugar)
 - **No garbage collection.** Ownership determines who is responsible for a resource, and release is explicit.
 - **Strong static constraints.** The compiler checks types, ownership, borrowing, and interface declarations, then accepts or rejects programs according to explicit language rules.
@@ -56,28 +57,34 @@ The CLI also accepts standalone source files.
 ```bash
 ak check path/to/file.ak
 ak check --json path/to/file.ak
+ak check --json --target wasm32-unknown-unknown path/to/file.ak
 ak build path/to/file.ak -o ./program
 ak build --release path/to/file.ak -o ./program
 ak build --emit-llvm path/to/file.ak -o ./program.ll
 ak run path/to/file.ak
 ak fmt path/to/file.ak
 ak snapshot path/to/file.ak > case.json
+ak snapshot --target wasm32-unknown-unknown path/to/file.ak > wasm-case.json
 ak replay case.json
 ```
 
 `fmt` writes canonically formatted source to standard output and preserves comments. Paths in JSON diagnostics are relative to the package root for manifest-based checks and to the working directory for standalone files. With an explicit source file, `snapshot` saves a single-file check case.
 
-Run `ak snapshot > case.json` from a package directory, or use `ak snapshot --manifest-path path/to/Ak.toml > case.json`. A package snapshot saves the entry file path, loaded project sources, module load errors, checker `usize` width, and the expected JSON diagnostic report. It can record both passing and failing checks. Run `ak replay case.json` to compare the report against a fresh check using the saved sources and the replaying compiler's bundled standard library. The original checkout is unnecessary. [Snapshot and replay contract](docs/verification.md#snapshot-and-replay)
+Run `ak snapshot > case.json` from a package directory, or use `ak snapshot --manifest-path path/to/Ak.toml > case.json`. Pass `--target <triple>` to capture target-specific checks. A package snapshot saves the entry file path, loaded project sources, module load errors, target triple, checker `usize` width, and expected JSON diagnostic report. It can record both passing and failing checks. Run `ak replay case.json` to compare the report against a fresh check using the saved sources and the replaying compiler's bundled standard library. The original checkout is unnecessary. [Snapshot and replay contract](docs/verification.md#snapshot-and-replay)
 
-The command line uses the host's `usize` width. When embedding the frontend, use `check_source_with_options` to specify the target width and resource types supplied by the example environment, such as `Item` in the core syntax examples. Capability grants and foreign primitive interfaces with consumption contracts are still pending.
+For build tracing, `ak check --explain-incremental` reports which functions were checked or reused, and `ak build --timings` reports time spent in each build phase. The compiler, command-line and native runtime regression suites run with `cargo test --locked`. A general in-language test declaration and runtime tracing API are not implemented yet.
+
+The command line defaults to the host's `usize` width. Pass `--target <triple>` to `ak check` or `ak build` to type-check using that target's pointer width and platform interfaces. JSON reports for a non-host target include its `target` triple and `usize_bits`. When embedding the frontend, use `check_source_with_options` to specify the target width and resource types supplied by the example environment, such as `Item` in the core syntax examples. Capability grants and foreign primitive interfaces with consumption contracts are still pending.
 
 ## Building and Running
 
 The prototype supports lazy `async fn`, cooperative `.await`, and resumable `coroutine fn` with `yield`. Construct child tasks with `start_task` and an explicit allocator. Use `poll` and `resume` to advance them explicitly. [Async functions and coroutines](docs/syntax.md#async-functions-and-coroutines)
 
-`check` and `build` load the root file and its explicitly declared source modules. `build` first runs static checks, then compiles the source modules together into an executable for the host platform. Native builds require Clang 15 or later on PATH and system linking tools. `--release` enables LLVM's `-O2` optimization level. `--emit-llvm` emits the whole program as a single textual LLVM IR file. Use this mode to inspect a program without an entry point or pass the IR to Clang for linking when a compatible entry point exists. This mode runs without Clang installed. For standalone files, the default output goes beside the root file and uses its base name and the extension for the selected output type. Pass `-o` to choose an output path.
+`check` and `build` load the root file and its explicitly declared source modules. `build` first runs static checks, then compiles the source modules into a native executable or a selected-target artifact. Native builds require Clang 15 or later on PATH and system linking tools. `--release` enables LLVM's `-O2` optimization level. `--emit-llvm` emits the whole program as a single textual LLVM IR file. Use this mode to inspect a program without an entry point or pass the IR to Clang for linking when a compatible entry point exists. This mode runs without Clang installed. For standalone files, the default output goes beside the root file and uses its base name and the extension for the selected output type. Pass `-o` to choose an output path.
 
-Pass `--target <triple>` to cross-compile for `x86_64-unknown-linux-gnu`, `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-gnu`, `aarch64-unknown-linux-musl`, `x86_64-apple-darwin`, `aarch64-apple-darwin`, or `x86_64-pc-windows-gnu`. Combine `--target` with `--emit-llvm` to inspect the selected platform implementation without installing a cross toolchain. Package outputs are stored under `target/<triple>/debug/` or `target/<triple>/release/`. `ak run` only runs host builds.
+Pass `--target <triple>` to cross-compile for `x86_64-unknown-linux-gnu`, `x86_64-unknown-linux-musl`, `aarch64-unknown-linux-gnu`, `aarch64-unknown-linux-musl`, `x86_64-apple-darwin`, `aarch64-apple-darwin`, `x86_64-pc-windows-gnu`, or `wasm32-unknown-unknown`. Combine `--target` with `--emit-llvm` to inspect the selected platform implementation without installing a cross toolchain. Package outputs are stored under `target/<triple>/debug/` or `target/<triple>/release/`. `ak run` only runs host builds.
+
+The WebAssembly target emits a freestanding `.wasm` module and exports the generated `main` entry point for a host to call. It uses 32-bit pointers and `usize`. This target currently supports programs that do not import native C code, platform I/O, threads, or system libraries. Clang must include WebAssembly target support and `wasm-ld` must be available. The module has no WASI system interface or start function.
 
 The compiler builds [standard streams](stdlib/io.ak), [byte buffers](stdlib/bytes.ak), [files](stdlib/fs.ak), [sockets](stdlib/net.ak) and [HTTP/1.x](stdlib/http.ak) directly from Akrilogos. Programs without C imports, C sources, adapters or additional libraries use the compiler's own startup and memory routines on Linux and Windows. Linux produces a static executable using kernel system calls. Windows x86-64 GNU uses Kernel32 and, for networking, Winsock through the MinGW-w64 import libraries. Cross-linking these executables uses LLD. macOS uses libSystem and requires the target SDK for linking. Mixed builds use the normal target toolchain and need the corresponding libraries and headers. [Native I/O and linking](docs/modules-and-abi.md#native-io-and-linking)
 
@@ -90,6 +97,8 @@ mkdir -p target
 ak build examples/hello.ak -o target/hello
 target/hello
 ```
+
+The [math example](examples/math.ak) combines `m @ v`, `-a + 2 * b`, and the `dot3` and `cross3` functions. See [operators and precedence](docs/syntax.md#operators-and-precedence) for the type and evaluation rules.
 
 The following example uses a second source module. Save both files in the same directory, then run `ak build main.ak -o ./program`. Running `./program` produces exit status 42.
 
@@ -113,6 +122,24 @@ pub fn answer() -> u32 {
 
 The current backend supports core scalars, local variables, control flow, cross-file function calls, borrows with explicit regions, and instantiation of generics and compile-time parameters. Linking separate compilation units, resource layouts, and a published C ABI are planned for later stages. [Source module rules](docs/syntax.md#source-modules)
 
+### Slices
+
+Use `&[T]` and `&mut [T]` to access contiguous elements without allocating or copying them. The [slice example](examples/slices.ak) splits a writable view, copies between disjoint halves and sums a sub-slice. Run it with `ak run examples/slices.ak`. See the [slice guide](docs/slices.md) for iteration, range checks and borrowing rules.
+
+### Generics and Static Dispatch
+
+[Generic functions and structs](docs/language-core.md#generics-and-compile-time-parameters) accept unconstrained or bounded type parameters. Combine numeric, ownership and user-defined trait bounds with `+`. The compiler selects an implementation at compile time and shares functions with identical [instance keys](docs/language-core.md#compile-time-values-and-monomorphization).
+
+The [two-module example](examples/generics/main.ak) uses nested structs, a generic implementation and a borrowed receiver. Its executable exits with status 42.
+
+```sh
+ak check examples/generics/main.ak
+ak build --emit-llvm examples/generics/main.ak -o generics.ll
+ak build --release examples/generics/main.ak -o generics
+./generics
+echo $?
+```
+
 ### Calling C Libraries
 
 64-bit Linux x86-64 or arm64, macOS x86-64 or arm64, and Windows x86-64 GNU support C function declarations using `extern "c" fn`. Calls to these declarations require an explicit `unsafe { expr }` and the `foreign` effect. Native builds can use `--c-source <path>` multiple times to compile adapters and use `--link-lib <name>` to link libraries from the system search paths. Paths are relative to the current working directory. Supply the library name as it would appear after the `-l` linker option.
@@ -133,9 +160,10 @@ Use `use std::<module>::<function>;` to import from the standard library bundled
 | Module | Interface |
 | --- | --- |
 | `std::num` | Comparisons, minimum and maximum, wrapping addition, wrapping subtraction, wrapping multiplication, and saturating addition and subtraction for five unsigned integer types |
-| `std::math` | Checked unsigned arithmetic, GCD and LCM, roots and powers, clamping, and `f32` and `f64` rounding, trigonometry, exponentials, and logarithms |
+| `std::math` | Checked unsigned arithmetic, roots and powers, rounding, trigonometry, exponentials, logarithms, [vector products and matrix operations](stdlib/README.md#stdmath-vector-matrix-and-geometry-apis) |
 | `std::ascii` | ASCII character classification and case conversion |
 | `std::mem` | Swapping or replacing `Copy` values through exclusive borrows |
+| `std::slice` | Empty-view and chunk-count queries for [slices](docs/slices.md) |
 | `std::bytes` | Explicit allocators, reusable byte buffers, forward and reverse search, prefix and suffix matching, bulk appends, range replacement, and endian-aware integer encoding |
 | `std::base64` | Standard padded Base64 encoding and strict decoding |
 | `std::hex` | Uppercase and lowercase hexadecimal encoding and strict decoding |
@@ -184,7 +212,18 @@ The four cases measure integer recurrence, data-dependent bounded search, state 
 
 The script generates LLVM IR for Akrilogos and appends an entry point used only by the benchmark. Akrilogos and C use Clang's `-O3 -march=native`. Rust uses `-C opt-level=3 -C target-cpu=native`, Zig uses `-O ReleaseFast -mcpu=native -fllvm`, and Go uses its toolchain's default optimization and CPU target.
 
-The script rotates the call order within the same process. All five implementations use the same `u32` seed and number of rounds. For each case, the script calibrates the round count using the slowest implementation, up to the maximum `u32` value. The table reports each implementation's median runtime, the `AK / Rust` ratio, and the shared verification value. Timing includes the kernel and one dynamic library call. The Go call also passes through cgo. Use `--samples`, `--target-ms`, and `--seed` to adjust sampling, or run only the fixed verification vectors with `--check`. [Benchmark script](benchmarks/run.py)
+The benchmark reports the runtime of each implementation across the four workloads. Run `python3 benchmarks/run.py --check` to verify that they produce matching results. [Benchmark script](benchmarks/run.py)
+
+### Akrilogos Compared with Other Languages
+
+| Compared with | Akrilogos speedup |
+| --- | ---: |
+| vs Rust | 1.002x |
+| vs Go | 2.828x |
+| vs Zig | 1.011x |
+| vs C | 1.003x |
+
+Results vary by workload and machine. These figures summarize the benchmark suite and do not imply the same performance difference for every program.
 
 ### Memory Usage and Executable Size
 

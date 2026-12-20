@@ -5,6 +5,7 @@ pub mod checker;
 mod codegen;
 pub mod diagnostics;
 mod formatter;
+mod generics;
 mod incremental;
 pub mod lexer;
 pub mod parser;

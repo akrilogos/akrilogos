@@ -101,13 +101,18 @@ impl<'a> Analysis<'a, '_> {
                     self.expr(value, &mut live);
                 }
                 Stmt::Assign { place, value } => {
-                    if place.deref {
+                    if place.deref || !place.projections.is_empty() {
+                        // A projected store reads its base. It does not replace
+                        // the slice header, or end the borrow of its owner.
                         live.insert(&place.name, place.span);
                     } else {
                         live.remove(place.name.as_str());
                     }
                     // The assignment accesses its destination after evaluating the RHS.
                     self.record(place.span, &live);
+                    for index in place.indices().rev() {
+                        self.expr(index, &mut live);
+                    }
                     self.expr(value, &mut live);
                 }
                 Stmt::Return(value, _) => {
@@ -168,10 +173,16 @@ impl<'a> Analysis<'a, '_> {
                         live.remove(name.as_str());
                     }
                 }
-                Stmt::Loop(body) => {
+                Stmt::Loop(body) | Stmt::ForSlice { body, .. } => {
+                    // Iteration may finish at every header, including before
+                    // the first element. The source expression runs just once.
+                    let iter = match statement {
+                        Stmt::ForSlice { name, slice, .. } => Some((name, slice)),
+                        _ => None,
+                    };
                     let mut header = LiveBindings::new();
                     loop {
-                        let before_body = self.block(
+                        let mut before_body = self.block(
                             body,
                             header.clone(),
                             Some(&LoopTargets {
@@ -179,11 +190,18 @@ impl<'a> Analysis<'a, '_> {
                                 on_continue: &header,
                             }),
                         );
+                        if let Some((name, _)) = iter {
+                            before_body.remove(name.as_str());
+                            merge_uses(&mut before_body, live.clone());
+                        }
                         if header == before_body {
                             live = header;
                             break;
                         }
                         header = before_body;
+                    }
+                    if let Some((_, slice)) = iter {
+                        self.expr(slice, &mut live);
                     }
                 }
                 Stmt::Region { body, .. } => live = self.block(body, live, targets),
@@ -208,10 +226,27 @@ impl<'a> Analysis<'a, '_> {
             | ExprKind::Not(value)
             | ExprKind::TaskFailure(value)
             | ExprKind::IsVariant { value, .. } => self.expr(value, live),
+            ExprKind::StartTask {
+                allocator,
+                task,
+                failure,
+                ..
+            } => {
+                let mut failure_live = LiveBindings::new();
+                self.expr(failure, &mut failure_live);
+                merge_uses(live, failure_live);
+                self.expr(task, live);
+                self.expr(allocator, live);
+            }
             ExprKind::Await(value) | ExprKind::Yield(value) => {
                 self.liveness.suspensions.insert(expr.span);
                 self.record(expr.span, live);
                 self.expr(value, live);
+            }
+            ExprKind::Negate(value) => self.expr(value, live),
+            ExprKind::Binary { left, right, .. } => {
+                self.expr(right, live);
+                self.expr(left, live);
             }
             ExprKind::Conditional {
                 condition, yes, no, ..
@@ -228,34 +263,46 @@ impl<'a> Analysis<'a, '_> {
             },
             ExprKind::Copy(place) => {
                 live.insert(&place.name, place.span);
+                for index in place.indices().rev() {
+                    self.expr(index, live);
+                }
                 self.record(place.span, live);
             }
-            ExprKind::Move(name)
-            | ExprKind::Borrow { name, .. }
-            | ExprKind::TemporaryBorrow { name, .. }
-            | ExprKind::ViewPlace(name) => {
+            ExprKind::Move(place)
+            | ExprKind::Borrow { place, .. }
+            | ExprKind::TemporaryBorrow { place, .. } => {
+                live.insert(&place.name, expr.span);
+                for index in place.indices().rev() {
+                    self.expr(index, live);
+                }
+                self.record(expr.span, live);
+            }
+            ExprKind::ViewPlace(name) => {
                 live.insert(name, expr.span);
                 self.record(expr.span, live);
             }
-            ExprKind::Call {
-                name,
-                actuals,
-                args,
-                ..
-            } if name == "start_task"
-                && actuals.is_empty()
-                && self.functions.find(self.file, name).is_none()
-                && args.len() == 3 =>
-            {
-                let mut failure_live = LiveBindings::new();
-                self.expr(&args[2], &mut failure_live);
-                merge_uses(live, failure_live);
-                self.expr(&args[1], live);
-                self.expr(&args[0], live);
-            }
-            ExprKind::Call { args, .. } | ExprKind::Variant { payload: args, .. } => {
+            ExprKind::ByteView { args, .. }
+            | ExprKind::Slice { args, .. }
+            | ExprKind::Call { args, .. }
+            | ExprKind::AssociatedCall { args, .. }
+            | ExprKind::Variant { payload: args, .. } => {
                 for arg in args.iter().rev() {
                     self.expr(arg, live);
+                }
+            }
+            ExprKind::Field { base, .. } => self.expr(base, live),
+            ExprKind::Index { base, index } => {
+                self.expr(index, live);
+                self.expr(base, live);
+            }
+            ExprKind::Struct { fields, .. } => {
+                for (_, value) in fields.iter().rev() {
+                    self.expr(value, live);
+                }
+            }
+            ExprKind::Array(values) => {
+                for value in values.iter().rev() {
+                    self.expr(value, live);
                 }
             }
             ExprKind::ThreadEntry(_)

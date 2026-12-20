@@ -103,12 +103,17 @@ struct Entry<T> {
 pub(crate) enum Lookup {
     Function(Key, String),
     Enum(Key, String),
+    Struct(Key, String),
+    Trait(Key, String),
+    EnumArgument(Key, String),
     ByteLoad,
 }
 
 pub(crate) struct Interfaces {
     functions: Vec<OnceCell<Key>>,
     enums: Vec<OnceCell<Key>>,
+    structs: Vec<OnceCell<Key>>,
+    traits: Vec<OnceCell<Key>>,
 }
 
 impl Interfaces {
@@ -116,6 +121,8 @@ impl Interfaces {
         Self {
             functions: vec![OnceCell::new(); functions.definitions.len()],
             enums: vec![OnceCell::new(); functions.enums.len()],
+            structs: vec![OnceCell::new(); functions.structs.len()],
+            traits: vec![OnceCell::new(); functions.traits.len()],
         }
     }
 
@@ -141,12 +148,92 @@ impl Interfaces {
                         &function.origins,
                         &function.effects,
                         function.body.is_some(),
+                        functions
+                            .inferred_types
+                            .get(index)
+                            .map(|info| &info.runtime_parameters),
                     ))
                 });
                 return Some(*fingerprint);
             }
+            Lookup::EnumArgument(file, name) => {
+                let index = functions.lookup_enum(functions.file_for_key(file)?, name)?;
+                return Some(key((
+                    index,
+                    functions.module_key(functions.enums[index].span.file),
+                )));
+            }
             Lookup::Enum(file, name) => {
                 functions.lookup_enum(functions.file_for_key(file)?, name)?
+            }
+            Lookup::Struct(file, name) => {
+                let index = functions.lookup_struct(functions.file_for_key(file)?, name)?;
+                let decl = functions.structs[index];
+                let fingerprint = self.structs[index].get_or_init(|| {
+                    key((
+                        functions.module_key(decl.span.file),
+                        decl.public,
+                        &decl.name,
+                        &decl.formals,
+                        index, // Named LLVM struct types include the layout index.
+                        decl.fields
+                            .iter()
+                            .map(|field| (&field.name, &field.ty))
+                            .collect::<Vec<_>>(),
+                    ))
+                });
+                return Some(*fingerprint);
+            }
+            Lookup::Trait(file, name) => {
+                let index = functions.lookup_trait(functions.file_for_key(file)?, name)?;
+                let decl = functions.traits[index];
+                let fingerprint = self.traits[index].get_or_init(|| {
+                    key((
+                        functions.module_key(decl.span.file),
+                        decl.public,
+                        &decl.name,
+                        decl.methods
+                            .iter()
+                            .map(|method| {
+                                (
+                                    &method.name,
+                                    &method.signature.formals,
+                                    method
+                                        .signature
+                                        .params
+                                        .iter()
+                                        .map(|p| (&p.name, &p.ty, p.comptime))
+                                        .collect::<Vec<_>>(),
+                                    &method.signature.result,
+                                    &method.signature.origins,
+                                    &method.signature.effects,
+                                    &method.dispatch_function,
+                                )
+                            })
+                            .collect::<Vec<_>>(),
+                        // A change to the set of eligible implementations must also
+                        // invalidate callers which only depend on a trait bound.
+                        functions
+                            .trait_impls
+                            .iter()
+                            .filter(|(imp, file)| {
+                                functions.lookup_trait(*file, &imp.trait_name) == Some(index)
+                            })
+                            .map(|(imp, file)| {
+                                (
+                                    functions.module_key(*file),
+                                    functions.resolve_type(*file, &imp.for_type),
+                                    &imp.formals,
+                                    imp.methods
+                                        .iter()
+                                        .map(|m| (&m.name, &m.function_name))
+                                        .collect::<Vec<_>>(),
+                                )
+                            })
+                            .collect::<Vec<_>>(),
+                    ))
+                });
+                return Some(*fingerprint);
             }
             Lookup::ByteLoad => functions.byte_load_index()?,
         };
@@ -281,7 +368,11 @@ impl IncrementalCache {
         if let Some(function) = checked {
             self.trace_function_check(function, false, || match changed {
                 Some(Lookup::Function(_, name)) => format!("function dependency `{name}` changed"),
-                Some(Lookup::Enum(_, name)) => format!("enum dependency `{name}` changed"),
+                Some(Lookup::Enum(_, name) | Lookup::EnumArgument(_, name)) => {
+                    format!("enum dependency `{name}` changed")
+                }
+                Some(Lookup::Struct(_, name)) => format!("struct dependency `{name}` changed"),
+                Some(Lookup::Trait(_, name)) => format!("trait dependency `{name}` changed"),
                 Some(Lookup::ByteLoad) => "enum dependency `ByteLoad` changed".into(),
                 None => "no matching cached check".into(),
             });

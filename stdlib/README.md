@@ -466,7 +466,7 @@ Positioning operations use an exclusive borrow and declare `block`, `foreign`, `
 
 ## `std::collections`
 
-Collections are owned resources that require explicit release. Type arguments use the types supported by `Copy` generics, including `bool`, unsigned integers, `usize`, `f32`, `f64`, and `unit`. For example, `empty_array_list[u32]()` creates an `own ArrayList[u32]`. Queries use shared borrows, and modifications use exclusive borrows. Creating an empty collection allocates no storage. After its first allocation, the collection retains the allocator state required for growth and release.
+Collections are owned resources that require explicit release. Collection APIs require `Scalar` because their native storage uses one 64-bit slot per key or value. This accepts `bool`, unsigned integers, `usize`, `f32`, `f64`, and `unit`. A generic wrapper that calls these APIs can use `T: Scalar` or a narrower numeric bound. For example, `empty_array_list[u32]()` creates an `own ArrayList[u32]`. Queries use shared borrows, and modifications use exclusive borrows. Creating an empty collection allocates no storage. After its first allocation, the collection retains the allocator state required for growth and release.
 
 | Type | Creation and release | Basic operations |
 | --- | --- | --- |
@@ -558,3 +558,31 @@ On native Linux, macOS, and Windows x86-64 GNU targets, use `&worker` to turn an
 `parallel_mutex_u32(entry, mutex)` shares a `MutexU32` between the two invocations. Use `new_mutex_u32(allocator, initial)` and `release_mutex_u32` to manage the handle. `mutex_u32_with(mutex, entry)` runs a `ScopedThreadEntry` while it holds the lock. The entry takes an exclusive borrow of the protected value and returns `unit`. `mutex_u32_load` reads the value under the same lock. Operations on an unavailable handle return `Failed(ENOMEM)`.
 
 `parallel_channel_u32(left, right, channel)` runs two independently selected callbacks with shared access to one channel. `new_channel_u32(allocator)` creates a single-slot channel. `channel_u32_try_send` returns `Sent` or `Full`. `channel_u32_try_receive` removes a value and returns `Received(u32)`, or returns `Empty` when there is no message. Both operations use sequentially consistent atomic operations and return `Unavailable` if allocation failed. `release_channel_u32` consumes the handle.
+
+## `std::math` vector, matrix, and geometry APIs
+
+Construct `Vec2f32`, `Vec3f32`, and `Vec4f32` with `vec2`, `vec3`, and `vec4`. Arithmetic accepts two vectors of the same type or a vector and a matching scalar in either order. See [operators and precedence](../docs/syntax.md#operators-and-precedence).
+
+| Operation | Result |
+| --- | --- |
+| `dot2(a, b)`, `dot3(a, b)`, `dot4(a, b)` | Sum of component products as an `f32` |
+| `cross3(a, b)` | Right-handed three-dimensional cross product |
+| `length2(v)`, `length3(v)`, `length4(v)` | Euclidean length, with `effects(foreign)` |
+| `normalize2(v)`, `normalize3(v)`, `normalize4(v)` | `v / length` or a zero vector for zero length, with `effects(foreign)` |
+| `lerp2(a, b, t)`, `lerp3(a, b, t)`, `lerp4(a, b, t)` | `a + (b - a) * t` |
+
+`matrix2(m00, m01, m10, m11)` takes the entries of a `Matrix2f32` in row order. `matrix2_mul(a, b)` and `a @ b` compute the same matrix product. Use `a * b` for component multiplication. Given a `Vec2f32` named `v`, `a @ v` multiplies by a column vector and `v @ a` multiplies by a row vector.
+
+The module also exports points, segments, planes, and AABBs. The `std::vec`, `std::matrix`, and `std::geometry` paths remain available for compatibility. Use constructors and operations from the same module because their struct types have separate declarations.
+
+## `std::slice` and `std::array`
+
+Use `&[T]` and `&mut [T]` to borrow contiguous elements. Borrow an array with `borrow` or `borrow_mut`. The built-ins `slice_from_ref`, `slice_from_mut`, `slice_len`, `slice_subslice`, `split_slice_at`, `slice_fill` and `slice_copy` need no import. See the [slice guide](../docs/slices.md) and [runnable example](../examples/slices.ak).
+
+Import `slice_is_empty` and `slice_chunk_count` from `std::slice` for queries on shared slices of any element type. The chunk count includes the final partial chunk. An empty view or a chunk size of zero yields zero. The legacy `SliceU32` helpers manipulate integer descriptors only.
+
+## `std::result`
+Provides `Option`, `Result`, and the common `Error` variants, together with query and fallback helpers.
+
+## `std::alloc`
+Provides arena and object-pool bookkeeping values, alignment rounding, and batch-release hooks.

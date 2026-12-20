@@ -13,6 +13,8 @@ pub(super) enum Runtime {
     Move,
     Fill,
     Once,
+    SliceCopy,
+    Trap,
 }
 
 impl Runtime {
@@ -39,6 +41,8 @@ impl Runtime {
             Self::Move => "llvm.memmove.p0.p0.i32",
             Self::Once => "__akrt.once",
             Self::Fill => "llvm.memset.p0.i32",
+            Self::Trap => "llvm.trap",
+            Self::SliceCopy => "llvm.memcpy.p0.p0.i64",
         }
     }
 }
@@ -69,7 +73,14 @@ impl FunctionIr<'_, '_> {
         match callee.name.as_str() {
             "syscall6" => {
                 let target = self.module.functions.target;
-                assert!(target.linux());
+                if !target.linux() {
+                    self.module.errors.push(Diagnostic::error(
+                        callee.span,
+                        "P001",
+                        "Linux system-call operations are unavailable for this target",
+                    ));
+                    return Value::new("i64", "0".into());
+                }
                 // The kernel may read or modify any buffer passed by address.
                 // Tie the result to the number on x86, to argument 0 on arm64.
                 let asm = if target.arm64() {
@@ -90,7 +101,7 @@ impl FunctionIr<'_, '_> {
             "raw_load8" | "raw_load16" | "raw_load32" | "raw_load64" => {
                 let ty = self.local_type(&callee.result);
                 let ptr = self.cast(args[0].clone(), "ptr", "inttoptr");
-                self.instruction(ty, format_args!("load {ty}, ptr {}, align 1", ptr.operand))
+                self.instruction(&ty, format_args!("load {ty}, ptr {}, align 1", ptr.operand))
             }
             "raw_store8" | "raw_store16" | "raw_store32" | "raw_store64" => {
                 let ptr = self.cast(args[0].clone(), "ptr", "inttoptr");
@@ -293,7 +304,13 @@ pub(super) fn emit_globals(module: &Module<'_>, ir: &mut String) {
                 )
                 .unwrap();
             }
+            Runtime::Trap => {
+                writeln!(ir, "declare void @{symbol}() cold noreturn nounwind").unwrap()
+            }
             Runtime::View => ir.push_str(VIEW),
+            Runtime::SliceCopy => {
+                writeln!(ir, "declare void @{symbol}(ptr, ptr, i64, i1 immarg)").unwrap()
+            }
             Runtime::Move => {
                 writeln!(ir, "declare void @{symbol}(ptr, ptr, i32, i1 immarg)").unwrap()
             }

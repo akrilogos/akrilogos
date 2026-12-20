@@ -235,6 +235,10 @@ fn keyword['src](source: &'src ByteBuffer, start: u32, end: u32) -> bool effects
     if eq_u32(code, 100975813) {
         return true;
     }
+    // yield
+    if eq_u32(code, 421810948) {
+        return true;
+    }
     return long_keyword(source, start, end);
 }
 
@@ -308,7 +312,7 @@ fn scan_integer_digits['src, 'out](source: &'src ByteBuffer, start: u32, base: u
     }
 }
 
-fn scan_number['src, 'out](source: &'src ByteBuffer, start: u32, negative: bool, end_out: &'out mut u32) -> TokenKind effects(foreign) {
+fn scan_number['src, 'out](source: &'src ByteBuffer, start: u32, end_out: &'out mut u32) -> TokenKind effects(foreign) {
     let after = next(start);
     let first = byte_at(source, start);
     let base = if eq_u32(first, 48) { integer_base(byte_at(source, after)) } else { 10 };
@@ -317,7 +321,7 @@ fn scan_number['src, 'out](source: &'src ByteBuffer, start: u32, negative: bool,
         let suffix = scan_integer_digits(source, next(after), base, borrow_mut(valid_integer));
         let end = scan_ident(source, suffix);
         *end_out = end;
-        if !negative and valid_integer and (eq_u32(suffix, end) or integer_suffix(source, suffix, end)) {
+        if valid_integer and (eq_u32(suffix, end) or integer_suffix(source, suffix, end)) {
             return TokenKind::Integer;
         }
         return TokenKind::Invalid;
@@ -357,7 +361,7 @@ fn scan_number['src, 'out](source: &'src ByteBuffer, start: u32, negative: bool,
             return TokenKind::Float;
         }
     }
-    if !negative and valid_integer and eq_u32(integer_end, suffix) and valid_decimal_integer(source, first, after, suffix, end) {
+    if valid_integer and eq_u32(integer_end, suffix) and valid_decimal_integer(source, first, after, suffix, end) {
         return TokenKind::Integer;
     }
     return TokenKind::Invalid;
@@ -414,7 +418,7 @@ fn scan_token['src, 'out](source: &'src ByteBuffer, start: u32, length: u32, end
         return TokenKind::Ident;
     }
     if is_ascii_digit(byte) {
-        return scan_number(source, start, false, move(end));
+        return scan_number(source, start, move(end));
     }
     let lookahead = byte_at(source, after);
     // //
@@ -427,9 +431,6 @@ fn scan_token['src, 'out](source: &'src ByteBuffer, start: u32, length: u32, end
         if eq_u32(lookahead, 62) {
             *end = next(after);
             return TokenKind::Arrow;
-        }
-        if is_ascii_digit(lookahead) {
-            return scan_number(source, after, true, move(end));
         }
     }
     // ..

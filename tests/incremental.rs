@@ -148,6 +148,63 @@ fn unused() -> u16 {
 }
 
 #[test]
+fn reused_math_types_follow_tokens_when_comments_move_expressions() {
+    let project = Workspace::new("moved-math");
+    let source = r#"
+struct Matrix { m00: u16, m01: u16, m10: u16, m11: u16 }
+fn main() -> u32 { return 0; }
+fn transform(a: Matrix, b: Matrix) -> u16 {
+    $padding
+    let product = a @ b;
+    return (-product + 2 * a).m10;
+}
+"#
+    .replace("$padding", &heavy_body());
+    project.write("main.ak", &source);
+    let (_, cache) = project.compile(CompileMode::Executable);
+    cache.save();
+
+    let moved = source
+        .replace("let product", "// matrix product\n    let product")
+        .replace("2 * a", "2 * // scale\n        a");
+    project.write("main.ak", &moved);
+    let (ir, cache) = project.compile(CompileMode::Module);
+    assert_eq!(cache.stats(), &stats(1, 1, 2));
+    assert!(ir.contains("mul i16"));
+}
+
+#[test]
+fn failed_comptime_arithmetic_does_not_cache_an_ir_fragment() {
+    let project = Workspace::new("comptime-division");
+    let source = r#"
+fn constant(comptime n: u32) -> u32 { return n; }
+fn divide(comptime divisor: u32) -> u32 {
+    $padding
+    return constant(12 / divisor);
+}
+fn main() -> u32 { return divide(0); }
+"#
+    .replace("$padding", &heavy_body());
+    for prefix in ["", "// shifted diagnostic\n"] {
+        let shifted = format!("{prefix}{source}");
+        project.write("main.ak", &shifted);
+        let (loaded, mut cache) = project.load();
+        let errors = loaded
+            .compile_incremental(CompileMode::Executable, &mut cache)
+            .unwrap_err();
+        assert_eq!(errors.items.len(), 1);
+        let error = &errors.items[0];
+        assert_eq!(error.code, "T002");
+        assert_eq!(&shifted[error.span.start..error.span.end], "divisor");
+        assert!(error.message.contains("division by zero"));
+        cache.save();
+    }
+    project.write("main.ak", &source.replace("divide(0)", "divide(3)"));
+    let (ir, _) = project.compile(CompileMode::Executable);
+    assert!(ir.contains("ret i32 4"), "{ir}");
+}
+
+#[test]
 fn layout_and_signature_changes_invalidate_readers() {
     let project = Workspace::new("interfaces");
     project.write(
@@ -659,6 +716,48 @@ fn inspect['a, T: Sync, N: Copy](queue: &'a T, number: N) -> N {
 }
 
 #[test]
+fn imported_struct_field_changes_invalidate_cached_checks() {
+    let project = Workspace::new("struct-field-change");
+    let main = format!(
+        r#"
+mod model;
+use model::Point;
+use model::make;
+fn main() -> u32 {{ {} let point: Point = make(); return point.x; }}
+"#,
+        padding(150)
+    );
+    project.write("main.ak", &main);
+    let definition = format!(
+        "pub struct Point {{ x: u32 }} pub fn make() -> Point {{ {} return Point {{ x: 17 }}; }}",
+        padding(150)
+    );
+    project.write("model.ak", &definition);
+    let (initial, cache) = project.compile(CompileMode::Executable);
+    cache.save();
+    let (warm, cache) = project.compile(CompileMode::Executable);
+    assert_eq!(initial, warm);
+    assert_eq!(cache.stats().checked_functions, 0);
+
+    project.write(
+        "model.ak",
+        &definition
+            .replace("x: u32", "y: u32")
+            .replace("x: 17", "y: 17"),
+    );
+    let (changed, mut cache) = project.load();
+    let diagnostics = changed.check_incremental(&mut cache);
+    assert_eq!(diagnostics, changed.check());
+    assert!(
+        diagnostics.items.iter().any(|diagnostic| {
+            diagnostic.code == "T001" && diagnostic.message.contains("unknown field `x`")
+        }),
+        "{diagnostics:?}"
+    );
+    assert!(cache.stats().checked_functions > 0);
+}
+
+#[test]
 fn cached_thread_bound_reference_returns_preserve_target_types() {
     let project = Workspace::new("thread-bound-reference");
     let source = format!(
@@ -708,4 +807,248 @@ fn cached_thread_bound_reference_returns_preserve_target_types() {
     );
     let (changed, _) = project.compile(CompileMode::Executable);
     assert!(changed.contains("load i8, ptr"));
+}
+
+#[test]
+fn reused_slice_types_follow_tokens_after_comment_edits() {
+    let project = Workspace::new("moved-slices");
+    let source = r#"
+fn main() -> u32 { return 0; }
+fn copy_halves(view: &mut [u32], middle: u32) -> bool {
+    $padding
+    match split_slice_at(move(view), middle) {
+        .Split(left, right) { return slice_copy(left, right); }
+        .OutOfBounds { return false; }
+    }
+}
+"#
+    .replace("$padding", &heavy_body());
+    project.write("main.ak", &source);
+    let (_, cache) = project.compile(CompileMode::Executable);
+    cache.save();
+    project.write(
+        "main.ak",
+        &source
+            .replace("match split_slice_at", "// split\n    match split_slice_at")
+            .replace(
+                "slice_copy(left",
+                "slice_copy( // destination\n        left",
+            ),
+    );
+    let (ir, cache) = project.compile(CompileMode::Module);
+    assert_eq!(cache.stats(), &stats(1, 1, 2));
+    assert!(ir.contains("call void @llvm.memcpy.p0.p0.i64"));
+}
+
+#[test]
+fn trait_selection_survives_edits_and_rejects_removed_or_incompatible_impls() {
+    let project = Workspace::new("trait-selection");
+    project.write(
+        "main.ak",
+        &format!(
+            r#"
+        mod api;
+        mod instances;
+        use api::dispatch;
+        fn main() -> u32 {{ {} return dispatch(8u32); }}
+    "#,
+            padding(170)
+        ),
+    );
+    let api = format!(
+        r#"
+        pub trait Measure {{ fn measure(value: Self) -> u32; }}
+        pub fn dispatch[T: Measure + Copy](value: T) -> u32 {{
+            {} return Measure::measure(value);
+        }}
+    "#,
+        padding(150)
+    );
+    project.write("api.ak", &api);
+    let integers = "impl Measure for u32 { fn measure(n: Self) -> u32 { return n + 3; } }";
+    let booleans =
+        "impl Measure for bool { fn measure(b: Self) -> u32 { return if b { 2 } else { 0 }; } }";
+    let write =
+        |items: &str| project.write("instances.ak", &format!("use crate::api::Measure; {items}"));
+    write(&format!("{integers} {booleans}"));
+    let (initial, cache) = project.compile(CompileMode::Executable);
+    cache.save();
+    let (warm, cache) = project.compile(CompileMode::Executable);
+    assert_eq!(initial, warm);
+    assert_eq!(cache.stats().generated_instances, 0);
+    cache.save();
+
+    // Both the selected symbol and the source order change.
+    write(&format!("{booleans} {integers}"));
+    let (reordered, cache) = project.compile(CompileMode::Executable);
+    assert_eq!(initial, reordered);
+    cache.save();
+    write(&integers.replace("+ 3", "+ 17"));
+    let (edited, cache) = project.compile(CompileMode::Executable);
+    assert_ne!(edited, initial);
+    cache.save();
+    write(&integers.replace("+ 3", "+ 21"));
+    let (body_only, cache) = project.compile(CompileMode::Executable);
+    assert_ne!(edited, body_only);
+    cache.save();
+
+    let check_invalid = |reason: &str| {
+        let (project, mut cache) = project.load();
+        let diagnostics = project.check_incremental(&mut cache);
+        assert_eq!(diagnostics, project.check());
+        assert!(
+            diagnostics.items.iter().any(|d| d.message.contains(reason)),
+            "{diagnostics:?}"
+        );
+        assert!(project
+            .compile_incremental(CompileMode::Executable, &mut cache)
+            .is_err());
+    };
+    write(booleans);
+    check_invalid("requires Measure");
+    write(integers);
+    project.write(
+        "api.ak",
+        &api.replace("measure(value: Self) -> u32", "measure(value: Self) -> u64"),
+    );
+    check_invalid("does not match the trait");
+}
+
+#[test]
+fn cached_specializations_follow_nominal_ids_and_nested_layouts() {
+    let project = Workspace::new("generic-layout");
+    let root = format!(
+        r#"
+        mod model;
+        use model::make;
+        use model::identity;
+        fn main() -> u32 {{ {} return identity(make()).item.value; }}
+    "#,
+        padding(170)
+    );
+    let model = format!(
+        r#"
+        struct Point {{ value: u32 }}
+        struct Wrapper[T: Copy] {{ item: T }}
+        pub fn make() -> Wrapper[Point] {{ return Wrapper {{ item: Point {{ value: 42 }} }}; }}
+        pub fn identity[T: Copy](item: T) -> T {{ {} return item; }}
+    "#,
+        padding(180)
+    );
+    project.write("main.ak", &root);
+    project.write("model.ak", &model);
+    let (initial, cache) = project.compile(CompileMode::Executable);
+    cache.save();
+    project.write(
+        "main.ak",
+        &format!("struct Unrelated {{ value: bool }}\n{root}"),
+    );
+    let (shifted, cache) = project.compile(CompileMode::Executable);
+    assert_ne!(initial, shifted);
+    cache.save();
+    project.write(
+        "model.ak",
+        &model
+            .replace("value: u32", "flag: bool, value: u32")
+            .replace("value: 42", "flag: true, value: 42"),
+    );
+    let (changed, cache) = project.compile(CompileMode::Executable);
+    assert_ne!(changed, shifted);
+    cache.save();
+    project.write(
+        "model.ak",
+        &model
+            .replace("value: u32", "value: bool")
+            .replace("value: 42", "value: true"),
+    );
+    let (invalid, mut cache) = project.load();
+    let result = invalid.check_incremental(&mut cache);
+    assert_eq!(result, invalid.check());
+    assert!(!result.is_empty());
+}
+
+#[test]
+fn changed_projection_requirements_propagate_through_cached_generic_callers() {
+    let project = Workspace::new("projection-erasure");
+    let root = format!(
+        r#"
+        mod api;
+        use api::Pair;
+        use api::forward;
+        fn main() -> u32 {{
+            {}
+            let left = Pair {{a:1u8, b:19}};
+            let right = Pair {{a:1u64, b:23}};
+            return forward(borrow(left)) + forward(borrow(right));
+        }}
+        "#,
+        padding(170)
+    );
+    let api = format!(
+        r#"
+        pub struct Pair[T] {{ a:T, b:u32 }}
+        pub fn forward[T](x:&Pair[T]) -> u32 {{
+            {} return leaf(x);
+        }}
+        fn leaf[T](p:&Pair[T]) -> u32 {{
+            {} return 21;
+        }}
+        "#,
+        padding(140),
+        padding(130)
+    );
+    project.write("main.ak", &root);
+    project.write("api.ak", &api);
+    let (erased, cache) = project.compile(CompileMode::Executable);
+    assert_eq!(erased.matches("define internal ").count(), 3);
+    cache.save();
+    project.write("api.ak", &api.replace("return 21", "return *p.b"));
+    let (projected, cache) = project.compile(CompileMode::Executable);
+    assert_eq!(projected.matches("define internal ").count(), 5);
+    assert!(projected.contains("getelementptr inbounds { i8, i32 }"));
+    assert!(projected.contains("getelementptr inbounds { i64, i32 }"));
+    cache.save();
+    project.write("api.ak", &api);
+    assert_eq!(project.compile(CompileMode::Executable).0, erased);
+}
+
+#[test]
+fn concrete_literal_diagnostics_keep_current_spans_after_cached_token_reuse() {
+    let workspace = Workspace::new("concrete-spans");
+    let generic = format!(
+        "pub fn narrow[T:Integer]() -> T {{ {} return 256; }}",
+        padding(170)
+    );
+    workspace.write("model.ak", &generic);
+    let root = format!(
+        "mod model; use model::narrow; fn main()->u32 {{ {} let a = narrow[u16](); return 0; }}",
+        padding(160)
+    );
+    workspace.write("main.ak", &root);
+    workspace.compile(CompileMode::Executable).1.save();
+
+    for offset in ["// moved once\n", "\n\n// shifted again\n"] {
+        let model = format!("{offset}{generic}");
+        workspace.write("model.ak", &model);
+        let main = root.replace("u16", "u8");
+        workspace.write("main.ak", &main);
+        let (project, mut cache) = workspace.load();
+        let errors = project.check_incremental(&mut cache);
+        assert_eq!(errors, project.check());
+        assert_eq!(errors.items.len(), 1);
+        let error = &errors.items[0];
+        assert_eq!(error.code, "T001");
+        assert_eq!(&model[error.span.start..error.span.end], "256");
+        let related = error.related[0].span;
+        assert_eq!(&main[related.start..related.end], "narrow[u8]()");
+        assert_eq!(
+            project
+                .compile_incremental(CompileMode::Executable, &mut cache)
+                .unwrap_err(),
+            errors
+        );
+        cache.save();
+    }
+    workspace.write("main.ak", &root);
+    workspace.compile(CompileMode::Executable);
 }

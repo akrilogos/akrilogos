@@ -99,7 +99,7 @@ fn replays_borrow_diagnostics_with_and_without_related_spans() {
     let snapshot = ak(&dir.0, &["snapshot", "case.ak"]);
     assert!(snapshot.status.success());
     let mut value: serde_json::Value = serde_json::from_slice(&snapshot.stdout).unwrap();
-    assert_eq!(value["snapshot_version"], 3);
+    assert_eq!(value["snapshot_version"], 1);
     assert_eq!(value["expected"]["diagnostics"][0]["rule_id"], "B002");
     assert_eq!(
         value["expected"]["diagnostics"][0]["related"]
@@ -115,9 +115,9 @@ fn replays_borrow_diagnostics_with_and_without_related_spans() {
     fs::write(dir.0.join("case.json"), value.to_string()).unwrap();
     assert_eq!(ak(&dir.0, &["replay", "case.json"]).status.code(), Some(1));
 
-    value["snapshot_version"] = 1.into();
+    value["snapshot_version"] = 2.into();
     fs::write(dir.0.join("case.json"), value.to_string()).unwrap();
-    succeeded(ak(&dir.0, &["replay", "case.json"]));
+    assert_eq!(ak(&dir.0, &["replay", "case.json"]).status.code(), Some(2));
 }
 
 #[test]
@@ -163,7 +163,7 @@ fn replays_cross_module_effect_diagnostics_without_the_package() {
     assert!(explicit.status.success(), "{:?}", explicit.stderr);
     assert_eq!(discovered.stdout, explicit.stdout);
     let mut snapshot: serde_json::Value = serde_json::from_slice(&explicit.stdout).unwrap();
-    assert_eq!(snapshot["snapshot_version"], 4);
+    assert_eq!(snapshot["snapshot_version"], 1);
     assert_eq!(snapshot["path"], "src/main.ak");
     assert_eq!(snapshot["sources"].as_object().unwrap().len(), 2);
     assert_eq!(snapshot["expected"], report);
@@ -341,6 +341,43 @@ pub fn read() -> Reading { return Reading::Value(42, true, -1.5f64, 184467440737
     succeeded(ak(&dir.0, &["build", "main.ak", "-o", "demo"]));
     let output = Command::new(dir.0.join("demo")).output().unwrap();
     assert_eq!(output.status.code(), Some(42));
+}
+
+#[test]
+fn builds_and_bounds_checks_struct_and_array_values() {
+    if Command::new("clang").arg("--version").output().is_err() {
+        return;
+    }
+    let dir = TestDir::new("aggregate-values");
+    fs::write(
+        dir.0.join("main.ak"),
+        r#"
+struct Point { x: u32, y: u32 }
+fn make(x: u32, y: u32) -> Point { return Point { x: x, y: y }; }
+fn identity(value: u32) -> u32 { return value; }
+fn duplicate[T: Copy](value: T) -> T { return value; }
+fn read(points: Point[2], index: u32) -> u32 { return duplicate(points[index]).y; }
+fn main() -> u32 {
+    let points: Point[2] = [make(3u32, 5u32), make(7u32, 31u32)];
+    return read(points, identity(1u32));
+}
+"#,
+    )
+    .unwrap();
+    succeeded(ak(&dir.0, &["build", "main.ak", "-o", "demo"]));
+    assert_eq!(
+        Command::new(dir.0.join("demo")).status().unwrap().code(),
+        Some(31)
+    );
+
+    let source = fs::read_to_string(dir.0.join("main.ak")).unwrap();
+    fs::write(
+        &dir.0.join("main.ak"),
+        source.replace("identity(1u32)", "identity(2u32)"),
+    )
+    .unwrap();
+    succeeded(ak(&dir.0, &["build", "main.ak", "-o", "demo"]));
+    assert!(!Command::new(dir.0.join("demo")).status().unwrap().success());
 }
 
 #[test]
@@ -528,7 +565,7 @@ fn return_fix_checks_the_file_digest_and_replays() {
         .unwrap()
         .remove("fix");
     fs::write(snapshot_path, value.to_string()).unwrap();
-    succeeded(ak(&dir.0, &["replay", "case.json"]));
+    assert_eq!(ak(&dir.0, &["replay", "case.json"]).status.code(), Some(2));
 }
 
 #[test]

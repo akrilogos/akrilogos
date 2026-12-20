@@ -3,9 +3,11 @@
 import argparse
 import ctypes
 import json
+import math
 import os
 from pathlib import Path
 import platform
+import random
 import statistics
 import subprocess
 import tempfile
@@ -18,6 +20,7 @@ CASES = ("prng", "search", "borrow_state", "tree_walk")
 IMPLEMENTATIONS = ("Akrilogos", "Rust", "Go", "Zig", "C")
 MAX_ROUNDS = (1 << 32) - 1
 FOOTPRINT_ROUNDS = 250_000
+BOOTSTRAP_RESAMPLES = 10_000
 
 # Expected u32 results for the four kernels in CASES order.
 VECTORS = (
@@ -258,6 +261,22 @@ def measure(kernels, case_id, seed, rounds, checksum, samples):
     return timings
 
 
+def paired_ratio_interval(numerator, denominator, seed, resamples=BOOTSTRAP_RESAMPLES):
+    """Return the median paired ratio and percentile bootstrap 95% interval."""
+    ratios = [left / right for left, right in zip(numerator, denominator)]
+    if len(ratios) < 2 or any(value <= 0 for value in ratios):
+        raise ValueError("paired timings must contain at least two positive samples")
+    rng = random.Random(seed)
+    estimates = [
+        statistics.median(ratios[rng.randrange(len(ratios))] for _ in ratios)
+        for _ in range(resamples)
+    ]
+    estimates.sort()
+    lower = estimates[int(0.025 * (resamples - 1))]
+    upper = estimates[int(0.975 * (resamples - 1))]
+    return statistics.median(ratios), lower, upper
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--samples", type=int, default=12, help="samples per implementation per workload")
@@ -285,14 +304,26 @@ def main():
         print(f"{platform.system()} {platform.machine()}, seed {args.seed:#010x}, "
               f"{args.samples} samples per implementation", flush=True)
         columns = " ".join(f"{name + ' ms':>13}" for name in IMPLEMENTATIONS)
-        print(f"{'workload':<14} {'rounds':>11} {columns} {'AK / Rust':>10} {'checksum':>12}", flush=True)
+        print(f"{'workload':<14} {'rounds':>11} {columns} {'AK / Rust':>10} "
+              f"{'paired 95% CI':>23} {'checksum':>12}", flush=True)
+        workload_medians = []
         for case_id, name in enumerate(CASES):
             rounds, checksum = calibrate(kernels, case_id, args.seed, args.target_ms * 1_000_000)
             timings = measure(kernels, case_id, args.seed, rounds, checksum, args.samples)
             medians = [statistics.median(values) for values in timings]
+            workload_medians.append(medians)
             times = " ".join(f"{median / 1e6:>13.3f}" for median in medians)
+            ratio, lower, upper = paired_ratio_interval(
+                timings[0], timings[1], args.seed ^ (case_id + 1)
+            )
+            interval = f"[{lower:.3f}, {upper:.3f}]x"
             print(f"{name:<14} {rounds:>11,} {times} "
-                  f"{medians[0] / medians[1]:>9.3f}x {checksum:>#12x}", flush=True)
+                  f"{ratio:>9.3f}x {interval:>23} {checksum:>#12x}", flush=True)
+        print("\nAkrilogos geometric-mean speedup over each implementation", flush=True)
+        for implementation_index, implementation in enumerate(IMPLEMENTATIONS):
+            ratios = [medians[implementation_index] / medians[0] for medians in workload_medians]
+            speedup = math.exp(sum(math.log(ratio) for ratio in ratios) / len(ratios))
+            print(f"{implementation:<15} {speedup:.3f}x", flush=True)
 
 
 if __name__ == "__main__":

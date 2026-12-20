@@ -16,6 +16,8 @@ Module-private state resides in explicitly owned instances. Loading a module onl
 
 The source interface publishes generic signatures and uses stable definition IDs to locate separately published instantiable definitions. The checker reads the source interface when checking callers' signatures. Instance generation also reads the checked generic body and digests of its direct dependencies. A changed definition fingerprint invalidates only instances that use it and artifacts that actually depend on those instances. If a generic body calls an ordinary private function, instances reference it through a stable internal symbol. The instantiable definition supplies the symbol and any required linking metadata. [Builds and caching](build-and-cache.md)
 
+A public trait is imported by name, for example `use api::Measure;`. A method is called through that trait's name. The compiler checks implementation coherence across the loaded project. An `impl` needs no separate import. Method signatures, generic bounds, compile-time parameters, return origins and effects participate in the contract. Concrete implementations are selected by nominal type identity, so two modules can each implement the same trait for their own `Point` type. The resulting call targets an internal function. The compiler exports no trait object ABI.
+
 The current prototype's public enum interfaces include all variants and their ordered field types. Adding a variant requires dependents to update exhaustive matches. Changing the number, type, or order of payload fields affects constructors and patterns.
 
 ## Layout Interface
@@ -26,7 +28,7 @@ Opaque types cross module boundaries only through handles or pointers with fully
 
 Native code in the prototype represents a payload-free enum with a 32-bit tag. If the largest variant has one field, the tag is followed by one 64-bit payload slot. For larger variants, the tag is followed by an aligned array of 64-bit slots sized to the largest variant’s field count. Fields occupy slots in declaration order. Tags are numbered from zero in variant declaration order. Reordering variants causes code that depends on the layout to be regenerated with the program. C imports use the types specified in the next section.
 
-An Akrilogos parameter of type `&'r mut [u8]` exposes exclusive permission and lifetime `'r` in its source signature. On the supported 64-bit targets, its layout entry is a pointer and a `u32` count passed by value as a `{ ptr, i32 }` aggregate using LLVM's default calling convention. C imports expand view parameters into two arguments and cannot return views. [Mutable byte views](mutable-byte-views.md#native-lowering)
+Akrilogos [slices](slices.md) expose element type, permission and lifetime in their signatures. On supported 64-bit targets, shared and exclusive slice parameters and results pass by value as a `{ ptr, i32 }` aggregate using LLVM's default calling convention. The count is the number of elements. C imports accept only `&mut [u8]` among slice types and expand it into a pointer and a byte count. They cannot return views. [Mutable byte views](mutable-byte-views.md#native-lowering)
 
 ## Native I/O and linking
 
@@ -38,6 +40,8 @@ The compiler selects [platform modules](../stdlib/sys/) for the requested target
 | Linux arm64 | `svc #0` with the call number in X8 and up to six arguments in X0 through X5 | Static ELF with a compiler-provided `_start` |
 | Windows x86-64 GNU | Win32 functions using the Win64 ABI | Compiler-provided `mainCRTStartup`, Kernel32 and Winsock for sockets |
 | macOS x86-64 and arm64 | libSystem functions using the Darwin ABI | Normal system startup and libSystem |
+
+`wasm32-unknown-unknown` is a freestanding sandbox target. Its `.wasm` output exports `main` and has no start function, WASI imports, or operating-system capabilities. The host is responsible for calling the export. Programs that need native C imports, standard I/O, filesystem, networking, threads, or system libraries must use a native target. LLVM lowering and `usize` use the target's 32-bit pointer width.
 
 Linux wrappers interpret negative kernel errors directly. The other platforms translate system errors before the shared stream and filesystem code constructs result values. On normal return from the program entry point, pending stdout bytes get a final flush attempt. Programs that need to report a flush error should check it explicitly.
 

@@ -1,7 +1,4 @@
-use akrilogos::{
-    check_source, check_source_with_options, format_source, CheckOptions, CheckTrace,
-    ExternalPackage, IncrementalCache, Project, UsizeWidth,
-};
+use akrilogos::{format_source, CheckTrace, ExternalPackage, IncrementalCache, Project, UsizeWidth};
 use clap::{Args, Parser, Subcommand};
 use serde_json::{json, Value};
 use std::{
@@ -49,6 +46,10 @@ enum Command {
         #[arg(long)]
         json: bool,
 
+        /// Check using a target's pointer width and platform interfaces
+        #[arg(long, value_name = "TRIPLE")]
+        target: Option<String>,
+
         /// Check without reading or writing the incremental cache
         #[arg(long)]
         no_incremental: bool,
@@ -83,6 +84,10 @@ enum Command {
     Snapshot {
         #[command(flatten)]
         input: Input,
+
+        /// Capture checks for a target triple
+        #[arg(long, value_name = "TRIPLE")]
+        target: Option<String>,
     },
     /// Verify the diagnostics recorded in a snapshot
     Replay { file: PathBuf },
@@ -173,16 +178,23 @@ fn run(command: Command) -> Result<i32, String> {
         Command::Check {
             input,
             json,
+            target,
             no_incremental,
             explain_incremental,
         } => {
             let (file, package) = input.resolve()?;
+            let target = target
+                .as_deref()
+                .map(akrilogos::Target::parse)
+                .transpose()?
+                .unwrap_or_else(akrilogos::Target::host);
             check(
                 &file,
                 package.as_ref(),
                 json,
                 no_incremental,
                 explain_incremental,
+                target,
             )
         }
         Command::Build { options, emit_llvm } => {
@@ -202,16 +214,16 @@ fn run(command: Command) -> Result<i32, String> {
                 Ok(1)
             }
         },
-        Command::Snapshot { input } => {
+        Command::Snapshot { input, target } => {
             let (file, package) = input.resolve()?;
+            let target = target
+                .as_deref()
+                .map(akrilogos::Target::parse)
+                .transpose()?
+                .unwrap_or_else(akrilogos::Target::host);
             let snapshot = match package {
-                Some(package) => snapshot_package(&file, &package)?,
-                None => {
-                    let path = report_path(&file)?;
-                    let source = read(&file)?;
-                    let report = check_source(&source).report(&path, &source);
-                    json!({"snapshot_version": 3, "path": path, "source": source, "usize_bits": usize::BITS, "expected": report})
-                }
+                Some(package) => snapshot_package(&file, &package, target)?,
+                None => snapshot_standalone(&file, target)?,
             };
             print_json(&snapshot)?;
             Ok(0)
@@ -226,6 +238,7 @@ fn check(
     json: bool,
     no_incremental: bool,
     explain_incremental: bool,
+    target: akrilogos::Target,
 ) -> Result<i32, String> {
     let report_root = if json {
         let root = match package {
@@ -238,7 +251,7 @@ fn check(
         None
     };
 
-    if !json && package.is_none() && !no_incremental {
+    if !json && package.is_none() && !no_incremental && target == akrilogos::Target::host() {
         if let Some(cache) = open_build_cache(file, None, false) {
             if Project::cached_check(file, &cache) {
                 if explain_incremental {
@@ -251,7 +264,7 @@ fn check(
         }
     }
 
-    let (project, mut cache) = load_build_project(file, package, no_incremental)?;
+    let (project, mut cache) = load_build_project(file, package, no_incremental, target)?;
     let diagnostics = match &mut cache {
         Some(cache) => {
             if explain_incremental {
@@ -322,6 +335,7 @@ fn load_build_project(
     file: &Path,
     package: Option<&manifest::Package>,
     no_incremental: bool,
+    target: akrilogos::Target,
 ) -> Result<(Project, Option<IncrementalCache>), String> {
     let mut cache = open_build_cache(file, package, no_incremental);
     let project = load_build_sources(
@@ -330,7 +344,7 @@ fn load_build_project(
             .map(|package| package.dependencies.as_slice())
             .unwrap_or(&[]),
         cache.as_mut(),
-        akrilogos::Target::host(),
+        target,
     )?;
     Ok((project, cache))
 }
@@ -382,9 +396,33 @@ fn print_json(value: &Value) -> Result<(), String> {
     Ok(())
 }
 
-fn report_path(file: impl AsRef<Path>) -> Result<String, String> {
-    let cwd = env::current_dir().map_err(|error| error.to_string())?;
-    report_path_from(file.as_ref(), &cwd)
+fn snapshot_standalone(file: &Path, target: akrilogos::Target) -> Result<Value, String> {
+    let root = env::current_dir().map_err(|error| error.to_string())?;
+    let path = report_path_from(file, &root)?;
+    let project = Project::load_for_target(file, &[], None, target)
+        .map_err(|error| format!("{}: {error}", file.display()))?;
+    let sources = project
+        .source_inputs()
+        .map(|(file, _, bytes)| {
+            let source = std::str::from_utf8(bytes).map_err(|error| error.to_string())?;
+            Ok::<_, String>((report_path_from(file, &root)?, source))
+        })
+        .collect::<Result<BTreeMap<_, _>, _>>()?;
+    let load_errors = project
+        .module_load_errors()
+        .map(|(file, error)| Ok((report_path_from(file, &root)?, error)))
+        .collect::<Result<BTreeMap<_, _>, String>>()?;
+    let expected = project.report(&project.check(), |file| report_path_from(file, &root))?;
+    Ok(json!({
+        "snapshot_version": 1,
+        "path": path,
+        "source": read(file)?,
+        "sources": sources,
+        "module_load_errors": load_errors,
+        "target": target.triple,
+        "usize_bits": target.pointer_bits(),
+        "expected": expected,
+    }))
 }
 
 fn report_path_from(path: &Path, root: &Path) -> Result<String, String> {
@@ -492,10 +530,14 @@ fn normalize_relative(path: &Path) -> Result<String, String> {
     Ok(parts.join("/"))
 }
 
-fn snapshot_package(file: &Path, package: &manifest::Package) -> Result<Value, String> {
+fn snapshot_package(
+    file: &Path,
+    package: &manifest::Package,
+    target: akrilogos::Target,
+) -> Result<Value, String> {
     let root = package.root();
     let path = report_path_from(file, root)?;
-    let project = Project::load_with_dependencies(file, &package.dependencies, None)
+    let project = Project::load_for_target(file, &package.dependencies, None, target)
         .map_err(|error| format!("{}: {error}", file.display()))?;
     let sources = project
         .source_inputs()
@@ -510,11 +552,12 @@ fn snapshot_package(file: &Path, package: &manifest::Package) -> Result<Value, S
         .collect::<Result<BTreeMap<_, _>, String>>()?;
     let expected = project.report(&project.check(), |file| report_path_from(file, root))?;
     let mut snapshot = json!({
-        "snapshot_version": 4,
+        "snapshot_version": 1,
         "path": path,
         "sources": sources,
         "module_load_errors": load_errors,
-        "usize_bits": usize::BITS,
+        "target": target.triple,
+        "usize_bits": target.pointer_bits(),
         "expected": expected,
     });
     if !package.dependencies.is_empty() {
@@ -608,20 +651,29 @@ fn report_diagnostic_is_valid(diagnostic: &Value) -> bool {
 
 fn replay(snapshot: &str) -> Result<i32, String> {
     let snapshot: Value = serde_json::from_str(snapshot).map_err(|error| error.to_string())?;
-    let version = match snapshot["snapshot_version"].as_u64() {
-        Some(version @ 1..=4) => version,
-        _ => return Err("unsupported snapshot version".into()),
-    };
+    if snapshot["snapshot_version"].as_u64() != Some(1) {
+        return Err("unsupported snapshot version".into());
+    }
     let path = snapshot["path"]
         .as_str()
         .ok_or("snapshot is missing its path")?;
     let root = snapshot_path(path)?;
-    let usize_bits = match snapshot["usize_bits"].as_u64() {
-        Some(16) => UsizeWidth::Bits16,
-        Some(32) => UsizeWidth::Bits32,
-        Some(64) => UsizeWidth::Bits64,
-        _ => return Err("snapshot has an invalid usize width".into()),
+    let recorded_usize_bits = snapshot["usize_bits"]
+        .as_u64()
+        .ok_or("snapshot has an invalid usize width")?;
+    let usize_bits = match recorded_usize_bits {
+        16 => UsizeWidth::Bits16,
+        32 => UsizeWidth::Bits32,
+        64 => UsizeWidth::Bits64,
+        _ => unreachable!("usize width was validated"),
     };
+    let triple = snapshot["target"]
+        .as_str()
+        .ok_or("snapshot is missing its target triple")?;
+    let target = akrilogos::Target::parse(triple)?;
+    if u64::from(target.pointer_bits()) != recorded_usize_bits {
+        return Err("snapshot target and usize width do not match".into());
+    }
     let expected = snapshot
         .get("expected")
         .ok_or("snapshot is missing its expected report")?;
@@ -633,34 +685,28 @@ fn replay(snapshot: &str) -> Result<i32, String> {
     {
         return Err("snapshot has an invalid expected report".into());
     }
-    let actual = if version == 4 {
-        let sources = snapshot_inputs(&snapshot["sources"])?;
-        let load_errors = snapshot_inputs(&snapshot["module_load_errors"])?;
-        let dependencies = snapshot_external_packages(snapshot.get("dependencies"))?;
-        let project =
-            Project::load_snapshot(&root, sources, load_errors, usize_bits, &dependencies)?;
-        project.report(&project.check(), |file| {
-            report_path_from(file, Path::new(""))
-        })?
-    } else {
-        let source = snapshot["source"]
-            .as_str()
-            .ok_or("snapshot is missing source text")?;
-        let options = CheckOptions {
-            usize_bits,
-            ..CheckOptions::default()
-        };
-        let mut diagnostics = check_source_with_options(source, &options);
-        for diagnostic in &mut diagnostics.items {
-            if version < 3 {
-                diagnostic.fix = None;
-            }
-            if version == 1 || (version == 2 && diagnostic.code == "O003") {
-                diagnostic.related.clear();
-            }
-        }
-        diagnostics.report(path, source)
-    };
+    let sources = snapshot_inputs(
+        snapshot
+            .get("sources")
+            .ok_or("snapshot is missing its source inputs")?,
+    )?;
+    let load_errors = snapshot_inputs(
+        snapshot
+            .get("module_load_errors")
+            .ok_or("snapshot is missing its module load errors")?,
+    )?;
+    let dependencies = snapshot_external_packages(snapshot.get("dependencies"))?;
+    let project = Project::load_snapshot_for_target(
+        &root,
+        sources,
+        load_errors,
+        usize_bits,
+        target,
+        &dependencies,
+    )?;
+    let actual = project.report(&project.check(), |file| {
+        report_path_from(file, Path::new(""))
+    })?;
     if &actual == expected {
         println!("replayed {path}");
         Ok(0)

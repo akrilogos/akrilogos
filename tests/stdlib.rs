@@ -458,7 +458,7 @@ fn derive['d, 'a, 's](out: &'d mut ByteBuffer, allocator: &'a Allocator, seed: &
     return ml_kem_public_key(move(out), allocator, seed, 0, MlKemAlgorithm::MlKem768);
 }
 "#,
-            "effects of `ml_kem_public_key` exceed the caller's declared effects",
+            "call to `ml_kem_public_key` requires effects(block, io, nondeterministic) beyond the caller's declared effects",
         ),
         (
             r#"
@@ -469,7 +469,7 @@ fn decapsulate['d, 'a, 'c, 's](out: &'d mut ByteBuffer, allocator: &'a Allocator
     return ml_kem_decapsulate(move(out), allocator, ciphertext, 0, seed, 0, MlKemAlgorithm::MlKem768);
 }
 "#,
-            "effects of `ml_kem_decapsulate` exceed the caller's declared effects",
+            "call to `ml_kem_decapsulate` requires effects(block, io, nondeterministic) beyond the caller's declared effects",
         ),
         ("use std::io::standard_byte;", "is private"),
         ("use std::_os::os_write;", "is private"),

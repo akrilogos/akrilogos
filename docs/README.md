@@ -10,6 +10,7 @@
 - [Automated verification](verification.md) defines machine-readable diagnostics, conformance cases, and the workflow for verifying changes.
 - [Prototype roadmap](prototype-roadmap.md) defines the delivery criteria for each phase, benchmarks for build feedback, and criteria for runtime performance against C.
 - [Mutable byte views](mutable-byte-views.md) covers indexed access to borrowed buffers, checked splits into disjoint ranges, and the native benchmark.
+- [Slices](slices.md) covers generic contiguous views, element indexing, sub-slicing, checked disjoint splits, and batch operations.
 
 ## Document Status
 

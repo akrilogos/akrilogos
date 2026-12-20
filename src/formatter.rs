@@ -6,7 +6,7 @@ use crate::{
 
 /// Format a syntactically valid source file without discarding its comments.
 pub fn format_source(source: &str) -> Result<String, Diagnostics> {
-    use TokenKind::{Arrow, Keyword, PathSeparator, Range, Symbol};
+    use TokenKind::{Arrow, Ident, Keyword, PathSeparator, Range, Symbol};
 
     let mut diagnostics = Diagnostics::default();
     let mut comments = Vec::new();
@@ -27,6 +27,7 @@ pub fn format_source(source: &str) -> Result<String, Diagnostics> {
     let mut lists = Vec::new();
     let mut previous_expression_open = false;
     let mut previous_expression_close = false;
+    let mut previous_prefix = false;
     let mut previous_list_break = false;
     let mut previous: Option<&TokenKind> = None;
     let mut previous_end = 0;
@@ -76,14 +77,23 @@ pub fn format_source(source: &str) -> Result<String, Diagnostics> {
             if !output.ends_with('\n') {
                 match (last, current) {
                     _ if previous_list_break || multiline_close => output.push('\n'),
-                    (Symbol('}'), Symbol(')' | ']' | ',' | ';')) if previous_expression_close => {}
+                    (Symbol('}'), Symbol(')' | ']' | ',' | ';' | '['))
+                        if previous_expression_close => {}
+                    (_, Symbol('.')) if hints.postfix_dots.contains(&token.span.start) => {}
+                    (Symbol('=' | '!' | '<' | '>'), Symbol('=')) => {}
+                    (Symbol('{'), Symbol('}')) => {}
+                    _ if previous_prefix => {}
                     _ if previous_expression_open
                         || previous_expression_close
                         || expression_close =>
                     {
                         output.push(' ')
                     }
-                    (Symbol('{'), Symbol('}')) => {}
+                    (Symbol('}'), Ident(name))
+                        if depth == 0 && matches!(name.as_str(), "struct" | "trait" | "impl") =>
+                    {
+                        output.push_str("\n\n")
+                    }
                     (Symbol('}'), Keyword("else")) => output.push(' '),
                     (Symbol('}'), Keyword("fn" | "enum" | "extern" | "pub" | "mod" | "use"))
                         if depth == 0 =>
@@ -100,14 +110,13 @@ pub fn format_source(source: &str) -> Result<String, Diagnostics> {
                     (_, Symbol('{'))
                     | (Arrow | Symbol(',' | ':' | '='), _)
                     | (_, Arrow | Symbol('=')) => output.push(' '),
-                    (_, Symbol('.')) if hints.awaits.contains(&token.span.start) => {}
-                    (Keyword("mut"), Symbol('[')) => output.push(' '),
+                    (Keyword("mut") | TokenKind::Lifetime(_), Symbol('[')) => output.push(' '),
                     _ if group_open && !matches!(last, Symbol('(' | '[' | '!')) => output.push(' '),
                     (
                         _,
                         Range | PathSeparator | Symbol('(' | '[' | ')' | ']' | ',' | ';' | ':'),
                     )
-                    | (Range | PathSeparator | Symbol('(' | '[' | '&' | '*' | '.' | '!'), _) => {}
+                    | (Range | PathSeparator | Symbol('(' | '[' | '&' | '.' | '!'), _) => {}
                     _ => output.push(' '),
                 }
             }
@@ -128,6 +137,7 @@ pub fn format_source(source: &str) -> Result<String, Diagnostics> {
         previous_list_break = multiline_open || list_comma;
         previous_expression_open = expression_open;
         previous_expression_close = expression_close;
+        previous_prefix = hints.prefix_operators.contains(&token.span.start);
         previous = Some(current);
         previous_end = token.span.end;
     }

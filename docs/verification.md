@@ -18,9 +18,9 @@ Tools emit versioned structured diagnostics. Each diagnostic includes a persiste
 
 For a single file, `check --json` reports the SHA-256 digest of the file contents. When multiple files are loaded, the digest binds the root file path and the relative paths and contents of all loaded files.
 
-Fix edits are an optional field. Each edit is tied to the file digest, the replacement span, and the replacement text. Tools may mark a fix as verified only after applying it to a copy of the same snapshot and rechecking it. At a minimum, verification must eliminate the target diagnostic without introducing new static errors. Behavioral acceptance still depends on the tests applicable to the change. [Verification workflow](#verification-workflow)
+Pass `ak check --target <triple>` when checking for a different target. JSON reports for non-host targets include the selected `target` and the checker `usize_bits`, so tools can distinguish target-dependent diagnostics for identical source bytes. The source digest continues to identify the source snapshot.
 
-When a return value is followed by a closing brace instead of a semicolon, the `S001` diagnostic includes a `fix` object. Its `file_digest` is the SHA-256 digest of the edited file's original bytes, independent of the project digest. Its `span` uses the same path and byte range format as the primary span. A zero-length range inserts `replacement` at that byte offset. Snapshot version 3 records these edits and the resource binding notes for `O003`. Replay also accepts versions 1 and 2.
+Fix edits are an optional field. Each edit is tied to the file digest, the replacement span, and the replacement text. Tools may mark a fix as verified only after applying it to a copy of the same snapshot and rechecking it. At a minimum, verification must eliminate the target diagnostic without introducing new static errors. Behavioral acceptance still depends on the tests applicable to the change. [Verification workflow](#verification-workflow)
 
 The following JSON shows a diagnostic for an assignment during a borrow. The example spans are byte positions in the current snapshot.
 
@@ -55,8 +55,9 @@ The initial version reserves the following rule IDs. Each one identifies an acce
 | `T005` | Task declarations and operations follow the suspension and frame layout rules | Awaiting a scalar future inside an async function | Constructing a task outside `start_task` or polling a coroutine with `poll` |
 | `T006` | A named task is advanced or cancelled on every ordinary scope exit | Polling, resuming, awaiting or cancelling a bound task on each path, or discarding it with `let _` | Returning on a path that neither advances nor cancels a named task |
 | `C001` | A native executable has a valid entry point | `fn main() -> unit` or `fn main() -> u32` | Missing `main` or using a signature that violates the entry point contract |
-| `C002` | Imports use supported C signatures, symbols, and targets | Importing a C function returning `u32` in a Linux x86-64 or arm64 build | Using a mutable `u16` reference parameter in a C declaration or declaring the same C symbol twice or using the reserved `ak_task_runtime_` prefix |
+| `C002` | Imports use supported C signatures, symbols, and targets | Importing a C function returning `u32` in a Linux x86-64 or arm64 build | Using a mutable `u16` reference parameter in a C declaration, using a C import on WebAssembly, declaring the same C symbol twice, or using the reserved `ak_task_runtime_` prefix |
 | `C003` | Calls to C declarations require an explicit unsafe expression | Calling a C declaration inside `unsafe { … }` with the correct effects | Calling a C declaration directly with only the `foreign` effect |
+| `P001` | Target-specific operations are available only on supported targets | Building a portable core function for the selected target | Reaching a Linux system-call operation while targeting WebAssembly |
 | `O001` | An owned value can be moved out only once, and its binding must be readable | Moving an owned value out of a parameter and returning it | Moving from the same binding twice or copying an owned value |
 | `O002` | An owned binding holds no old resource when written | Explicitly filling a `var` after moving out its old value | Overwriting a `var` that still holds a resource |
 | `O003` | Resource obligations are discharged before leaving scope | Moving a resource out of scope or explicitly consuming it | Leaving scope with a live resource |
@@ -70,11 +71,9 @@ When a syntax or name error leaves later checks without required information, su
 
 ## Snapshot and Replay
 
-`ak snapshot` uses the package discovered from the current directory. `ak snapshot --manifest-path path/to/Ak.toml` selects a package explicitly. Both forms write version 4 JSON with the root source path, a map of loaded project sources, a map of module load errors, the checker `usize_bits`, and the expected `ak check --json` report. Paths are relative to the package root. Save the JSON outside the package if you intend to remove the original sources before replay.
+`ak snapshot` uses the package discovered from the current directory. `ak snapshot --manifest-path path/to/Ak.toml` selects a package explicitly. Both forms write version 1 JSON with the root source path, a map of loaded project sources, a map of module load errors, the target triple, checker `usize_bits`, and the expected `ak check --json` report. `ak snapshot path/to/file.ak` writes the same format with a single source file in the `sources` map. Pass `--target <triple>` to capture another target. Paths are relative to the package root or working directory. Save the JSON outside the package if you intend to remove the original sources before replay.
 
-`ak replay case.json` resolves project modules from the captured inputs in memory and uses the replaying compiler's bundled standard library. Use the same compiler version to reproduce a report across machines. Replay exits with status 0 when the report matches, including when the recorded check rejected the program. It prints the new JSON report and exits with status 1 on a mismatch. Invalid snapshots exit with status 2.
-
-`ak snapshot path/to/file.ak` writes a version 3 single-file snapshot. Replay also accepts versions 1 and 2.
+`ak replay case.json` resolves project modules from the captured inputs in memory and uses the replaying compiler's bundled standard library. Use the same compiler version to reproduce a report across machines. Replay exits with status 0 when the report matches, including when the recorded check rejected the program. It prints the new JSON report and exits with status 1 on a mismatch. Invalid snapshots exit with status 2. Replay accepts snapshot version 1.
 
 ## Conformance Cases and Replayable Acceptance
 

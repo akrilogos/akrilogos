@@ -34,6 +34,9 @@ fn byte_view_loans_follow_evaluation_and_control_flow() {
     let cases = [
         ("left;", "B002", "left"),
         ("let n: u32 = view_len(view);", "B002", "view"),
+        ("let n: u32 = view_len(move(left));", "T001", "move(left)"),
+        ("let value = load_byte(left);", "T001", "load_byte(left)"),
+        ("let ok = store_byte(left, 0u32);", "T001", "store_byte(left, 0u32)"),
         ("let ok: bool = both['r](move(left), move(left));", "B002", "move(left)"),
         ("let n: u32 = view_len(left); left = move(right);", "T001", "left"),
         ("let n: u32 = view_len(right); let ok: bool = store_byte(left, index['r](move(left)), 0u8);", "B002", "move(left)"),
